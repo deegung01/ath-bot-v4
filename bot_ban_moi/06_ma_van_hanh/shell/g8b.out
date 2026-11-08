@@ -1,0 +1,4 @@
+argx-shell 0.2.0 (P9-7: spawn nhân Rust argx.exe)
+  --root <đường-dẫn>   gốc dự án ATH Bot (thư mục chứa argx/)
+  --print-config       in MODE/DASHBOARD_URL/màn hình đọc được rồi thoát
+  --version            in phiên bản

@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="vi"><head>
+<meta charset="utf-8">
+<title>ARG-X Dashboard — Tổng quan (MOCK tĩnh — nguồn: ảnh thiết kế của chủ dự án)</title>
+</head>
+<body>
+
+
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&amp;family=IBM+Plex+Sans:wght@400;500;600;700&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#F3F5F7;font-family:'IBM Plex Sans',sans-serif;color:#14181F}
+.mono{font-family:'IBM Plex Mono',monospace}
+.card{background:#fff;border:1px solid #DDE2E8;border-radius:10px;padding:16px}
+.lbl{font-size:12px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:#5B6470;margin:0 0 6px}
+.pill{display:inline-flex;align-items:center;gap:6px;font-size:13px;padding:4px 10px;border-radius:999px;background:#EEF1F4;color:#2A323C}
+.ok{background:#DCFCE7;color:#166534}.warn{background:#FEF3C7;color:#92400E}.bad{background:#FEE2E2;color:#991B1B}
+.btn{font:inherit;font-size:14px;min-height:44px;padding:0 16px;border-radius:8px;border:1px solid #14181F;background:#14181F;color:#fff;cursor:pointer}
+.btn2{background:#fff;color:#14181F}
+.grid{display:grid;grid-template-columns:260px 1fr 340px;gap:16px}
+.kpis{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
+.v{font-family:'IBM Plex Mono',monospace;font-size:22px;font-weight:600;margin:0}
+.s{font-size:13px;color:#5B6470;margin:4px 0 0}
+.col{display:flex;flex-direction:column;gap:12px}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+@media(max-width:1000px){.grid{grid-template-columns:1fr}.kpis{grid-template-columns:1fr 1fr}}
+</style>
+
+<div style="max-width:1440px;margin:0 auto;padding:16px 24px 32px;box-sizing:border-box;display:flex;flex-direction:column;gap:16px">
+
+<header class="card" style="display:flex;flex-direction:column;gap:12px">
+<div class="row" style="justify-content:space-between">
+<div class="row"><strong class="mono" style="font-size:18px">ARG-X</strong><span class="s">Dashboard P9-4</span>
+<span class="pill ok">/health ok</span><span class="pill ok">Loopback 127.0.0.1</span><span class="pill">Uptime 48,87 giờ</span></div>
+<span class="s">Poll: status/market/ledger 3 s · candles 60 s · alerts 15 s</span>
+</div>
+<div class="row">
+<label for="tk" class="s" style="max-width:360px">Token xác thực — chỉ giữ trong bộ nhớ trang, gửi qua header Authorization</label>
+<input id="tk" type="password" value="••••••••••••••••••••" style="flex:1;min-width:220px;min-height:44px;box-sizing:border-box;padding:0 12px;border:1px solid #9AA4B0;border-radius:8px;font:inherit">
+<button class="btn">Áp dụng token</button><button class="btn btn2">Xoá token</button>
+<span class="pill ok">Token đã áp dụng</span>
+</div>
+</header>
+
+<div class="grid">
+<aside class="col">
+<p class="lbl" style="margin:0">Trạng thái</p>
+<div class="card"><p class="lbl">Mode</p><p class="v" style="color:#92400E">LIVE</p><p class="s">Tiền thật đang được dùng</p></div>
+<div class="card"><p class="lbl">Gas</p><p class="v">GAS_READY</p><p class="s">Dự trữ gas: $0,06</p></div>
+<div class="card"><p class="lbl">Risk</p><p class="v">UNKNOWN</p><p class="s">Circuit breaker chưa xác định</p></div>
+<div class="card"><p class="lbl">Equity (sổ ảo)</p><p class="v">—</p><p class="s">Chưa có báo cáo lượt chạy</p></div>
+<div class="card"><p class="lbl">Tier</p><p class="v">—</p><p class="s">Chưa đọc được (read-only)</p></div>
+</aside>
+
+<main class="col">
+<section class="card" style="padding:24px">
+<div class="row" style="justify-content:space-between"><p class="lbl" style="margin:0">Quyết định hiện tại</p><span class="pill warn">Không nhận dạng được ý định</span></div>
+<h1 class="mono" style="font-size:56px;margin:12px 0;letter-spacing:-.02em">NO_TRADE</h1>
+<p style="font-size:16px;line-height:1.55;margin:0;max-width:62ch">swap.available = true nhưng side = “USDT0/WETH” không nhận dạng được (chỉ nhận BUY/ENTRY/SELL/EXIT), nên hiện NO_TRADE thay vì đoán.</p>
+<div class="row" style="margin-top:16px"><span class="pill ok">API OK</span><span class="pill ok">Feed OK · 2 nguồn</span><span class="pill ok">Pool: fee 100</span><span class="pill">Quote 4151 / 5000 ms</span><span class="pill">Lệch feed 0,26 / 100 bps</span></div>
+<p class="s" style="margin-top:12px">Nguồn: /api/market · đọc lúc 2026-11-01 04:28:13 UTC · 8,4 s trước · 0 cổng đang chặn</p>
+</section>
+
+<div class="kpis">
+<div class="card"><p class="lbl">Notional</p><p class="v">$3,0000</p></div>
+<div class="card"><p class="lbl">Giá impact</p><p class="v">1,71 bps</p></div>
+<div class="card"><p class="lbl">Phí pool</p><p class="v">1,00 bps</p></div>
+<div class="card"><p class="lbl">Gas (USD)</p><p class="v">$0,006264</p></div>
+<div class="card"><p class="lbl">Tổng chi phí</p><p class="v">70,29 bps</p></div>
+<div class="card"><p class="lbl">PnL ròng dự kiến</p><p class="v">—</p><p class="s">Thiếu kế hoạch lưới</p></div>
+</div>
+</main>
+
+<aside class="col">
+<section class="card" style="display:flex;flex-direction:column;gap:12px">
+<div class="row" style="justify-content:space-between"><p class="lbl" style="margin:0">Giao dịch</p><div class="row"><button class="btn" style="min-height:44px">Hôm nay</button><button class="btn btn2">7 ngày</button><button class="btn btn2">Tất cả</button></div></div>
+<div style="border:1px dashed #9AA4B0;border-radius:8px;padding:32px 16px;text-align:center"><p style="margin:0;font-weight:600">Không có dòng nào trong khoảng đang lọc</p><p class="s">Không phải lỗi. Chưa đọc được SQLite nên không xác định được số lệnh.</p></div>
+</section>
+<section class="card"><p class="lbl">Tổng PnL (trong cửa sổ)</p><p class="v">—</p><p class="s">Nguồn: paper-summary.json · chu kỳ đóng — · tx đang chờ —</p></section>
+<section class="card" style="background:#FEE2E2;border-color:#F5B5B5"><p class="lbl" style="color:#991B1B">Ledger không đọc được</p><p class="s" style="color:#7F1D1D">db_unavailable: không mở được argx.db. Kiểm tra đường dẫn DATA_DIR.</p></section>
+</aside>
+</div>
+
+<footer class="s" style="padding:0 4px">Dashboard chỉ nói chuyện với 127.0.0.1 · token không vào URL · chỉ đọc, không ký, không phát · mọi con số kèm nguồn + thời điểm; giá trị thiếu hiện “—” kèm lý do.</footer>
+</div>
+
+
+
+
+</body></html>

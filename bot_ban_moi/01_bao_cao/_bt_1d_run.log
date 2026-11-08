@@ -1,0 +1,18 @@
+   Compiling engine v0.1.0 (C:\Users\Admin\Documents\local bot trade\engine)
+    Finished `test` profile [unoptimized] target(s) in 6.35s
+     Running tests\backtest_year_1d.rs (target\debug\deps\backtest_year_1d-ecaedb11fb8eeb03.exe)
+
+running 2 tests
+test fixture_duoc_chi_dinh_khong_doi ... ok
+Giá chạm BUY LEVEL (sau warm-up): 245 chu kỳ có giá ≤ BUY LEVEL · 10 đợt chạm rời rạc (sàn spacing 110 bps)
+== BACKTEST 1D (1 năm, 799 nến): 799 chu kỳ × 6 kịch bản (5 thường + 1 WHAT-IF) = OK, báo cáo đã ghi C:\Users\Admin\Documents\local bot trade\engine/../build/p9/backtest_year_1d.md
+V0.25 — vốn 0.25 USD: ENTRY=0 EXIT=0 required=102.84 bps · reasons: CAPITAL_TOO_LOW × 400 · DATA_INSUFFICIENT × 399
+V3.25 — vốn 3.25 USD: ENTRY=57 EXIT=56 required=99.20 bps · reasons: DATA_INSUFFICIENT × 399 · ENTRY_READY × 57 · STOP_ATR × 10 · TARGET_HIT × 15 · TIME_STOP × 31 · WAIT_BUY_LEVEL × 171 · WAIT_EXIT × 116
+V4 — vốn 4 USD: ENTRY=57 EXIT=56 required=91.00 bps · reasons: DATA_INSUFFICIENT × 399 · ENTRY_READY × 57 · STOP_ATR × 10 · TARGET_HIT × 15 · TIME_STOP × 31 · WAIT_BUY_LEVEL × 171 · WAIT_EXIT × 116
+V25 — vốn 25 USD: ENTRY=57 EXIT=56 required=61.18 bps · reasons: DATA_INSUFFICIENT × 399 · ENTRY_READY × 57 · STOP_ATR × 10 · TARGET_HIT × 15 · TIME_STOP × 31 · WAIT_BUY_LEVEL × 171 · WAIT_EXIT × 116
+V100 — vốn 100 USD: ENTRY=57 EXIT=56 required=61.18 bps · reasons: DATA_INSUFFICIENT × 399 · ENTRY_READY × 57 · STOP_ATR × 10 · TARGET_HIT × 15 · TIME_STOP × 31 · WAIT_BUY_LEVEL × 171 · WAIT_EXIT × 116
+WHAT-IF — vốn 100 / trần lệnh 100 USD (KHÔNG phải config hiện hành): ENTRY=57 EXIT=56 required=56.92 bps · reasons: DATA_INSUFFICIENT × 399 · ENTRY_READY × 57 · STOP_ATR × 10 · TARGET_HIT × 15 · TIME_STOP × 31 · WAIT_BUY_LEVEL × 171 · WAIT_EXIT × 116
+test backtest_chay_toan_bo_fixture_va_xuat_bao_cao ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 16.77s
+

@@ -1,0 +1,13 @@
+# Rust build target directories
+target/
+**/target/
+
+# Node modules
+node_modules/
+**/node_modules/
+
+# Temporary test sandboxes and scratch files
+temp_e2e_sandbox/
+*.tmp
+*.bak
+*~

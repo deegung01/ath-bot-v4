@@ -1,0 +1,24 @@
+# engine — lõi THUẦN của ATH Bot (Rust). Không I/O mạng, không ký, không đọc bí mật ra ngoài.
+[package]
+name = "engine"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rusqlite.workspace = true
+thiserror.workspace = true
+# P9-3 — tầng EVM. `alloy` full (feature mặc định: reqwest + rustls + `essentials` =
+# contract + provider-http + rpc-types + signer-local) là thứ cho: `sol!` (mã hoá ABI byte-identical),
+# `PrivateKeySigner` (ký EIP-1559 cục bộ), `Provider` (eth_call/eth_estimateGas/getCode/getTransactionCount).
+alloy = { workspace = true, features = ["essentials", "k256"] }
+# Runtime để `block_on` các lời gọi async của Alloy trong một façade ĐỒNG BỘ (engine không có runtime —
+# quyết định §3.1 của P9-2). Chỉ `rt`: đủ cho `Builder::new_current_thread()`.
+tokio = { workspace = true, features = ["rt"] }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+# CHỈ dùng trong TEST: ghim sha256 của fixture vàng (§E4). Không có phép ghim này thì "khớp fixture" chỉ
+# là khớp với một file ai cũng sửa được ⇒ sửa gold là test xanh im lặng (đúng lớp lỗi đã xảy ra với một
+# hằng số chép tay ở lượt làm dở trước). Đây là dev-dep nên KHÔNG vào binary phát hành.
+sha2 = "0.10"

@@ -1,0 +1,34 @@
+[package]
+name = "api"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "api"
+path = "src/main.rs"
+
+[dependencies]
+engine.workspace = true
+# `alloy` cho KIỂU EVM (Address/U256/B256) ở tầng HTTP — cùng phiên bản đã ghim ở P9-3 (đã biên dịch
+# sẵn trong `target/`), KHÔNG thêm crate mới nào vào cây.
+alloy.workspace = true
+axum.workspace = true
+# `sync` cho `tokio::sync::Mutex` của cache single-flight (app.rs) — feature CỘNG dồn vào workspace,
+# không thêm crate mới.
+tokio = { workspace = true, features = ["sync"] }
+# `fs` cho `ServeDir` (phục vụ `dashboard/dist/`); `trace` vẫn bật như khung P9-0.
+tower-http = { workspace = true, features = ["fs"] }
+serde.workspace = true
+serde_json.workspace = true
+# Đọc SQLite **CHỈ-ĐỌC** (`store.rs`) — cùng bản `bundled` của workspace.
+rusqlite.workspace = true
+# Feed công khai OKX + Kraken (`feeds.rs`): client ĐỒNG BỘ, chỉ gọi trong `spawn_blocking`
+# (bài học P9-3 §5: `block_on` lồng trong runtime tokio đang chạy ⇒ panic).
+# `rustls` (KHÔNG `rustls-tls`: reqwest 0.13 đổi tên feature) để không kéo OpenSSL; `json` để đọc body.
+# reqwest + rustls + aws-lc-rs đã có sẵn trong cây phụ thuộc (alloy dùng `reqwest-rustls-tls`).
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+# `tower` (ServiceExt::oneshot) dùng ở `app.rs` để tự phục vụ tệp tĩnh + trả 404 JSON cho route lạ.
+tower = { version = "0.5", features = ["util"] }

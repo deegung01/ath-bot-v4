@@ -1,0 +1,58 @@
+# ⚠ TEP DO WORKER DONG GOI SINH RA — khong nam trong cay cua brief (muc §2.5(b) cho phep bo sung
+#   tep con thieu). Ban GOC verbatim nam o `06_ma_van_hanh/workspace.Cargo.toml` (member: engine, api).
+#   Tep nay = ban goc, CHI doi 2 cho: `members` -> 06_ma_van_hanh/engine + 06_ma_van_hanh/api, va
+#   `engine = { path = "engine" }` -> path = "06_ma_van_hanh/engine" — de
+#   `cargo metadata --no-deps` va `cargo test -p engine --test backtest_year_1d` chay duoc NGAY tu goc
+#   goi da giai nen. `Cargo.lock` o goc goi cung la ban sao verbatim cua 06_ma_van_hanh/Cargo.lock.
+# ATH Bot — workspace Rust (P9-0: khung, chưa có logic giao dịch).
+#
+# 3 crate:
+#   engine/     lib  — lõi THUẦN (config, db, và sẽ chứa features/grid/exits/economics/capital/regime/cổng/pipeline)
+#   api/        bin  — Axum, phục vụ dashboard + điều khiển bot (CHỈ bind loopback)
+#   dashboard/  Vite + React + TS — KHÔNG phải crate cargo (build bằng npm), nằm cùng workspace theo tài liệu
+#
+# Ghi chú vận hành (máy 4 GB RAM): ~/.cargo/config.toml đặt `[build] jobs = 2` — GIỮ NGUYÊN, đừng tăng.
+[workspace]
+resolver = "2"
+members = ["06_ma_van_hanh/engine", "06_ma_van_hanh/api"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[workspace.dependencies]
+# --- crate nội bộ ---
+engine = { path = "06_ma_van_hanh/engine" }
+
+# --- web / API ---
+axum = "0.8.9"
+tokio = { version = "1.53", features = ["rt-multi-thread", "macros", "net", "signal", "time"] }
+tower-http = { version = "0.6", features = ["trace"] }
+
+# --- lưu dữ liệu (SCHEMA giữ nguyên §87/§120, xem build/p9/BRIEF_P9.md quyết định 3) ---
+# `bundled`: biên dịch SQLite bằng gcc MinGW có sẵn ⇒ không phụ thuộc sqlite của hệ điều hành.
+rusqlite = { version = "0.31", features = ["bundled"] }
+
+# --- serde / log (không telemetry) ---
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt"] }
+thiserror = "2"
+
+# --- EVM (P9-3 mới thêm vào `engine`) ---
+# CHỐT phiên bản ngay ở P9-0 để không ai đổi lén; CHƯA thêm vào member nào vì P9-0 chưa có code gọi tầng EVM
+# và alloy full là build nặng nhất dự án (lý do đầy đủ: build/p9/notes_P9-0.md §2).
+alloy = "1.8.3"
+
+# Binary `api` là thứ được đóng gói cùng launcher ⇒ bật strip cho bản release.
+[profile.release]
+strip = true
+
+# P9-3: alloy (≈150 crate: reqwest + rustls + hyper + k256 + syn-based proc-macro) là build nặng nhất dự án.
+# Máy này chỉ 3,93 GB RAM và ổ C còn ~11 GB. Tắt debuginfo ở profile dev:
+#  - RAM đỉnh mỗi lần `rustc` giảm rõ rệt (không ghi DWARF),
+#  - `target/` nhỏ hơn nhiều lần ⇒ không làm cạn ổ đĩa khi thêm alloy.
+# Đánh đổi: backtrace test không còn số dòng — chấp nhận được, bằng chứng của dự án là OUTPUT test + log.
+[profile.dev]
+debug = false
