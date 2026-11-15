@@ -14,7 +14,7 @@
 # Ghi chú vận hành (máy 4 GB RAM): ~/.cargo/config.toml đặt `[build] jobs = 2` — GIỮ NGUYÊN, đừng tăng.
 [workspace]
 resolver = "2"
-members = ["06_ma_van_hanh/engine", "06_ma_van_hanh/api"]
+members = ["06_ma_van_hanh/engine", "06_ma_van_hanh/api", "06_ma_van_hanh/launcher"]
 
 [workspace.package]
 version = "0.1.0"

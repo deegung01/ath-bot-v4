@@ -247,7 +247,8 @@ pub async fn trades_handler(
             "source": "SQLite chỉ-đọc: cycles (closed_ms IS NOT NULL) + `trades` (§4 — VẾ đã khớp của từng chu kỳ)",
             "note": db.note,
             "count": rows.len(),
-            "rows": rows,
+            "rows": &rows,
+            "trades": &rows,
         })
     })
     .await

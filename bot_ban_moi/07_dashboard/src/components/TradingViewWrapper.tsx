@@ -145,7 +145,7 @@ export function TradingViewWrapper({ candles, tf, onTfChange, height = 260 }: Tr
           <p className="small m-0">chưa có bản đọc /api/candles (nến ĐÃ ĐÓNG của bot: OKX là chuẩn, Kraken đối chiếu).</p>
         )
       ) : (
-        <div className="grid grid-cols-2 xl:grid-cols-4 gap-sm">
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-sm">
           <div className="row">
             <span className="k">nến nhận / xin</span>
             <span className="v none">

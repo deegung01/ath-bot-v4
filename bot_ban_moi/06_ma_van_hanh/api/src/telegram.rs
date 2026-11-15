@@ -412,6 +412,7 @@ pub async fn telegram_status_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     #[test]
     fn test_telegram_status_default() {

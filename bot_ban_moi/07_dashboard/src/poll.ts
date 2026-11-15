@@ -29,6 +29,10 @@ export const LEDGER_POLL_MS = 3000;
 export const CANDLES_POLL_MS = 60_000;
 /** `/health` miễn token nhưng vẫn là một lần gọi mạng ⇒ cùng nhịp trạng thái. */
 export const HEALTH_POLL_MS = 3000;
+/** `/api/telegram/status` thăm dò trạng thái bot 2 chiều. */
+export const TELEGRAM_POLL_MS = 3000;
+/** `/api/decisions` sự kiện quyết định gần nhất cho ticker. */
+export const DECISIONS_POLL_MS = 3000;
 /** `/api/alerts` chỉ đổi sau mỗi LƯỢT CHẠY (báo cáo) ⇒ nhịp thưa hơn là đủ và đỡ tải máy 4 GB RAM. */
 export const ALERTS_POLL_MS = 15_000;
 

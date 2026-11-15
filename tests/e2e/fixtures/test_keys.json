@@ -1,0 +1,40 @@
+{
+  "arbitrum": {
+    "chainId": 42161,
+    "networkName": "Arbitrum One",
+    "rpcUrl": "https://arb1.arbitrum.io/rpc",
+    "validAddresses": [
+      "0x95222290DD7278Aa3Ddd389Cc1E1d165CC4BAfe5",
+      "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45",
+      "0x61fFE014bA17989E743c5F6cB21bF9697530B21e",
+      "0x000000000000000000000000000000000000006c"
+    ],
+    "invalidAddresses": [
+      "0x123",
+      "0xZZZZ2290DD7278Aa3Ddd389Cc1E1d165CC4BAfe5",
+      "95222290DD7278Aa3Ddd389Cc1E1d165CC4BAfe5",
+      "So11111111111111111111111111111111111111112"
+    ],
+    "explorerBase": "https://arbiscan.io"
+  },
+  "solana": {
+    "chainId": "solana-mainnet",
+    "networkName": "Solana",
+    "rpcUrl": "https://api.mainnet-beta.solana.com",
+    "validAddresses": [
+      "So11111111111111111111111111111111111111112",
+      "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+      "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4"
+    ],
+    "invalidAddresses": [
+      "So11111111111111111111111111111111111111110",
+      "So1111111111111111111111111111111111111111O",
+      "So1111111111111111111111111111111111111111I",
+      "So1111111111111111111111111111111111111111l",
+      "0x95222290DD7278Aa3Ddd389Cc1E1d165CC4BAfe5",
+      "Short123"
+    ],
+    "explorerBase": "https://solscan.io"
+  }
+}

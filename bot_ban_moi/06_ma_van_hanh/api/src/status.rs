@@ -521,6 +521,7 @@ pub fn read_status_with_rpc_probe(state: &AppState, rpc_probe: crate::host::RpcP
     // nguồn là `null` (kèm note ở `disk.notes`), KHÔNG có nhánh nào biến "chưa đọc được" thành `0`/`{}`.
     let mut payload = json!({
         "generatedAtMs": now_ms,
+        "uptimeMs": state.uptime_ms(),
         "mode": state.config.mode.as_str(),
         "network": state.config.network.as_str(),
         "chainId": state.config.network.chain_id(),

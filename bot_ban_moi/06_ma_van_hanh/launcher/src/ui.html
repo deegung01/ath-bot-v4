@@ -1,0 +1,1010 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ATH Bot — Control Center</title>
+  <style>
+    :root {
+      --bg-void: #07090d;
+      --bg-surface: #0d1117;
+      --bg-elevated: #141a22;
+      --bg-input: #0a0e14;
+      --border-subtle: #212834;
+      --border-active: #323d4f;
+      --text-primary: #f0f6fc;
+      --text-secondary: #8b949e;
+      --text-muted: #586069;
+      --accent: #2dd4bf;
+      --accent-dim: rgba(45, 212, 191, 0.14);
+      --green: #10b981;
+      --green-dim: rgba(16, 185, 129, 0.14);
+      --amber: #f59e0b;
+      --amber-dim: rgba(245, 158, 11, 0.14);
+      --red: #ef4444;
+      --red-dim: rgba(239, 68, 68, 0.14);
+      --font-sans: "Segoe UI", system-ui, -apple-system, sans-serif;
+      --font-mono: "Cascadia Code", "Consolas", monospace;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    html, body {
+      height: 100%;
+      background: var(--bg-void);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 13px;
+      line-height: 1.45;
+      overflow: hidden;
+      user-select: none;
+    }
+
+    .app {
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+    }
+
+    /* Header */
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 18px;
+      background: var(--bg-surface);
+      border-bottom: 1px solid var(--border-subtle);
+      flex-shrink: 0;
+      gap: 12px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .brand-mark {
+      width: 28px;
+      height: 28px;
+      border-radius: 6px;
+      background: linear-gradient(135deg, #115e59, #0f172a);
+      border: 1px solid var(--accent);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-family: var(--font-mono);
+      font-weight: 700;
+      font-size: 12px;
+      color: var(--accent);
+      letter-spacing: -0.5px;
+    }
+
+    .brand-title {
+      font-size: 14px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+    }
+
+    .brand-sub {
+      font-size: 11px;
+      color: var(--text-secondary);
+    }
+
+    .tabs {
+      display: flex;
+      background: var(--bg-void);
+      border: 1px solid var(--border-subtle);
+      border-radius: 6px;
+      padding: 2px;
+      gap: 2px;
+    }
+
+    .tab-btn {
+      background: transparent;
+      border: none;
+      color: var(--text-secondary);
+      padding: 5px 14px;
+      border-radius: 4px;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background 0.15s, color 0.15s;
+    }
+
+    .tab-btn:hover { color: var(--text-primary); }
+    .tab-btn.active {
+      background: var(--bg-elevated);
+      color: var(--text-primary);
+      box-shadow: inset 0 0 0 1px var(--border-active);
+    }
+
+    .topbar-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      font-family: var(--font-mono);
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-elevated);
+      color: var(--text-secondary);
+    }
+
+    .badge.running { background: var(--green-dim); color: var(--green); border-color: rgba(16,185,129,0.35); }
+    .badge.starting { background: var(--amber-dim); color: var(--amber); border-color: rgba(245,158,11,0.35); }
+    .badge.error { background: var(--red-dim); color: var(--red); border-color: rgba(239,68,68,0.35); }
+    .badge.live { background: var(--red-dim); color: var(--red); border-color: rgba(239,68,68,0.4); }
+    .badge.paper { background: var(--accent-dim); color: var(--accent); border-color: rgba(45,212,191,0.3); }
+    .badge.dry_run { background: var(--amber-dim); color: var(--amber); border-color: rgba(245,158,11,0.3); }
+
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: currentColor;
+    }
+
+    /* Panels */
+    .panel {
+      display: none;
+      flex: 1;
+      min-height: 0;
+      padding: 16px 18px;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .panel.active { display: flex; }
+
+    /* Action Bar */
+    .action-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: 8px;
+      padding: 10px 14px;
+      flex-shrink: 0;
+    }
+
+    .btn-group {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    button {
+      font-family: var(--font-sans);
+      font-size: 12px;
+      font-weight: 600;
+      border-radius: 6px;
+      padding: 7px 14px;
+      border: 1px solid var(--border-active);
+      background: var(--bg-elevated);
+      color: var(--text-primary);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      white-space: nowrap;
+      flex-shrink: 0;
+      transition: background 0.12s, border-color 0.12s, opacity 0.12s;
+    }
+
+    button:hover:not(:disabled) {
+      background: #1c2430;
+      border-color: #465369;
+    }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    button:focus-visible, input:focus-visible, select:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 1px;
+    }
+
+    .btn-primary {
+      background: #0d9488;
+      border-color: #14b8a6;
+      color: #ffffff;
+    }
+    .btn-primary:hover:not(:disabled) { background: #0f766e; border-color: #2dd4bf; }
+
+    .btn-danger {
+      background: rgba(239, 68, 68, 0.12);
+      border-color: rgba(239, 68, 68, 0.4);
+      color: #fca5a5;
+    }
+    .btn-danger:hover:not(:disabled) { background: rgba(239, 68, 68, 0.22); border-color: var(--red); }
+
+    .btn-accent {
+      background: var(--accent-dim);
+      border-color: rgba(45, 212, 191, 0.4);
+      color: var(--accent);
+    }
+    .btn-accent:hover:not(:disabled) { background: rgba(45, 212, 191, 0.24); }
+
+    .btn-sm {
+      padding: 5px 10px;
+      font-size: 11px;
+      font-weight: 500;
+    }
+
+    /* 5 KPI Cards */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: 1.45fr 0.95fr 0.65fr 1.05fr 0.9fr;
+      gap: 10px;
+      flex-shrink: 0;
+    }
+
+    .kpi-card {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: 8px;
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .kpi-label {
+      font-size: 11px;
+      color: var(--text-secondary);
+      font-weight: 500;
+    }
+
+    .kpi-value {
+      font-family: var(--font-mono);
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text-primary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Log Terminal */
+    .terminal-card {
+      flex: 1;
+      min-height: 0;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: 8px;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    .terminal-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 12px;
+      border-bottom: 1px solid var(--border-subtle);
+      background: var(--bg-elevated);
+      flex-shrink: 0;
+    }
+
+    .terminal-title {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text-secondary);
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .terminal-body {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 10px 12px;
+      background: #06080b;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 1.55;
+      user-select: text;
+    }
+
+    .log-line { white-space: pre-wrap; word-break: break-all; color: #cbd5e1; }
+    .log-line.err { color: #f87171; }
+    .log-line.warn { color: #fbbf24; }
+    .log-line.ok { color: #34d399; }
+    .log-empty { color: var(--text-muted); font-style: italic; }
+
+    /* Settings Form */
+    .settings-scroll {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding-right: 4px;
+    }
+
+    .settings-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 14px;
+    }
+
+    .section-card {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: 8px;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+    }
+
+    .section-title {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--accent);
+      padding-bottom: 6px;
+      border-bottom: 1px solid var(--border-subtle);
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .field-row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+    }
+
+    .field-3 {
+      display: grid;
+      grid-template-columns: 1fr 1fr 1fr;
+      gap: 8px;
+    }
+
+    label {
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--text-secondary);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    label .hint {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      color: var(--text-muted);
+    }
+
+    .input-wrap {
+      display: flex;
+      gap: 6px;
+      align-items: center;
+    }
+
+    input, select {
+      width: 100%;
+      background: var(--bg-input);
+      border: 1px solid var(--border-subtle);
+      border-radius: 6px;
+      padding: 7px 10px;
+      color: var(--text-primary);
+      font-family: var(--font-mono);
+      font-size: 12px;
+    }
+
+    select { font-family: var(--font-sans); cursor: pointer; }
+    input::placeholder { color: var(--text-muted); }
+
+    /* Checklist */
+    .checklist {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      font-size: 12px;
+    }
+
+    .check-item {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      color: var(--text-secondary);
+    }
+    .check-item.ok { color: var(--green); }
+    .check-item.fail { color: var(--amber); }
+
+    /* Banner & Footer */
+    .banner {
+      padding: 9px 12px;
+      border-radius: 6px;
+      font-size: 12px;
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      flex-shrink: 0;
+    }
+    .banner.show { display: flex; }
+    .banner.ok { background: var(--green-dim); border: 1px solid rgba(16,185,129,0.4); color: #6ee7b7; }
+    .banner.err { background: var(--red-dim); border: 1px solid rgba(239,68,68,0.4); color: #fca5a5; }
+
+    .settings-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: 8px;
+      padding: 10px 14px;
+      flex-shrink: 0;
+    }
+
+    ::-webkit-scrollbar { width: 7px; height: 7px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: var(--border-active); border-radius: 4px; }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark">ATH</div>
+        <div>
+          <div class="brand-title">ATH Bot — Control Center</div>
+          <div class="brand-sub">Arbitrum One &amp; Solana • Loopback Desktop Shell</div>
+        </div>
+      </div>
+
+      <nav class="tabs" role="tablist" aria-label="Điều hướng chính">
+        <button class="tab-btn active" role="tab" aria-selected="true" data-tab="control" id="tab-control">Control Center</button>
+        <button class="tab-btn" role="tab" aria-selected="false" data-tab="settings" id="tab-settings">Cài đặt — Khoá &amp; Kết nối</button>
+      </nav>
+
+      <div class="topbar-right">
+        <span class="badge paper" id="hdr-mode">PAPER</span>
+        <span class="badge" id="hdr-status"><span class="dot"></span><span id="hdr-status-text">Đã dừng</span></span>
+      </div>
+    </header>
+
+    <!-- TAB 1: CONTROL CENTER -->
+    <main class="panel active" id="panel-control" role="tabpanel">
+      <div class="action-bar">
+        <div class="btn-group">
+          <button class="btn-primary" id="btn-start">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 3 20 12 6 21 6 3"/></svg>
+            <span>Khởi động Bot</span>
+          </button>
+          <button class="btn-danger" id="btn-stop" disabled>
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><rect x="4" y="4" width="16" height="16" rx="2"/></svg>
+            <span>Dừng</span>
+          </button>
+          <button id="btn-restart">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+            <span>Khởi động lại</span>
+          </button>
+        </div>
+        <div class="btn-group">
+          <button class="btn-accent" id="btn-dashboard">
+            <span>Mở Web Dashboard</span>
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <section class="kpi-grid" aria-label="Trạng thái hệ thống">
+        <div class="kpi-card">
+          <span class="kpi-label">Trạng thái</span>
+          <span class="kpi-value" id="kpi-status">Đã dừng</span>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">Mạng</span>
+          <span class="kpi-value" id="kpi-network">Arbitrum One</span>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">Chế độ</span>
+          <span class="kpi-value" id="kpi-mode">PAPER</span>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">Cổng</span>
+          <span class="kpi-value" id="kpi-port">127.0.0.1:8787</span>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">Ví</span>
+          <span class="kpi-value" id="kpi-wallet" title="">(Chưa cấu hình)</span>
+        </div>
+      </section>
+
+      <section class="terminal-card" aria-label="Nhật ký vận hành">
+        <div class="terminal-header">
+          <div class="terminal-title">
+            <span>Nhật ký vận hành</span>
+            <span class="badge" id="log-count">0 / 400</span>
+          </div>
+          <div class="btn-group">
+            <button class="btn-sm" id="btn-autoscroll" data-on="1">Tự cuộn: Bật</button>
+            <button class="btn-sm" id="btn-clear-logs">Xoá màn hình</button>
+          </div>
+        </div>
+        <div class="terminal-body" id="log-container">
+          <div class="log-empty">Chưa có nhật ký. Nhấn "Khởi động Bot" để chạy tiến trình backend.</div>
+        </div>
+      </section>
+    </main>
+
+    <!-- TAB 2: SETTINGS -->
+    <section class="panel" id="panel-settings" role="tabpanel">
+      <div class="banner" id="settings-banner" role="status">
+        <span id="settings-banner-text"></span>
+      </div>
+
+      <div class="settings-scroll">
+        <div class="settings-grid">
+          <!-- LEFT COLUMN -->
+          <div style="display:flex;flex-direction:column;gap:14px;">
+            <div class="section-card">
+              <div class="section-title">1. Mạng &amp; Chế độ giao dịch</div>
+              <div class="field-row">
+                <div class="field">
+                  <label for="in-network">Mạng (NETWORK)</label>
+                  <select id="in-network">
+                    <option value="Arbitrum One">Arbitrum One</option>
+                    <option value="Solana">Solana</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="in-mode">Chế độ (MODE)</label>
+                  <select id="in-mode">
+                    <option value="PAPER">PAPER (Mô phỏng)</option>
+                    <option value="DRY_RUN">DRY_RUN (Chạy thử)</option>
+                    <option value="LIVE">LIVE (Tiền thật)</option>
+                  </select>
+                </div>
+              </div>
+              <div class="field">
+                <label for="in-confirm">Xác nhận LIVE <span class="hint">LIVE_CONFIRM (gõ CONFIRM_LIVE)</span></label>
+                <input id="in-confirm" type="text" placeholder="Để trống nếu dùng PAPER / DRY_RUN" autocomplete="off" />
+              </div>
+            </div>
+
+            <div class="section-card">
+              <div class="section-title">2. Ví &amp; Khoá riêng (Bảo mật cao)</div>
+              <div class="field">
+                <label for="in-wallet">Địa chỉ ví <span class="hint">WALLET_ADDRESS</span></label>
+                <div class="input-wrap">
+                  <input id="in-wallet" type="text" placeholder="0x... hoặc địa chỉ Base58 Solana" autocomplete="off" />
+                  <button type="button" class="btn-sm" id="btn-toggle-wallet">Ẩn</button>
+                </div>
+              </div>
+              <div class="field">
+                <label for="in-privkey">Khoá riêng <span class="hint">PRIVATE_KEY (Che vĩnh viễn)</span></label>
+                <div class="input-wrap">
+                  <input id="in-privkey" type="password" placeholder="Nhập khoá mới để thay thế hoặc suy ra địa chỉ" autocomplete="off" />
+                  <button type="button" class="btn-sm btn-accent" id="btn-derive">Suy ra địa chỉ</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="section-card">
+              <div class="section-title">3. Kết nối RPC Node</div>
+              <div class="field">
+                <label for="in-rpc-primary">RPC chính <span class="hint">RPC_URL_PRIMARY</span></label>
+                <input id="in-rpc-primary" type="text" placeholder="https://arb1.arbitrum.io/rpc" />
+              </div>
+              <div class="field">
+                <label for="in-rpc-fallback">RPC dự phòng <span class="hint">RPC_URL_FALLBACK</span></label>
+                <input id="in-rpc-fallback" type="text" placeholder="https://..." />
+              </div>
+            </div>
+          </div>
+
+          <!-- RIGHT COLUMN -->
+          <div style="display:flex;flex-direction:column;gap:14px;">
+            <div class="section-card">
+              <div class="section-title">4. Web Dashboard &amp; Xác thực Loopback</div>
+              <div class="field-row">
+                <div class="field">
+                  <label for="in-host">Host (Loopback) <span class="hint">DASHBOARD_HOST</span></label>
+                  <select id="in-host">
+                    <option value="127.0.0.1">127.0.0.1</option>
+                    <option value="localhost">localhost</option>
+                    <option value="::1">::1</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="in-port">Cổng <span class="hint">DASHBOARD_PORT</span></label>
+                  <input id="in-port" type="number" min="1" max="65535" value="8787" />
+                </div>
+              </div>
+              <div class="field">
+                <label for="in-token">Bearer Token <span class="hint">DASHBOARD_AUTH_TOKEN</span></label>
+                <div class="input-wrap">
+                  <input id="in-token" type="password" placeholder="Nhấn Tạo để sinh 32-hex" autocomplete="off" />
+                  <button type="button" class="btn-sm btn-accent" id="btn-gen-token">Tạo</button>
+                  <button type="button" class="btn-sm" id="btn-toggle-token">Hiện</button>
+                  <button type="button" class="btn-sm" id="btn-copy-token">Copy</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="section-card">
+              <div class="section-title">5. Cảnh báo Telegram &amp; Giới hạn an toàn</div>
+              <div class="field-row">
+                <div class="field">
+                  <label for="in-tg-token">Telegram Bot Token</label>
+                  <input id="in-tg-token" type="password" placeholder="123456:ABC..." autocomplete="off" />
+                </div>
+                <div class="field">
+                  <label for="in-tg-chat">Telegram Chat ID</label>
+                  <input id="in-tg-chat" type="text" placeholder="-100..." autocomplete="off" />
+                </div>
+              </div>
+              <div class="field-3">
+                <div class="field">
+                  <label for="in-slippage">Max Slippage (bps)</label>
+                  <input id="in-slippage" type="number" min="1" max="5000" value="100" />
+                </div>
+                <div class="field">
+                  <label for="in-quote-age">Max Quote Age (ms)</label>
+                  <input id="in-quote-age" type="number" min="500" max="60000" value="5000" />
+                </div>
+                <div class="field">
+                  <label for="in-dev-bps">Max Feed Dev (bps)</label>
+                  <input id="in-dev-bps" type="number" min="1" max="5000" value="150" />
+                </div>
+              </div>
+            </div>
+
+            <div class="section-card">
+              <div class="section-title">6. Live Readiness Checklist</div>
+              <div class="checklist" id="readiness-list"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <footer class="settings-footer">
+        <div class="btn-group">
+          <button type="button" class="btn-danger" id="btn-clear-key">Xoá khoá (PRIVATE_KEY)</button>
+        </div>
+        <div class="btn-group">
+          <button type="button" id="btn-reload-env">Tải lại .env</button>
+          <button type="button" class="btn-primary" id="btn-save-env">Áp dụng / Lưu .env</button>
+        </div>
+      </footer>
+    </section>
+  </div>
+
+  <script>
+    const MASK = "••••••••";
+    let state = {
+      status: "stopped",
+      statusText: "Đã dừng",
+      network: "Arbitrum One",
+      mode: "PAPER",
+      port: "8787",
+      host: "127.0.0.1",
+      wallet: "",
+      hasPrivateKey: false,
+      autoScroll: true,
+      logSeq: 0,
+      clearedSeq: 0,
+      allLogs: []
+    };
+
+    function sendIpc(cmd, payload = {}) {
+      if (window.ipc && typeof window.ipc.postMessage === "function") {
+        window.ipc.postMessage(JSON.stringify({ cmd, ...payload }));
+      }
+    }
+
+    // Tab navigation
+    document.querySelectorAll(".tab-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const target = btn.dataset.tab;
+        document.querySelectorAll(".tab-btn").forEach((b) => {
+          const active = b.dataset.tab === target;
+          b.classList.toggle("active", active);
+          b.setAttribute("aria-selected", active ? "true" : "false");
+        });
+        document.querySelectorAll(".panel").forEach((p) => {
+          p.classList.toggle("active", p.id === `panel-${target}`);
+        });
+        if (target === "settings") {
+          sendIpc("load_settings");
+        }
+      });
+    });
+
+    // Control actions
+    document.getElementById("btn-start").addEventListener("click", () => sendIpc("start_bot"));
+    document.getElementById("btn-stop").addEventListener("click", () => sendIpc("stop_bot"));
+    document.getElementById("btn-restart").addEventListener("click", () => sendIpc("restart_bot"));
+    document.getElementById("btn-dashboard").addEventListener("click", () => sendIpc("open_dashboard"));
+
+    document.getElementById("btn-autoscroll").addEventListener("click", (e) => {
+      state.autoScroll = !state.autoScroll;
+      e.target.textContent = `Tự cuộn: ${state.autoScroll ? "Bật" : "Tắt"}`;
+    });
+
+    document.getElementById("btn-clear-logs").addEventListener("click", () => {
+      state.clearedSeq = state.logSeq;
+      renderLogs();
+    });
+
+    // Settings actions
+    document.getElementById("btn-toggle-wallet").addEventListener("click", (e) => {
+      const inp = document.getElementById("in-wallet");
+      const hidden = inp.type === "password";
+      inp.type = hidden ? "text" : "password";
+      e.target.textContent = hidden ? "Ẩn" : "Hiện";
+    });
+
+    document.getElementById("btn-toggle-token").addEventListener("click", (e) => {
+      const inp = document.getElementById("in-token");
+      const hidden = inp.type === "password";
+      inp.type = hidden ? "text" : "password";
+      e.target.textContent = hidden ? "Ẩn" : "Hiện";
+    });
+
+    document.getElementById("btn-copy-token").addEventListener("click", async (e) => {
+      const val = document.getElementById("in-token").value;
+      if (!val) return;
+      let copied = false;
+      try {
+        await navigator.clipboard.writeText(val);
+        copied = true;
+      } catch {
+        const ta = document.createElement("textarea");
+        ta.value = val;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        copied = document.execCommand("copy");
+        document.body.removeChild(ta);
+      }
+      if (copied) {
+        e.target.textContent = "Đã chép";
+        setTimeout(() => { e.target.textContent = "Copy"; }, 1200);
+      }
+    });
+
+    document.getElementById("btn-gen-token").addEventListener("click", () => sendIpc("gen_token"));
+
+    document.getElementById("btn-derive").addEventListener("click", () => {
+      const network = document.getElementById("in-network").value;
+      const privateKey = document.getElementById("in-privkey").value;
+      sendIpc("derive_address", { network, privateKey });
+    });
+
+    document.getElementById("btn-reload-env").addEventListener("click", () => sendIpc("load_settings"));
+
+    document.getElementById("btn-clear-key").addEventListener("click", () => {
+      if (confirm("Xoá PRIVATE_KEY khỏi tệp .env? Bot sẽ không thể ký lệnh LIVE cho tới khi bạn nhập lại.")) {
+        sendIpc("clear_private_key");
+      }
+    });
+
+    document.getElementById("btn-save-env").addEventListener("click", () => {
+      sendIpc("save_settings", {
+        network: document.getElementById("in-network").value,
+        mode: document.getElementById("in-mode").value,
+        liveConfirm: document.getElementById("in-confirm").value,
+        wallet: document.getElementById("in-wallet").value,
+        privateKey: document.getElementById("in-privkey").value,
+        rpcPrimary: document.getElementById("in-rpc-primary").value,
+        rpcFallback: document.getElementById("in-rpc-fallback").value,
+        host: document.getElementById("in-host").value,
+        port: document.getElementById("in-port").value,
+        token: document.getElementById("in-token").value,
+        tgToken: document.getElementById("in-tg-token").value,
+        tgChat: document.getElementById("in-tg-chat").value,
+        maxSlippageBps: document.getElementById("in-slippage").value,
+        maxQuoteAgeMs: document.getElementById("in-quote-age").value,
+        maxFeedDevBps: document.getElementById("in-dev-bps").value
+      });
+    });
+
+    // Auto-switch default RPC URL when changing network if still using the default
+    const DEFAULT_RPCS = {
+      "Arbitrum One": "https://arb1.arbitrum.io/rpc",
+      "Solana": "https://api.mainnet-beta.solana.com"
+    };
+    document.getElementById("in-network").addEventListener("change", (e) => {
+      const rpcEl = document.getElementById("in-rpc-primary");
+      const cur = rpcEl.value.trim();
+      if (!cur || cur === DEFAULT_RPCS["Arbitrum One"] || cur === DEFAULT_RPCS["Solana"]) {
+        rpcEl.value = DEFAULT_RPCS[e.target.value] || "";
+      }
+      updateChecklist();
+    });
+
+    // Update readiness checklist live on input
+    ["in-network", "in-mode", "in-confirm", "in-wallet", "in-privkey", "in-rpc-primary", "in-token"].forEach((id) => {
+      document.getElementById(id).addEventListener("input", updateChecklist);
+      document.getElementById(id).addEventListener("change", updateChecklist);
+    });
+
+    function shortenWallet(w) {
+      if (!w) return "(Chưa cấu hình)";
+      if (w.length <= 14) return w;
+      return `${w.slice(0, 6)}…${w.slice(-4)}`;
+    }
+
+    function updateChecklist() {
+      const net = document.getElementById("in-network").value;
+      const mode = document.getElementById("in-mode").value;
+      const confirmVal = document.getElementById("in-confirm").value.trim();
+      const wallet = document.getElementById("in-wallet").value.trim();
+      const priv = document.getElementById("in-privkey").value.trim();
+      const rpc = document.getElementById("in-rpc-primary").value.trim();
+      const tok = document.getElementById("in-token").value.trim();
+
+      const hasKey = (priv && priv !== MASK) || state.hasPrivateKey;
+      const checks = [
+        { ok: net === "Arbitrum One" || net === "Solana", text: `Mạng hợp lệ (${net})` },
+        { ok: wallet.length >= 32, text: "WALLET_ADDRESS đã điền" },
+        { ok: hasKey, text: "PRIVATE_KEY đã cấu hình (che vĩnh viễn)" },
+        { ok: rpc.startsWith("http://") || rpc.startsWith("https://"), text: "RPC_URL_PRIMARY hợp lệ" },
+        { ok: tok.length >= 16, text: "DASHBOARD_AUTH_TOKEN đủ độ dài (≥ 16 ký tự)" },
+        { ok: mode !== "LIVE" || confirmVal === "CONFIRM_LIVE", text: mode === "LIVE" ? "LIVE_CONFIRM = CONFIRM_LIVE" : `Chế độ an toàn (${mode})` }
+      ];
+
+      const el = document.getElementById("readiness-list");
+      el.innerHTML = "";
+      checks.forEach((c) => {
+        const div = document.createElement("div");
+        div.className = `check-item ${c.ok ? "ok" : "fail"}`;
+        div.textContent = `${c.ok ? "✓" : "○"} ${c.text}`;
+        el.appendChild(div);
+      });
+    }
+
+    function showBanner(ok, msg) {
+      const b = document.getElementById("settings-banner");
+      b.className = `banner show ${ok ? "ok" : "err"}`;
+      document.getElementById("settings-banner-text").textContent = msg;
+    }
+
+    function renderLogs() {
+      const box = document.getElementById("log-container");
+      const newCount = Math.max(0, state.logSeq - state.clearedSeq);
+      const visible = newCount >= state.allLogs.length
+        ? state.allLogs
+        : state.allLogs.slice(state.allLogs.length - newCount);
+      document.getElementById("log-count").textContent = `${state.allLogs.length} / 400`;
+
+      if (visible.length === 0) {
+        box.innerHTML = '<div class="log-empty">Chưa có nhật ký.</div>';
+        return;
+      }
+
+      const frag = document.createDocumentFragment();
+      visible.forEach((line) => {
+        const div = document.createElement("div");
+        let cls = "log-line";
+        if (line.includes("[LỖI]") || line.includes("ERROR") || line.includes("FAIL")) cls += " err";
+        else if (line.includes("[CẢNH BÁO]") || line.includes("WARN")) cls += " warn";
+        else if (line.includes("sẵn sàng") || line.includes("ARGX_API_OK") || line.includes("OK")) cls += " ok";
+        div.className = cls;
+        div.textContent = line;
+        frag.appendChild(div);
+      });
+
+      box.innerHTML = "";
+      box.appendChild(frag);
+      if (state.autoScroll) {
+        box.scrollTop = box.scrollHeight;
+      }
+    }
+
+    // Called from Rust via evaluate_script
+    window.__ATH_ON_STATE__ = function (payload) {
+      state.status = payload.status;
+      state.statusText = payload.statusText;
+      state.network = payload.network;
+      state.mode = payload.mode;
+      state.port = payload.port;
+      state.host = payload.host || "127.0.0.1";
+      state.wallet = payload.wallet || "";
+      state.hasPrivateKey = !!payload.hasPrivateKey;
+
+      const hdrStatus = document.getElementById("hdr-status");
+      hdrStatus.className = `badge ${payload.status}`;
+      document.getElementById("hdr-status-text").textContent = payload.statusText;
+
+      const hdrMode = document.getElementById("hdr-mode");
+      hdrMode.className = `badge ${payload.mode.toLowerCase()}`;
+      hdrMode.textContent = payload.mode;
+
+      document.getElementById("kpi-status").textContent = payload.statusText;
+      document.getElementById("kpi-network").textContent = payload.network;
+      document.getElementById("kpi-mode").textContent = payload.mode;
+      document.getElementById("kpi-port").textContent = `${state.host}:${payload.port}`;
+
+      const kpiWallet = document.getElementById("kpi-wallet");
+      kpiWallet.textContent = shortenWallet(state.wallet);
+      kpiWallet.title = state.wallet || "(Chưa cấu hình)";
+
+      const isRunningOrStarting = payload.status === "running" || payload.status === "starting";
+      document.getElementById("btn-start").disabled = isRunningOrStarting;
+      document.getElementById("btn-stop").disabled = !isRunningOrStarting;
+
+      if (Array.isArray(payload.logs)) {
+        const nextSeq = typeof payload.logSeq === "number" ? payload.logSeq : payload.logs.length;
+        if (nextSeq < state.clearedSeq) state.clearedSeq = 0;
+        if (nextSeq !== state.logSeq || payload.logs.length !== state.allLogs.length) {
+          state.logSeq = nextSeq;
+          state.allLogs = payload.logs;
+          renderLogs();
+        }
+      }
+    };
+
+    window.__ATH_ON_SETTINGS__ = function (cfg) {
+      state.hasPrivateKey = !!cfg.hasPrivateKey;
+      document.getElementById("in-network").value = cfg.network || "Arbitrum One";
+      document.getElementById("in-mode").value = cfg.mode || "PAPER";
+      document.getElementById("in-confirm").value = cfg.liveConfirm || "";
+      document.getElementById("in-wallet").value = cfg.wallet || "";
+      document.getElementById("in-privkey").value = cfg.hasPrivateKey ? MASK : "";
+      document.getElementById("in-rpc-primary").value = cfg.rpcPrimary || "";
+      document.getElementById("in-rpc-fallback").value = cfg.rpcFallback || "";
+      document.getElementById("in-host").value = cfg.host || "127.0.0.1";
+      document.getElementById("in-port").value = cfg.port || "8787";
+      document.getElementById("in-token").value = cfg.token || "";
+      document.getElementById("in-tg-token").value = cfg.tgToken || "";
+      document.getElementById("in-tg-chat").value = cfg.tgChat || "";
+      document.getElementById("in-slippage").value = cfg.maxSlippageBps || "100";
+      document.getElementById("in-quote-age").value = cfg.maxQuoteAgeMs || "5000";
+      document.getElementById("in-dev-bps").value = cfg.maxFeedDevBps || "150";
+      updateChecklist();
+    };
+
+    window.__ATH_ON_TOKEN__ = function (token) {
+      document.getElementById("in-token").value = token;
+      updateChecklist();
+    };
+
+    window.__ATH_ON_DERIVE__ = function (res) {
+      if (res.ok) {
+        document.getElementById("in-wallet").value = res.address;
+        showBanner(true, `Đã suy ra địa chỉ ${res.network}: ${res.address}`);
+        updateChecklist();
+      } else {
+        showBanner(false, res.error || "Không thể suy ra địa chỉ");
+      }
+    };
+
+    window.__ATH_ON_SAVE_RESULT__ = function (res) {
+      showBanner(!!res.ok, res.message || "");
+      if (res.ok && res.clearedKey) {
+        document.getElementById("in-privkey").value = "";
+        state.hasPrivateKey = false;
+      } else if (res.ok && document.getElementById("in-privkey").value.trim() && document.getElementById("in-privkey").value.trim() !== MASK) {
+        document.getElementById("in-privkey").value = MASK;
+        state.hasPrivateKey = true;
+      }
+      updateChecklist();
+    };
+
+    // Initial handshake on load
+    window.addEventListener("DOMContentLoaded", () => {
+      updateChecklist();
+      sendIpc("init");
+    });
+  </script>
+</body>
+</html>

@@ -1,0 +1,229 @@
+==============================================================================
+ATH BOT END-TO-END VERIFICATION LOG
+Execution Date UTC: 2026-11-14 16:46:52
+==============================================================================
+
+------------------------------------------------------------------------------
+START: Tier 1: Feature Coverage (tier1_feature_coverage.ps1)
+------------------------------------------------------------------------------
+==========================================================
+ TIER 1: FEATURE COVERAGE E2E TEST SUITE
+==========================================================
+
+=== [SUITE] Feature Area 1: Launcher Binary & Subsystem ===
+  [PASS] 1.1: Launcher executable ATH-Bot.exe exists in root and release directory
+  [PASS] 1.2: Launcher executable is compiled targeting Windows GUI Subsystem (2)
+  [PASS] 1.3: Launcher Win32 Job Object supervision: imports SetInformationJobObject and AssignProcessToJobObject
+  [PASS] 1.4: Elimination of Go dependencies: host environment has zero Go build toolchain requirements
+  [PASS] 1.5: Binary file architecture: 64-bit PE32+ executable with valid size
+
+=== [SUITE] Feature Area 2: Configuration & Security UI Invariants ===
+  [PASS] 2.1: Network selection invariant: strictly supports Arbitrum One and Solana
+  [PASS] 2.2: Private key and token masking UI invariant in built dashboard dist assets
+  [PASS] 2.3: Dashboard in-place crypto token generator in built dashboard dist and launcher
+  [PASS] 2.4: Network dropdown UI invariant in built dashboard dist: strictly Arbitrum One and Solana
+  [PASS] 2.5: Atomic .env persistence: configuration reload applies updates while preserving backup schema
+
+=== [SUITE] Feature Area 3: REST API & Loopback Binding ===
+  [PASS] 3.1: Backend strictly binds to loopback 127.0.0.1
+  [PASS] 3.2: Backend refuses to bind to non-loopback 0.0.0.0 with HostNotLoopback error
+  [PASS] 3.3: Backend refuses to bind to external IP 192.168.1.1
+  [PASS] 3.4: /health endpoint is unauthenticated and returns ok: true, local: true
+  [PASS] 3.5: /api/status enforces Authorization: Bearer <token> (returns 200 with valid token)
+  [PASS] 3.6: Query param token ?token=... is explicitly rejected with 401 Unauthorized
+  [PASS] 3.7: Missing Authorization header returns 401 Unauthorized
+  [PASS] 3.8: Constant-time check: tokens of varying invalid lengths return 401 uniformly
+
+=== [SUITE] Feature Area 4: Core Endpoints & Data Delivery ===
+  [PASS] 4.1: GET /api/status returns operational schema (mode, uptimeMs, haltState, chain)
+  [PASS] 4.2: GET /api/market returns market data schema (pool, fee tier, quotes, feed deviation)
+  [PASS] 4.3: GET /api/candles returns valid TradingView OHLCV candle bars array
+  [PASS] 4.4: GET /api/ledger returns ledger history and total trades summary
+  [PASS] 4.5: GET /api/trades returns trade history schema
+  [PASS] 4.6: GET /api/telegram/status returns local long-polling status schema
+
+=== [SUITE] Feature Area 5: Multi-Chain Contracts (Arbitrum & Solana) ===
+  [PASS] 5.1: Arbitrum EVM address format validation (0x + 40 hex chars)
+  [PASS] 5.2: Arbitrum Chain ID validation (42161) and RPC endpoint
+  [PASS] 5.3: Solana Base58 address validation (32..=44 chars, valid Base58 alphabet)
+  [PASS] 5.4: Solana Chain ID validation (solana-mainnet / 101) and mints (SOL, USDT, USDC)
+  [PASS] 5.5: Solana base fee contract (5,000 lamports base fee calculation)
+  [PASS] 5.6: Solana priority fee model calculation (5000 + (CU * micro_lamports / 1,000,000))
+
+=== [SUITE] Feature Area 6: Local 2-Way Telegram Bot ===
+  [PASS] 6.1: Telegram status endpoint reports local polling state (no external central server)
+  [PASS] 6.2: Telegram access control / single-user chat ID gating: unconfigured bot reports disabled
+  [PASS] 6.3: Telegram status payload contract: verifies { enabled, active, chatId, pollCount, botUsername, lastQuery, lastReply, error }
+  [PASS] 6.4: Operational status reflection: API status reports consistent mode and network matching Telegram reporting
+  [PASS] 6.5: Telegram bot operates strictly local long-polling without external webhooks
+
+=== [SUITE] Feature Area 7: Emergency Kill Switch Lifecycle ===
+  [PASS] 7.1: POST /api/halt requires authentication (unauthenticated returns 401)
+  [PASS] 7.2: POST /api/halt creates ./data/HALT file and returns halted status
+  [PASS] 7.3: POST /api/halt is idempotent (calling twice succeeds without error)
+  [PASS] 7.4: POST /api/resume deletes ./data/HALT file and resumes engine
+  [PASS] 7.5: POST /api/resume is idempotent
+
+=== [SUITE] Feature Area 8: Commercial Packaging & Distribution ===
+  [PASS] 8.1: Distribution folder release/ATH-Bot/ contains strictly 0 .bat and 0 .cmd files
+  [PASS] 8.2: Distribution archive release/ATH-Bot-v1.0.0-windows-x64.zip contains strictly 0 .bat and 0 .cmd files
+  [PASS] 8.3: Distribution contains native executables ATH-Bot.exe and ath_bot.exe
+  [PASS] 8.4: Distribution contains static web assets in dashboard/dist/
+  [PASS] 8.5: Distribution contains documentation and configuration template .env.example
+
+Tier 1 Feature Coverage Complete: Total: 45, Passed: 45, Failed: 0
+
+END: Tier 1: Feature Coverage - Status: PASSED, Passed: 45, Failed: 0, Time: 27.73s
+
+------------------------------------------------------------------------------
+START: Tier 2: Boundary & Corner Cases (tier2_boundary_corner.ps1)
+------------------------------------------------------------------------------
+==========================================================
+ TIER 2: BOUNDARY & CORNER CASES E2E TEST SUITE
+==========================================================
+
+=== [SUITE] Boundary Domain 1: Auth Token Boundaries ===
+  [PASS] 1.1: Empty auth token in .env causes startup refusal (ConfigError::MissingToken)
+  [PASS] 1.2: Whitespace-only auth token in .env rejected
+  [PASS] 1.3: Empty Bearer token in request header returns 401
+  [PASS] 1.4: Bearer token with arbitrary whitespace returns 401
+  [PASS] 1.5: Oversized token (10,000 characters) returns 401 without buffer overflow or crash
+  [PASS] 1.6: Token with non-ASCII or control characters returns 401
+
+=== [SUITE] Boundary Domain 2: Host & Port Validation Boundaries ===
+  [PASS] 2.1: Host 0.0.0.0 startup failure
+  [PASS] 2.2: Host 192.168.1.1 startup failure
+  [PASS] 2.3: Host normalization: LocalHost with mixed case and trailing space resolves to loopback
+  [PASS] 2.4: Port boundary: Port 0 rejected
+  [PASS] 2.5: Port boundary: Port 65536 rejected (overflow > u16)
+
+=== [SUITE] Boundary Domain 3: Operating Mode Boundaries ===
+  [PASS] 3.1: Invalid mode MODE='FAST' rejected during startup
+  [PASS] 3.2: Empty mode MODE='' safely defaults to DRY_RUN
+  [PASS] 3.3: MODE='DRY_RUN' accepted and verified
+  [PASS] 3.4: MODE='LIVE' accepted and verified
+  [PASS] 3.5: MODE='PAPER' accepted and verified
+
+=== [SUITE] Boundary Domain 4: Address & Key Validation Boundaries ===
+  [PASS] 4.1: Solana address containing forbidden Base58 character '0' (zero) rejected
+  [PASS] 4.2: Solana address containing forbidden Base58 character 'O' (capital o) rejected
+  [PASS] 4.3: Solana address containing forbidden Base58 character 'I' (capital i) rejected
+  [PASS] 4.4: Solana address containing forbidden Base58 character 'l' (lowercase L) rejected
+  [PASS] 4.5: EVM 0x address rejected by Solana validator
+  [PASS] 4.6: Solana Base58 address rejected by EVM validator
+
+=== [SUITE] Boundary Domain 5: Solana Fee Calculation Boundaries ===
+  [PASS] 5.1: Compute units = 0, priority fee = 0 returns exactly 5,000 lamports base fee
+  [PASS] 5.2: Compute units = 200,000, priority = 50,000 micro-lamports returns 15,000 lamports
+  [PASS] 5.3: High compute units (1,400,000) and priority fee (1,000,000) returns 1,405,000 lamports without overflow
+  [PASS] 5.4: Zero sol_usd price conversion returns .00 USD fee
+  [PASS] 5.5: Standard conversion at /SOL produces exact floating point value
+
+=== [SUITE] Boundary Domain 6: Solana / Jupiter Quote Simulation Boundaries ===
+  [PASS] 6.1: Real backend GET /api/market returns Jupiter v6 route with valid Solana mint contracts
+  [PASS] 6.2: Real backend Jupiter quote simulation calculation produces valid amounts and slippage threshold
+  [PASS] 6.3: Real backend Solana fee model calculation (5,000 lamports base + 200,000 CU priority)
+  [PASS] 6.4: Real backend Solana fee USD conversion delivered
+  [PASS] 6.5: Real backend Jupiter route plan step validation
+
+=== [SUITE] Boundary Domain 7: Telegram Edge Cases ===
+  [PASS] 7.1: Unconfigured Telegram credentials report disabled in /api/telegram/status
+  [PASS] 7.2: Whitespace in TELEGRAM_CHAT_ID is normalized and trimmed by backend
+  [PASS] 7.3: Telegram status endpoint remains responsive and operational when bot is halted
+  [PASS] 7.4: Rapid querying rate: 10 successive rapid queries to /api/telegram/status succeed without deadlocks
+  [PASS] 7.5: Unauthenticated access to /api/telegram/status is strictly rejected with 401 Unauthorized
+
+=== [SUITE] Boundary Domain 8: Emergency Kill-Switch Boundaries ===
+  [PASS] 8.1: Malformed KILL_SWITCH='1' or 'yes' rejected during config load
+  [PASS] 8.2: KILL_SWITCH='true' in .env halts system permanently and cannot be un-halted by POST /api/resume
+  [PASS] 8.3: HALT file creation in nested path handles gracefully without UTF-8 BOM
+  [PASS] 8.4: Rapid halt/resume toggle cycles (10 iterations) maintain consistency
+  [PASS] 8.5: DELETE /api/halt behaves identically to POST /api/resume
+
+Tier 2 Boundary & Corner Cases Complete: Total: 42, Passed: 42, Failed: 0
+
+END: Tier 2: Boundary & Corner Cases - Status: PASSED, Passed: 42, Failed: 0, Time: 25.67s
+
+------------------------------------------------------------------------------
+START: Tier 3: Cross-Feature Combinations (tier3_cross_feature.ps1)
+------------------------------------------------------------------------------
+==========================================================
+ TIER 3: CROSS-FEATURE COMBINATIONS E2E TEST SUITE
+==========================================================
+
+=== [SUITE] Cross-Feature 1: Network Change + Parameter Persistence ===
+  [PASS] CF-1: Switching .env from Arbitrum One to Solana updates chain_id and explorer links
+
+=== [SUITE] Cross-Feature 2: Token Update + API Re-Authentication ===
+  [PASS] CF-2: Changing DASHBOARD_AUTH_TOKEN invalidates prior token and enforces new bearer token
+
+=== [SUITE] Cross-Feature 3: Telegram Bot Status Query State ===
+  [PASS] CF-3: Telegram bot operational status reflects HALTED vs RUNNING state transitions
+
+=== [SUITE] Cross-Feature 4: Multi-Chain Arbitrum vs Solana Contracts ===
+  [PASS] CF-4: Arbitrum (L2 gas + L1 calldata fee) vs Solana (Base58 ed25519, 5k lamports + priority CU)
+
+=== [SUITE] Cross-Feature 5: Kill Switch Activation on Trade Intent & Health ===
+  [PASS] CF-5: data/HALT stops trade intent while /health and /api/status still report halt state
+
+=== [SUITE] Cross-Feature 6: Mode Change Persistence ===
+  [PASS] CF-6: Mode change PAPER to DRY_RUN persists and reflects in /api/status
+
+=== [SUITE] Cross-Feature 7: Loopback Binding + Uniform Bearer Auth ===
+  [PASS] CF-7: Loopback endpoint enforces auth uniformly across GET, POST, and DELETE methods
+
+=== [SUITE] Cross-Feature 8: Dynamic Block Explorer Link Generation ===
+  [PASS] CF-8: Block explorer link generation cross Arbitrum vs Solana given trade/wallet state
+
+=== [SUITE] Cross-Feature 9: Kill Switch Trigger Synchronization ===
+  [PASS] CF-9: POST /api/halt updates both REST API /api/status and Telegram status simultaneously
+
+=== [SUITE] Cross-Feature 10: Engine Recovery State Cleanup ===
+  [PASS] CF-10: POST /api/resume cleans up data/HALT and restores normal operational status
+
+Tier 3 Cross-Feature Combinations Complete: Total: 10, Passed: 10, Failed: 0
+
+END: Tier 3: Cross-Feature Combinations - Status: PASSED, Passed: 10, Failed: 0, Time: 17.29s
+
+------------------------------------------------------------------------------
+START: Tier 4: Real-World Application Scenarios (tier4_real_world_scenarios.ps1)
+------------------------------------------------------------------------------
+==========================================================
+ TIER 4: REAL-WORLD APPLICATION SCENARIOS E2E TEST SUITE
+==========================================================
+
+=== [SUITE] Scenario 1: Cold Start & Health Handshake ===
+  [PASS] Scenario 1: Cold start launcher check, backend startup, loopback bind, unauthenticated /health ping
+
+=== [SUITE] Scenario 2: Authenticated Operational Lifecycle ===
+  [PASS] Scenario 2: Bearer token generation, /api/status, /api/market, /api/candles, /api/ledger inspection
+
+=== [SUITE] Scenario 3: Emergency Kill Switch & Engine Recovery ===
+  [PASS] Scenario 3: Active engine, POST /api/halt, verify data/HALT, check status, POST /api/resume, verify recovery
+
+=== [SUITE] Scenario 4: Multi-Chain Configuration Switching ===
+  [PASS] Scenario 4: Switch from Arbitrum One to Solana, restart engine, verify chain status, address format, and fee model
+
+=== [SUITE] Scenario 5: Commercial Packaging & Security Audit ===
+  [PASS] Scenario 5: Inspect release/ATH-Bot/, check PE headers for Windows GUI subsystem 2 on ATH-Bot.exe, verify strictly 0 .bat and 0 .cmd
+
+Tier 4 Real-World Application Scenarios Complete: Total: 5, Passed: 5, Failed: 0
+
+END: Tier 4: Real-World Application Scenarios - Status: PASSED, Passed: 5, Failed: 0, Time: 13.42s
+
+==============================================================================
+E2E SUITE EXECUTION SUMMARY
+==============================================================================
+
+TierName                                 Status Passed Failed DurationS
+--------                                 ------ ------ ------ ---------
+Tier 1: Feature Coverage                 PASSED     45      0     27.73
+Tier 2: Boundary & Corner Cases          PASSED     42      0     25.67
+Tier 3: Cross-Feature Combinations       PASSED     10      0     17.29
+Tier 4: Real-World Application Scenarios PASSED      5      0     13.42
+
+
+
+Overall Metrics: Total Passed: 102 | Total Failed: 0 | Execution Time: 84.12s
+Completion Time UTC: 2026-11-14 16:48:18
+>>> VERDICT: ALL E2E TIERS PASSED (100% SUCCESS) <<<

@@ -23,6 +23,7 @@ import { Header, type DashboardTab } from './Header';
 import { describeFailure } from './api';
 import { CANDLE_BARS } from './chart/tv';
 import { DecisionCard } from './components/DecisionCard';
+import { EventLogTicker } from './components/EventLogTicker';
 import { StatusPanel } from './components/StatusPanel';
 import { TradesTable } from './components/TradesTable';
 import { TradingViewWrapper } from './components/TradingViewWrapper';
@@ -69,6 +70,7 @@ export default function App(): ReactNode {
   // Token: CHỈ trong bộ nhớ của phiên này. `draft` là ô nhập, `token` là giá trị đã ÁP DỤNG.
   const [draft, setDraft] = useState('');
   const [token, setToken] = useState('');
+  const [selectedNetwork, setSelectedNetwork] = useState<string | null>(null);
   const [tf, setTf] = useState('1H');
   const [range, setRange] = useState('today');
   const [activeTab, setActiveTab] = useState<DashboardTab>('overview');
@@ -140,7 +142,8 @@ export default function App(): ReactNode {
           setActiveTab(tab);
           window.scrollTo({ top: 0, behavior: 'smooth' });
         }}
-        network={status.data?.network ?? market.data?.swap?.network}
+        network={selectedNetwork ?? status.data?.network ?? market.data?.swap?.network}
+        onSelectNetwork={setSelectedNetwork}
         gasGwei={status.data?.gasGwei}
         priorityFeeMicroLamports={status.data?.priorityFeeMicroLamports ?? market.data?.swap?.priorityFeeMicroLamports}
         computeUnits={status.data?.computeUnits ?? market.data?.swap?.computeUnits}
@@ -149,52 +152,65 @@ export default function App(): ReactNode {
         explorer={ledger.data?.explorer}
         tokenIn={market.data?.pool?.pair?.tokenIn}
         tokenOut={market.data?.pool?.pair?.tokenOut}
+        walletAddress={status.data?.wallet?.address}
+        nowMs={nowMs}
       />
       <main className="main">
         {/* TAB 1: TỔNG QUAN — Lưới 3 cột chuẩn 260px | 1fr | 340px theo mau_thiet_ke/tongquan.html */}
         {activeTab === 'overview' && (
-          <div className="grid3">
-            <aside className="col" aria-label="Cột trạng thái: MODE, GAS, RISK, EQUITY, TIER">
-              <StatusPanel status={status} alerts={alerts} health={health} market={market} nowMs={nowMs} onRefresh={refreshStatus} />
-            </aside>
+          <div className="flex flex-col gap-xl">
+            <div className="grid3">
+              <aside className="col" aria-label="Cột trạng thái: MODE, GAS, RISK, EQUITY, TIER">
+                <StatusPanel status={status} alerts={alerts} health={health} market={market} nowMs={nowMs} onRefresh={refreshStatus} />
+              </aside>
 
-            <div className="col" aria-label="Cột quyết định, KPI và biểu đồ nến">
-              <DecisionCard
-                status={status}
-                market={market}
-                nowMs={nowMs}
-                onRefresh={refreshDecision}
-                onViewSwapDetail={() => {
-                  setActiveTab('swap');
-                  window.scrollTo({ top: 0, behavior: 'smooth' });
-                }}
-              />
+              <div className="col" aria-label="Cột quyết định, KPI và biểu đồ nến">
+                <DecisionCard
+                  status={status}
+                  market={market}
+                  nowMs={nowMs}
+                  onRefresh={refreshDecision}
+                  onViewSwapDetail={() => {
+                    setActiveTab('swap');
+                    window.scrollTo({ top: 0, behavior: 'smooth' });
+                  }}
+                />
 
-              <section className="card flex flex-col gap-md min-w-0" aria-label="Biểu đồ nến">
-                <div className="flex items-center gap-md flex-wrap min-w-0">
-                  <h2 className="lbl m-0">Biểu đồ nến</h2>
-                  <span className="grow" />
-                  <a
-                    href="#chart"
-                    onClick={(e) => {
-                      e.preventDefault();
-                      setActiveTab('telemetry');
-                      setTimeout(() => {
-                        const el = document.getElementById('chart');
-                        el?.scrollIntoView({ behavior: 'smooth' });
-                      }, 50);
-                    }}
-                  >
-                    chi tiết §3 (đối chiếu 2 nguồn) ↓
-                  </a>
-                </div>
-                <TradingViewWrapper candles={candles} tf={tf} onTfChange={setTf} height={280} />
-              </section>
+                <section className="card flex flex-col gap-md min-w-0" aria-label="Biểu đồ nến">
+                  <div className="flex items-center gap-md flex-wrap min-w-0">
+                    <h2 className="lbl m-0">Biểu đồ nến</h2>
+                    <span className="grow" />
+                    <a
+                      href="#chart"
+                      onClick={(e) => {
+                        e.preventDefault();
+                        setActiveTab('telemetry');
+                        setTimeout(() => {
+                          const el = document.getElementById('chart');
+                          el?.scrollIntoView({ behavior: 'smooth' });
+                        }, 50);
+                      }}
+                    >
+                      chi tiết §3 (đối chiếu 2 nguồn) ↓
+                    </a>
+                  </div>
+                  <TradingViewWrapper candles={candles} tf={tf} onTfChange={setTf} height={280} />
+                </section>
+              </div>
+
+              <aside className="col" aria-label="Cột giao dịch: bảng lọc, tổng PnL, cảnh báo nguồn">
+                <TradesTable poll={ledger} range={range} onRangeChange={setRange} nowMs={nowMs} />
+              </aside>
             </div>
 
-            <aside className="col" aria-label="Cột giao dịch: bảng lọc, tổng PnL, cảnh báo nguồn">
-              <TradesTable poll={ledger} range={range} onRangeChange={setRange} nowMs={nowMs} />
-            </aside>
+            {/* Nhật ký luồng sự kiện thời gian thực (Event Log Ticker) */}
+            <EventLogTicker
+              token={token}
+              ledger={ledger}
+              status={status}
+              alerts={alerts}
+              nowMs={nowMs}
+            />
           </div>
         )}
 
@@ -203,7 +219,7 @@ export default function App(): ReactNode {
           <SwapDetailView
             market={market}
             explorerBase={ledger.data?.explorer ?? null}
-            network={status.data?.network ?? market.data?.swap?.network}
+            network={selectedNetwork ?? status.data?.network ?? market.data?.swap?.network}
             nowMs={nowMs}
             onBack={() => {
               setActiveTab('overview');

@@ -204,6 +204,7 @@ pub fn solana_fee_usd(fee_lamports: u64, sol_usd: f64) -> f64 {
 
 /// Bước định tuyến swap của Jupiter v6.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct JupiterRouteStep {
     pub dex: String,
     pub input_mint: String,
@@ -213,6 +214,7 @@ pub struct JupiterRouteStep {
 
 /// Báo giá / mô phỏng kết quả swap qua Jupiter v6 API (R4).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct JupiterQuote {
     pub input_mint: String,
     pub in_amount: u64,

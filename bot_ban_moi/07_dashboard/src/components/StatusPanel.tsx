@@ -8,7 +8,7 @@
  * (API/feed/alert/tx) hiện ở HÀNG PILL của thẻ quyết định (`DecisionCard`).
  */
 
-import type { ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 
 import { str, usd, value, word, type Value } from '../format';
 import type { Poll } from '../poll';
@@ -42,8 +42,16 @@ export interface StatusPanelProps {
 }
 
 export function StatusPanel({ status, health, market, onRefresh }: StatusPanelProps): ReactNode {
+  const [showWallet, setShowWallet] = useState(false);
   const s = status.data;
   const h = health.data;
+
+  const rawWallet = s?.wallet?.address;
+  const maskedWallet = rawWallet
+    ? rawWallet.length > 10
+      ? `${rawWallet.slice(0, 6)}••••${rawWallet.slice(-4)}`
+      : rawWallet
+    : null;
 
   const isSolana =
     (s?.network !== null && s?.network !== undefined && s.network.toLowerCase().includes('sol')) ||
@@ -112,6 +120,28 @@ export function StatusPanel({ status, health, market, onRefresh }: StatusPanelPr
             state="normal"
             hint={isSolana ? 'Solana Mainnet' : (s?.microMode === null || s?.microMode === undefined ? null : `micro-mode: ${s.microMode ? 'ON' : 'OFF'}`)}
           />
+          {rawWallet ? (
+            <div className="metric flex-row items-center justify-between gap-2">
+              <div className="min-w-0 flex-1">
+                <div className="metric-label mb-0.5">VÍ GIAO DỊCH</div>
+                <div
+                  className="text-xs font-mono font-medium text-[var(--color-text-primary)] truncate select-all"
+                  title={rawWallet}
+                >
+                  {showWallet ? rawWallet : maskedWallet}
+                </div>
+              </div>
+              <button
+                type="button"
+                className="wallet-toggle-btn shrink-0"
+                onClick={() => setShowWallet(!showWallet)}
+                title={showWallet ? 'Ẩn địa chỉ ví (chế độ bảo mật)' : 'Hiện địa chỉ ví đầy đủ'}
+                aria-label="Ẩn hoặc hiện địa chỉ ví"
+              >
+                {showWallet ? '🙈 Ẩn' : '👁 Hiện'}
+              </button>
+            </div>
+          ) : null}
           <p className="s m-0">
             {h === null ? '● /health: chưa đọc được lần nào' : `▲ /health ok · uptime ${(h.uptimeMs / 1000).toFixed(1)} s`} ·{' '}
             <a href="#status">mở đầy đủ chỉ báo §166 + host (L1–L9) ↓</a>

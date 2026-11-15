@@ -21,6 +21,30 @@ export interface ApiErrorBody {
   readonly detail?: string;
 }
 
+/** Trạng thái hoạt động của Telegram bot 2 chiều cục bộ (`GET /api/telegram/status`). */
+export interface TelegramBotStatus {
+  readonly enabled: boolean;
+  readonly active: boolean;
+  readonly chatId: string | null;
+  readonly botUsername: string | null;
+  readonly lastQuery: string | null;
+  readonly lastQueryAtMs: number | null;
+  readonly lastReply: string | null;
+  readonly pollCount: number;
+  readonly error: string | null;
+}
+
+/** Trạng thái ví on-chain từ `/api/status` */
+export interface WalletState {
+  readonly address: string | null;
+  readonly network?: string | null;
+  readonly isEoa?: boolean | null;
+  readonly noncePending?: number | null;
+  readonly nonceLatest?: number | null;
+  readonly assets?: readonly unknown[];
+  readonly approvals?: readonly unknown[];
+}
+
 /** Một nến ĐÃ ĐÓNG; `time` là GIÂY (đơn vị Lightweight Charts yêu cầu). */
 export interface CandlePoint {
   readonly time: number;
@@ -212,6 +236,7 @@ export interface DashboardStatus {
     readonly losses: number | null;
   } | null;
   readonly host: HostIndicators;
+  readonly wallet?: WalletState | null;
   readonly sources: Readonly<Record<string, string>>;
   readonly notes: readonly string[];
 }

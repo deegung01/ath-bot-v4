@@ -1,0 +1,12 @@
+# MANDATORY SUB-AGENT HARNESS CLONING PROTOCOL (ADN INJECTION)
+
+1. **Cấm giao việc cụt lủn (No Barebones Spawning):**
+   Agent Bố (Orchestrator) TUYỆT ĐỐI CẤM spawn Sub-agent chỉ với vài dòng mô tả công việc. Sub-agent sinh ra trong phiên mới không có lịch sử chat của Agent Bố, nên Agent Bố phải truyền trọn bộ "Harness Packet" vào ngay trong prompt khởi tạo của Sub-agent.
+
+2. **Cấu trúc "Harness Packet" bắt buộc phải truyền khi Spawn mọi Sub-agent:**
+   Mỗi khi gọi lệnh tạo Sub-agent (1, 2... n), nội dung prompt truyền cho Sub-agent BẮT BUỘC phải bao gồm đủ 5 mục sau:
+   - **[1. Bản sao Luật & Ràng buộc (Rules & Constraints)]:** Yêu cầu Sub-agent đọc ngay `GEMINI.md` / `AGENTS.md` ở bước đầu tiên. Tóm tắt trực tiếp các luật cốt lõi: Karpathy + Ponytail (code tối giản, sạch, không đẻ thư viện thừa), giới hạn phần cứng (máy N6000 / 4GB RAM / 120GB SSD -> ưu tiên kiến trúc siêu nhẹ), cấm tuyệt đối tạo file `.bat`/`.cmd`, giao tiếp Caveman ngắn gọn.
+   - **[2. Chỉ định đích danh Skills phải nạp + Tự chủ Khám phá Kho Đồ nghề (Open Arsenal Discovery)]:** Agent Bố truyền baseline các file `SKILL.md` liên quan, NHƯNG KHÔNG ĐƯỢC khóa cứng danh sách. Mọi Sub-agent BẮT BUỘC tự quét toàn bộ kho đã cài (`C:\Users\Admin\.gemini\config\skills\`, `C:\Users\Admin\.gemini\config\plugins\`, `C:\Users\Admin\.gemini\antigravity\builtin\skills\`) để tự chọn và đọc thêm bất kỳ `SKILL.md` nào giúp làm task tốt hơn.
+   - **[3. Vũ khí MCP, Công cụ Kiểm định & Quyền Đòi Đồ nghề (Tool Escalation)]:** Liệt kê baseline MCP/Tools (`context7`, `StitchMCP`, `figma_figma`, `canva_canva`, `chrome-devtools-mcp`, `playwright`, `sequential-thinking`, `code-review-graph`, `codegraph`, `fetch`, `git`, `memory`, `filesystem`, `supabase_mcp`, `rg`/`fd`/`gh`/`uv`/`repomix`), đồng thời trao quyền cho Sub-agent **chủ động đòi/yêu cầu Agent Bố cấp thêm quyền MCP, tool, hoặc spawn helper có MCP đó** nếu thiếu đồ nghề — cấm làm ẩu hoặc tự bịa workaround. Cấm báo cáo hoàn thành nếu chưa chạy tool kiểm chứng và ghi rõ những skill/MCP nào đã thực sự dùng.
+   - **[4. Trí nhớ Công việc & Bàn giao (Shared Working Memory)]:** Truyền rõ sơ đồ kiến trúc hiện tại (`PROJECT.md`, `specs/plan.md`, `specs/tasks.md` nếu có) + Kết quả của Sub-agent trước đó (file nào đã tạo, tên hàm/biến/DOM ID chính xác là gì) để Sub-agent này nối khớp 100%, không bị lệch pha.
+   - **[5. Vai trò & Phạm vi Nhiệm vụ (Role & Scoped Task)]:** Chỉ định rõ vai trò chuyên môn, mã Task cần làm, danh sách file được phép chạm vào, và yêu cầu ghi lại đầu ra (hàm/ID mới tạo) để bàn giao cho Sub-agent tiếp theo.

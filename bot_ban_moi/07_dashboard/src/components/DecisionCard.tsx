@@ -27,21 +27,10 @@ function GatePill({ g }: { readonly g: Gate }): ReactNode {
     g.state === 'warning' ? '⚠' : '●';
 
   return (
-    <div
-      className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-mono font-medium border transition-all ${
-        g.state === 'online'
-          ? 'bg-[rgba(0,230,118,0.12)] text-[#00E676] border-[rgba(0,230,118,0.35)] shadow-[0_0_12px_rgba(0,230,118,0.15)]'
-          : g.state === 'offline'
-            ? 'bg-[rgba(255,51,102,0.12)] text-[#FF3366] border-[rgba(255,51,102,0.35)] shadow-[0_0_12px_rgba(255,51,102,0.15)]'
-            : g.state === 'warning'
-              ? 'bg-[rgba(245,158,11,0.12)] text-[#F59E0B] border-[rgba(245,158,11,0.35)] shadow-[0_0_12px_rgba(245,158,11,0.15)]'
-              : 'bg-[rgba(255,255,255,0.04)] text-[var(--color-muted-text)] border-[rgba(255,255,255,0.08)]'
-      }`}
-      title={hint}
-    >
+    <div className="gate-pill" data-state={g.state} title={hint}>
       <span className="font-bold text-[11px]">{icon}</span>
-      <span className="text-[var(--color-muted-text)]">{g.label}:</span>
-      <span className="font-semibold text-white">{g.text}</span>
+      <span className="opacity-75">{g.label}:</span>
+      <span className="font-semibold text-[var(--color-text-primary)]">{g.text}</span>
     </div>
   );
 }
@@ -139,9 +128,8 @@ export function DecisionCard({ status, market, nowMs, onRefresh, onViewSwapDetai
             <button
               type="button"
               onClick={onViewSwapDetail}
-              className="s"
-              style={{ cursor: 'pointer', textDecoration: 'underline', background: 'none', border: 'none', padding: 0, color: 'var(--color-muted-text)' }}
-              title="Chuyển sang tab Chi tiết swap"
+              className="btn btn2 btn-sm"
+              title="Xem toàn bộ mô hình chi phí swap, bảng giá 2 nguồn và danh sách fee tiers"
             >
               Xem chi tiết mô hình swap →
             </button>
@@ -153,22 +141,6 @@ export function DecisionCard({ status, market, nowMs, onRefresh, onViewSwapDetai
         {swapNumbers(market.data).map((row) => (
           <MetricCard key={row.k} label={row.k} value={row.v} state={row.v.reason === null ? 'normal' : 'warning'} />
         ))}
-      </div>
-      <div className="flex items-center justify-between gap-md flex-wrap min-w-0">
-        <p className="s m-0">
-          nguồn số của 6 thẻ KPI: /api/market → swap.amountIn · amountOut · gasUsd · priceImpactBps · totalCostBps · expectedNetPnlUsd
-        </p>
-        {onViewSwapDetail ? (
-          <button
-            type="button"
-            onClick={onViewSwapDetail}
-            className="btn btn2 btn-sm"
-            style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}
-            title="Xem toàn bộ mô hình chi phí swap, bảng giá 2 nguồn và danh sách fee tiers"
-          >
-            Xem chi tiết mô hình swap →
-          </button>
-        ) : null}
       </div>
     </>
   );
