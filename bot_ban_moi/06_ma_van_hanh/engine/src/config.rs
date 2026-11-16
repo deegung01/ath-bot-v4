@@ -99,7 +99,10 @@ impl Network {
             if net.eq_ignore_ascii_case("solana") || net.eq_ignore_ascii_case("sol") {
                 return Network::Solana;
             }
-            if net.eq_ignore_ascii_case("arbitrum") || net.eq_ignore_ascii_case("arb") {
+            if net.eq_ignore_ascii_case("arbitrum")
+                || net.eq_ignore_ascii_case("arb")
+                || net.eq_ignore_ascii_case("arbitrum one")
+            {
                 return Network::Arbitrum;
             }
         }
@@ -573,6 +576,16 @@ mod tests {
     fn test_network_parse_va_cac_thuoc_tinh() {
         assert_eq!(Network::parse(Some("arbitrum"), None), Network::Arbitrum);
         assert_eq!(Network::parse(Some("ARB"), None), Network::Arbitrum);
+        // Vỏ launcher ghi NETWORK theo hợp đồng PROJECT.md ("Arbitrum One"/"Solana"). Nếu parser
+        // không nhận "Arbitrum One", lựa chọn mạng bị bỏ qua và CHAIN_ID cũ sẽ quyết định mạng
+        // (vd: CHAIN_ID="solana-mainnet" còn lại ⇒ chạy nhầm Solana dù người dùng chọn Arbitrum).
+        assert_eq!(Network::parse(Some("Arbitrum One"), None), Network::Arbitrum);
+        assert_eq!(Network::parse(Some("ARBITRUM ONE"), None), Network::Arbitrum);
+        assert_eq!(
+            Network::parse(Some("Arbitrum One"), Some("solana-mainnet")),
+            Network::Arbitrum
+        );
+        assert_eq!(Network::parse(Some("Solana"), Some("42161")), Network::Solana);
         assert_eq!(Network::parse(Some("solana"), None), Network::Solana);
         assert_eq!(Network::parse(Some("SOL"), None), Network::Solana);
         assert_eq!(Network::parse(None, Some("solana-mainnet")), Network::Solana);
