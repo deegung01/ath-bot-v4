@@ -17,7 +17,7 @@
     "3AVi9Tg9Uo68tJfuvoKvqKNWKkC5wPdSSdeBnizKZ6jT"
   ],
   "rentReserves": {
-    "minSolBalanceLamports": 5000000,
+    "minSolBalanceLamports": 10000000,
     "splTokenAccountRentLamports": 2039280,
     "txBaseFeeLamports": 5000
   },
@@ -39,6 +39,30 @@
       "decimals": 6,
       "tradable": false,
       "pricing": "usd"
+    },
+    "CBBTC": {
+      "mint": "cbbtcf3aa214zXHbiAZQwf4122FBYbraNdFqgw4iMij",
+      "decimals": 8,
+      "tradable": true,
+      "pricing": "btc"
+    },
+    "NVDAX": {
+      "mint": "Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh",
+      "decimals": 8,
+      "tradable": true,
+      "pricing": "nvda"
+    },
+    "SPCX": {
+      "mint": "SPCXxcqXj6e5dJDVNovHN8744zkbhM2bYudU45BimGb",
+      "decimals": 8,
+      "tradable": true,
+      "pricing": "spcx"
+    },
+    "ANT": {
+      "mint": "ANTBTZQ1EUuTxUs3tfeampxdqTWPHmwyJmcWj4xoAyNe",
+      "decimals": 8,
+      "tradable": true,
+      "pricing": "ant"
     }
   }
 }
