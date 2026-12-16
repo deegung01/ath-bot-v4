@@ -77,6 +77,26 @@ impl Default for V4StrategyConfig {
     }
 }
 
+impl V4StrategyConfig {
+    /// V4.2 4H Trend-Rider preset (validated on 2020-2026 multi-pair rotation backtest):
+    /// wide Chandelier trailing stop (4.5x ATR, 6-12% room) to ride multi-week trends,
+    /// pure trend-following + Cash Shield (mean-reversion disabled), lower turnover.
+    pub fn v4_2_trend_rider() -> Self {
+        Self {
+            sl_atr_mult: 3.5,
+            hard_sl_min_bps: 500.0,
+            hard_sl_max_bps: 900.0,
+            trail_activate_bps: 800.0,
+            chandelier_atr_mult: 4.5,
+            trail_max_dist_bps: 1200.0,
+            mr_chop_min: 999.0,
+            tp_cooldown_bars: 6,
+            sl_cooldown_bars: 12,
+            ..Self::default()
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum V4ExitReason {

@@ -776,7 +776,11 @@ pub fn run_v4_worker_tick_with_exec_for<T: SolanaTransport>(
     // 2. Load pair-isolated state from SQLite `pair_states`
     let mut pair_state: V4PairWorkerState = load_v4_pair_state_compat(&conn, net_str, canonical_pair)?;
 
-    // 3. Load >= 505 closed 1H candles from cached feeds
+    // 3. Load >= 505 closed candles from cached feeds (supports V4_TIMEFRAME=4H for V4.2 Trend-Rider, default 1H)
+    let tf = env_or_process(state, "V4_TIMEFRAME")
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| matches!(s.as_str(), "1H" | "4H" | "1D"))
+        .unwrap_or_else(|| "1H".to_string());
     let cap_bps = state
         .env_f64("MAX_FEED_QUOTE_DEVIATION_BPS")
         .unwrap_or(100.0);
@@ -786,7 +790,7 @@ pub fn run_v4_worker_tick_with_exec_for<T: SolanaTransport>(
             &db_path,
             net_str,
             canonical_pair,
-            "1H",
+            &tf,
             V4_WARMUP_BARS + 20,
             cap_bps,
             now_ms,
@@ -820,7 +824,14 @@ pub fn run_v4_worker_tick_with_exec_for<T: SolanaTransport>(
     }
 
     // 4. Causal V4Strategy warmup + state restore + step final closed bar
-    let mut strat_cfg = V4StrategyConfig::default();
+    let use_v42 = env_or_process(state, "V4_TREND_RIDER")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"))
+        .unwrap_or(false);
+    let mut strat_cfg = if use_v42 {
+        V4StrategyConfig::v4_2_trend_rider()
+    } else {
+        V4StrategyConfig::default()
+    };
     match rt.strategy_profile {
         engine::v3_engine::StrategyProfile::TrendOnly => {
             strat_cfg.mr_chop_min = 999.0;
@@ -978,8 +989,14 @@ pub fn run_v4_worker_tick_with_exec_for<T: SolanaTransport>(
                     let pool_cap_usd =
                         crate::execution::reference_pool_depth_usd(canonical_pair) * 0.15;
                     let cash_cap_usd = portfolio_summary.cash_usd * 0.98;
-                    let effective_notional = notional_usd
-                        .min(alloc_target_usd)
+                    let dd_heat_mult = if portfolio_summary.drawdown_pct < 8.0 {
+                        1.0
+                    } else if portfolio_summary.drawdown_pct < 15.0 {
+                        0.50
+                    } else {
+                        0.25
+                    };
+                    let effective_notional = (notional_usd.min(alloc_target_usd) * dd_heat_mult)
                         .min(pool_cap_usd)
                         .min(cash_cap_usd);
 

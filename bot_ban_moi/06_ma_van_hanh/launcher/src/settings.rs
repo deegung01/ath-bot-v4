@@ -226,7 +226,7 @@ pub fn ensure_first_run_env(paths: &ProjectPaths) -> Result<bool, String> {
                 )
             })?;
         } else {
-            let minimal = "NETWORK=Solana\r\nCHAIN_ID=solana-mainnet\r\nMODE=PAPER\r\nEXECUTION_MODE=PAPER\r\nSTRATEGY_VERSION=V4\r\nENABLED_PAIRS=CBBTC-USDT,NVDAX-USDT,SPCX-USDT,ANT-USDT\r\nV3_TRADING_PAIR=CBBTC-USDT\r\nRPC_URL_PRIMARY=https://api.mainnet-beta.solana.com\r\nDASHBOARD_HOST=127.0.0.1\r\nDASHBOARD_PORT=8787\r\n";
+            let minimal = "NETWORK=Solana\r\nCHAIN_ID=solana-mainnet\r\nMODE=PAPER\r\nEXECUTION_MODE=PAPER\r\nSTRATEGY_VERSION=V4\r\nV4_TIMEFRAME=4H\r\nV4_TREND_RIDER=true\r\nENABLED_PAIRS=CBBTC-USDT,NVDAX-USDT,SPCX-USDT,ANT-USDT\r\nV3_TRADING_PAIR=CBBTC-USDT\r\nRPC_URL_PRIMARY=https://api.mainnet-beta.solana.com\r\nDASHBOARD_HOST=127.0.0.1\r\nDASHBOARD_PORT=8787\r\n";
             std::fs::write(&paths.env_path, minimal)
                 .map_err(|e| format!("Không thể tạo .env mặc định: {}", e))?;
         }
