@@ -405,7 +405,7 @@ fn build_gate_input(
         ExecSide::Exit => Side::Sell,
     };
     let base_scale = match req.pair.as_str() {
-        "BTC-USDT" => 1e8,
+        "BTC-USDT" | "CBBTC-USDT" | "NVDAX-USDT" | "SPCX-USDT" | "ANT-USDT" => 1e8,
         "SOL-USDT" => 1e9,
         _ => 1e18,
     };
@@ -449,7 +449,11 @@ fn build_gate_input(
         gas_cost_bps,
         slippage: Slippage {
             requested_bps: max_slip,
-            max_bps: max_slip.max(100.0),
+            max_bps: if req.intent_type == IntentType::ProtectiveExit {
+                250.0
+            } else {
+                100.0
+            },
         },
         simulation,
         duplicate: false,
@@ -492,21 +496,37 @@ fn build_gate_input(
     }
 }
 
+/// Reference pool liquidity depth (USD) used for realistic `MODE=PAPER` price-impact simulation.
+pub fn reference_pool_depth_usd(canonical_pair: &str) -> f64 {
+    match canonical_pair {
+        "NVDAX-USDT" | "SPCX-USDT" | "ANT-USDT" => 50_000.0,
+        "ARB-USDT" | "LINK-USDT" => 500_000.0,
+        _ => 2_000_000.0,
+    }
+}
+
 fn execute_paper(
     conn: &Connection,
     req: &OrderExecRequest,
     canonical_pair: &str,
     gas_usd: f64,
 ) -> OrderExecOutcome {
-    let bt_cfg = V4BacktestConfig::default();
+    let ref_depth_usd = reference_pool_depth_usd(canonical_pair);
+    let mut bt_cfg = V4BacktestConfig::default();
+    bt_cfg.min_bar_liquidity_usd = ref_depth_usd.min(25_000.0);
     let fill_model = V4FillModel::new(&bt_cfg);
+    let synth_vol_base = if req.mid_price > 0.0 {
+        ref_depth_usd / req.mid_price
+    } else {
+        ref_depth_usd
+    };
     let synth_bar = CandleBar {
         ts_ms: req.now_ms,
         open: req.mid_price,
-        high: req.mid_price,
-        low: req.mid_price,
+        high: req.mid_price * 1.003,
+        low: req.mid_price * 0.997,
         close: req.mid_price,
-        volume: 0.0,
+        volume: synth_vol_base,
     };
     let (fill_price, filled_base_qty, filled_notional_usd, amount_in_str, amount_out_str) =
         if req.side == ExecSide::Buy {
@@ -540,11 +560,13 @@ fn execute_paper(
             )
         };
 
+    let est_paper_impact_bps = 5.0 + (filled_notional_usd.max(0.0) / ref_depth_usd) * 500.0;
+
     let final_input = build_gate_input(
         req,
         filled_notional_usd,
         gas_usd,
-        5.0,
+        est_paper_impact_bps,
         req.feed_deviation_bps,
         Simulation {
             attempted: true,
@@ -1167,18 +1189,29 @@ fn execute_arbitrum_live(
     }
 }
 
+pub fn solana_base_token_key_for_pair(canonical_pair: &str) -> Option<&'static str> {
+    match canonical_pair {
+        "SOL-USDT" => Some("WSOL"),
+        "CBBTC-USDT" => Some("CBBTC"),
+        "NVDAX-USDT" => Some("NVDAX"),
+        "SPCX-USDT" => Some("SPCX"),
+        "ANT-USDT" => Some("ANT"),
+        _ => None,
+    }
+}
+
 fn execute_solana_live<T: SolanaTransport>(
     conn: &Connection,
     req: &OrderExecRequest,
     canonical_pair: &str,
     sol: &mut SolanaLiveContext<'_, T>,
 ) -> OrderExecOutcome {
-    if canonical_pair != "SOL-USDT" {
+    let Some(base_key) = solana_base_token_key_for_pair(canonical_pair) else {
         return rejected_outcome(
             "UNSUPPORTED_PAIR",
             format!("UNSUPPORTED_PAIR: Solana does not support pair `{canonical_pair}`"),
         );
-    }
+    };
     let Some(usd) = sol
         .allowlist
         .find_token_by_key("USDT")
@@ -1190,26 +1223,26 @@ fn execute_solana_live<T: SolanaTransport>(
             "Solana allowlist missing tradable USDT mint".to_string(),
         );
     };
-    let Some(wsol) = sol
+    let Some(base_tok) = sol
         .allowlist
-        .find_token_by_key("WSOL")
+        .find_token_by_key(base_key)
         .filter(|t| t.tradable)
         .cloned()
     else {
         return rejected_outcome(
             "TOKEN_NOT_ALLOWED",
-            "Solana allowlist missing tradable WSOL mint".to_string(),
+            format!("Solana allowlist missing tradable {base_key} mint"),
         );
     };
 
     let (token_in, token_out, amount_in_u64) = match req.side {
         ExecSide::Buy => {
             let raw = (req.notional_usd.max(0.0) * 10f64.powi(i32::from(usd.decimals))).floor();
-            (usd.clone(), wsol.clone(), raw as u64)
+            (usd.clone(), base_tok.clone(), raw as u64)
         }
         ExecSide::Exit => {
-            let raw = (req.base_qty.max(0.0) * 10f64.powi(i32::from(wsol.decimals))).floor();
-            (wsol.clone(), usd.clone(), raw as u64)
+            let raw = (req.base_qty.max(0.0) * 10f64.powi(i32::from(base_tok.decimals))).floor();
+            (base_tok.clone(), usd.clone(), raw as u64)
         }
     };
     if amount_in_u64 == 0 {
@@ -1217,7 +1250,7 @@ fn execute_solana_live<T: SolanaTransport>(
     }
 
     let wallet_pubkey = sol.keypair.pubkey_base58();
-    let slippage_bps = req.max_slippage_bps.round().clamp(1.0, 5_000.0) as u32;
+    let slippage_bps = req.max_slippage_bps.round().clamp(1.0, 250.0) as u32;
     let cu_price = sol
         .cu_price_micro_lamports
         .unwrap_or(SOLANA_DEFAULT_PRIORITY_FEE_MICRO_LAMPORTS);
@@ -1485,7 +1518,32 @@ fn execute_solana_live<T: SolanaTransport>(
         }
     };
 
-    // 4. Sign VersionedTransaction
+    // 4. Anti-blind-signing check: ensure swapTransaction invokes allowlisted Jupiter v6 program BEFORE touching private key
+    if let Err(e) = engine::chain::solana::verify_solana_b64_tx_invokes_program(
+        &swap_tx.swap_transaction,
+        &sol.allowlist.programs.jupiter_v6,
+    ) {
+        let patch = OrderPatch {
+            error_code: Some("TARGET_NOT_ALLOWED".to_string()),
+            error_message: Some(e.clone()),
+            ..Default::default()
+        };
+        let _ = transition_order(conn, &order_id, OrderState::Failed, &patch, req.now_ms);
+        return OrderExecOutcome {
+            filled: false,
+            order_id: Some(order_id),
+            order_state: Some(OrderState::Failed),
+            tx_hash: None,
+            fill_price: 0.0,
+            filled_base_qty: 0.0,
+            filled_notional_usd: 0.0,
+            gas_usd: est_gas_usd,
+            gate_code: Some("TARGET_NOT_ALLOWED".to_string()),
+            note: e,
+        };
+    }
+
+    // 5. Sign VersionedTransaction
     let signed = match sign_solana_versioned_transaction(&swap_tx.swap_transaction, sol.keypair) {
         Ok(s) => s,
         Err(e) => {
@@ -1648,11 +1706,11 @@ fn execute_solana_live<T: SolanaTransport>(
 
             let (filled_base_qty, filled_notional_usd) = match req.side {
                 ExecSide::Buy => (
-                    (out_units as f64) / 10f64.powi(i32::from(wsol.decimals)),
+                    (out_units as f64) / 10f64.powi(i32::from(base_tok.decimals)),
                     (amount_in_u64 as f64) / 10f64.powi(i32::from(usd.decimals)),
                 ),
                 ExecSide::Exit => (
-                    (amount_in_u64 as f64) / 10f64.powi(i32::from(wsol.decimals)),
+                    (amount_in_u64 as f64) / 10f64.powi(i32::from(base_tok.decimals)),
                     (out_units as f64) / 10f64.powi(i32::from(usd.decimals)),
                 ),
             };
@@ -2248,9 +2306,13 @@ mod tests {
     }
 
     fn build_dummy_unsigned_v0_tx(fee_payer: [u8; 32]) -> Vec<u8> {
+        let jup_prog = engine::chain::solana::decode_base58(
+            "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4",
+        )
+        .unwrap();
         let mut msg = vec![0x80, 1, 0, 1, 2]; // v0, 1 sig, 0 ro_s, 1 ro_u, 2 static keys
         msg.extend_from_slice(&fee_payer);
-        msg.extend_from_slice(&[7u8; 32]); // dummy program id
+        msg.extend_from_slice(&jup_prog); // allowlisted Jupiter v6 program id
         msg.extend_from_slice(&[8u8; 32]); // recent blockhash
         msg.push(1); // 1 instruction
         msg.push(1); // program_id_index = 1
@@ -2299,7 +2361,11 @@ mod tests {
             },
             "tokens": {
                 "WSOL": { "mint": "So11111111111111111111111111111111111111112", "decimals": 9, "tradable": true, "pricing": "sol" },
-                "USDT": { "mint": "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB", "decimals": 6, "tradable": true, "pricing": "usd" }
+                "USDT": { "mint": "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB", "decimals": 6, "tradable": true, "pricing": "usd" },
+                "CBBTC": { "mint": "cbbtcf3aa214zXHbiAZQwf4122FBYbraNdFqgw4iMij", "decimals": 8, "tradable": true, "pricing": "btc" },
+                "NVDAX": { "mint": "Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh", "decimals": 8, "tradable": true, "pricing": "nvda" },
+                "SPCX": { "mint": "SPCXxcqXj6e5dJDVNovHN8744zkbhM2bYudU45BimGb", "decimals": 8, "tradable": true, "pricing": "spcx" },
+                "ANT": { "mint": "ANTBTZQ1EUuTxUs3tfeampxdqTWPHmwyJmcWj4xoAyNe", "decimals": 8, "tradable": true, "pricing": "ant" }
             }
         }"#;
         parse_solana_allowlist_json(raw).unwrap()
@@ -2934,5 +3000,25 @@ mod tests {
         assert!(!out_mismatch.filled);
         assert_eq!(out_mismatch.order_state, Some(OrderState::Unknown));
         assert_eq!(out_mismatch.gate_code.as_deref(), Some("BALANCE_MISMATCH"));
+
+        // 4) Whale oversized order ($20,000) on thin NVDAX-USDT pool ($50k depth -> 205 bps > 150 bps) is rejected in PAPER mode!
+        let mut whale_paper = base_req(Network::Solana, Mode::Paper, "whale-nvdax-paper");
+        whale_paper.pair = "NVDAX-USDT".to_string();
+        whale_paper.mid_price = 140.0;
+        whale_paper.deployable_usd = 100_000.0;
+        whale_paper.notional_usd = 20_000.0;
+        let out_whale = ExecutionAdapter::execute_order(&conn, &whale_paper, &mut ctx);
+        assert!(
+            !out_whale.filled,
+            "Oversized whale order on thin NVDAX pool must be blocked by price impact gate"
+        );
+        assert_eq!(out_whale.gate_code.as_deref(), Some("PRICE_IMPACT_TOO_HIGH"));
+
+        // 5) Solana tokenized equity pair mapping resolves CBBTC, NVDAX, SPCX, ANT cleanly
+        assert_eq!(solana_base_token_key_for_pair("CBBTC-USDT"), Some("CBBTC"));
+        assert_eq!(solana_base_token_key_for_pair("NVDAX-USDT"), Some("NVDAX"));
+        assert_eq!(solana_base_token_key_for_pair("SPCX-USDT"), Some("SPCX"));
+        assert_eq!(solana_base_token_key_for_pair("ANT-USDT"), Some("ANT"));
+        assert_eq!(solana_base_token_key_for_pair("ETH-USDT"), None);
     }
 }

@@ -93,6 +93,74 @@ pub fn solana_mint_for_pair(pair: &str) -> Option<&'static str> {
     }
 }
 
+/// Tham số `(timeframe_slug, aggregate)` của GeckoTerminal Public DEX OHLCV API.
+pub fn geckoterminal_tf_of(tf: &str) -> Option<(&'static str, u32)> {
+    match tf {
+        "5m" => Some(("minute", 5)),
+        "15m" => Some(("minute", 15)),
+        "1H" => Some(("hour", 1)),
+        "4H" => Some(("hour", 4)),
+        "1D" => Some(("day", 1)),
+        _ => None,
+    }
+}
+
+/// Parse mảng `data.attributes.ohlcv_list` từ GeckoTerminal (`[[ts_sec, open, high, low, close, volume], ...]`),
+/// loại bỏ nến chưa đóng (`ts_ms + tf_ms > now_ms`), sắp xếp tăng dần `ts_ms` và khử trùng lặp.
+pub fn parse_geckoterminal_ohlcv_json(v: &Value, tf_ms: i64, now_ms: i64) -> Vec<Candle> {
+    let Some(rows) = v["data"]["attributes"]["ohlcv_list"].as_array() else {
+        return Vec::new();
+    };
+    let as_f64 = |val: &Value| -> Option<f64> {
+        val.as_f64()
+            .or_else(|| val.as_str().and_then(|s| s.parse::<f64>().ok()))
+            .filter(|x| x.is_finite())
+    };
+    let mut out = Vec::with_capacity(rows.len());
+    for item in rows {
+        let Some(arr) = item.as_array() else {
+            continue;
+        };
+        if arr.len() < 6 {
+            continue;
+        }
+        let Some(ts_sec) = arr[0]
+            .as_i64()
+            .or_else(|| arr[0].as_f64().map(|f| f as i64))
+        else {
+            continue;
+        };
+        let ts_ms = ts_sec.saturating_mul(1_000);
+        // Zero-lookahead: skip any currently-forming bar that has not closed yet.
+        if ts_ms.saturating_add(tf_ms) > now_ms {
+            continue;
+        }
+        let (Some(open), Some(high), Some(low), Some(close), Some(vol)) = (
+            as_f64(&arr[1]),
+            as_f64(&arr[2]),
+            as_f64(&arr[3]),
+            as_f64(&arr[4]),
+            as_f64(&arr[5]),
+        ) else {
+            continue;
+        };
+        if open <= 0.0 || high <= 0.0 || low <= 0.0 || close <= 0.0 || vol < 0.0 {
+            continue;
+        }
+        out.push(Candle {
+            ts_ms,
+            open,
+            high,
+            low,
+            close,
+            volume: vol,
+        });
+    }
+    out.sort_by_key(|c| c.ts_ms);
+    out.dedup_by_key(|c| c.ts_ms);
+    out
+}
+
 /// Tham số `bar` của OKX theo khung (chuỗi của chính sàn).
 pub fn okx_bar_of(tf: &str) -> Option<&'static str> {
     match tf {
@@ -699,20 +767,135 @@ impl Feeds {
         consensus
     }
 
+    fn dexscreener_solana_top_pool(&self, mint: &str) -> Result<String, String> {
+        let url = format!("https://api.dexscreener.com/latest/dex/tokens/{mint}");
+        let v = self.get_json(&url)?;
+        let pairs = v["pairs"]
+            .as_array()
+            .ok_or_else(|| "DEXSCREENER_NO_PAIRS".to_string())?;
+        let mut best_addr: Option<String> = None;
+        let mut best_liq = -1.0_f64;
+        for p in pairs {
+            if p["chainId"].as_str() != Some("solana") {
+                continue;
+            }
+            let Some(addr) = p["pairAddress"].as_str().filter(|s| !s.trim().is_empty()) else {
+                continue;
+            };
+            let liq = p["liquidity"]["usd"].as_f64().unwrap_or(0.0);
+            if liq > best_liq {
+                best_liq = liq;
+                best_addr = Some(addr.trim().to_string());
+            }
+        }
+        best_addr.ok_or_else(|| "DEXSCREENER_NO_SOLANA_POOL".to_string())
+    }
+
+    fn geckoterminal_solana_top_pool(&self, mint: &str) -> Result<String, String> {
+        let url = format!(
+            "https://api.geckoterminal.com/api/v2/networks/solana/tokens/{mint}/pools?page=1"
+        );
+        if let Ok(v) = self.get_json(&url) {
+            if let Some(addr) = v["data"][0]["attributes"]["address"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+            {
+                return Ok(addr.trim().to_string());
+            }
+        }
+        self.dexscreener_solana_top_pool(mint)
+    }
+
+    fn geckoterminal_solana_candles(
+        &self,
+        mint: &str,
+        tf: &str,
+        bars: usize,
+    ) -> Result<Vec<Candle>, String> {
+        let (slug, agg) =
+            geckoterminal_tf_of(tf).ok_or_else(|| format!("FEED_UNKNOWN_TF: {tf}"))?;
+        let tf_ms = timeframe_ms(tf).ok_or_else(|| format!("FEED_UNKNOWN_TF: {tf}"))?;
+        let pool_addr = self.geckoterminal_solana_top_pool(mint)?;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+
+        let want = bars.clamp(1, engine::db::CANDLES_CACHE_MAX_BARS);
+        let max_pages = (want / 900).saturating_add(2).min(22);
+        let mut collected: Vec<Candle> = Vec::with_capacity(want.min(2048));
+        let mut before_sec: Option<i64> = None;
+
+        for _ in 0..max_pages {
+            let limit = (want.saturating_sub(collected.len())).saturating_add(5).clamp(10, 1000);
+            let mut url = format!(
+                "https://api.geckoterminal.com/api/v2/networks/solana/pools/{pool_addr}/ohlcv/{slug}?aggregate={agg}&limit={limit}&currency=usd"
+            );
+            if let Some(ts) = before_sec {
+                url.push_str(&format!("&before_timestamp={ts}"));
+            }
+            let v = match self.get_json(&url) {
+                Ok(val) => val,
+                Err(e) if !collected.is_empty() => {
+                    tracing::debug!(error = %e, "geckoterminal pagination stopped early with partial history");
+                    break;
+                }
+                Err(e) => return Err(e),
+            };
+            let page = parse_geckoterminal_ohlcv_json(&v, tf_ms, now_ms);
+            if page.is_empty() {
+                break;
+            }
+            let oldest_ms = page.first().map(|c| c.ts_ms).unwrap_or(0);
+            collected.extend(page);
+            collected.sort_by_key(|c| c.ts_ms);
+            collected.dedup_by_key(|c| c.ts_ms);
+            if collected.len() >= want || oldest_ms <= 0 {
+                break;
+            }
+            let next_before = oldest_ms / 1_000;
+            if before_sec.is_some_and(|prev| next_before >= prev) {
+                break;
+            }
+            before_sec = Some(next_before);
+        }
+
+        if collected.is_empty() {
+            return Err("GECKOTERMINAL_EMPTY_OHLCV".to_string());
+        }
+        if collected.len() > want {
+            let drop_n = collected.len() - want;
+            collected.drain(0..drop_n);
+        }
+        Ok(collected)
+    }
+
     fn dexscreener_mid(&self, mint: &str) -> Result<f64, String> {
         let url = format!("https://api.dexscreener.com/latest/dex/tokens/{mint}");
         let v = self.get_json(&url)?;
-        let px_str = v["pairs"][0]["priceUsd"]
-            .as_str()
-            .ok_or_else(|| "DEXSCREENER_NO_PRICE".to_string())?;
-        let px = px_str
-            .parse::<f64>()
-            .map_err(|_| "DEXSCREENER_BAD_PRICE".to_string())?;
-        if px.is_finite() && px > 0.0 {
-            Ok(px)
-        } else {
-            Err("DEXSCREENER_NON_POSITIVE".to_string())
+        let pairs = v["pairs"]
+            .as_array()
+            .ok_or_else(|| "DEXSCREENER_NO_PAIRS".to_string())?;
+        let mut best_px: Option<f64> = None;
+        let mut best_liq = -1.0_f64;
+        for p in pairs {
+            if p["chainId"].as_str() != Some("solana") {
+                continue;
+            }
+            let Some(px) = p["priceUsd"]
+                .as_str()
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|px| px.is_finite() && *px > 0.0)
+            else {
+                continue;
+            };
+            let liq = p["liquidity"]["usd"].as_f64().unwrap_or(0.0);
+            if liq > best_liq {
+                best_liq = liq;
+                best_px = Some(px);
+            }
         }
+        best_px.ok_or_else(|| "DEXSCREENER_NO_SOLANA_PRICE".to_string())
     }
 
     /// Nến đồng thuận 2 nguồn; lỗi khi CẢ HAI nguồn đều không trả nến (không có nguồn thì không bịa).
@@ -726,7 +909,7 @@ impl Feeds {
         self.consensus_candles_for_pair("ETH-USDT", tf, bars, max_deviation_bps)
     }
 
-    /// Nến đồng thuận 2 nguồn cho cặp giao dịch chỉ định (`ETH-USDT`, `BTC-USDT`, `SOL-USDT`).
+    /// Nến đồng thuận 2 nguồn cho cặp giao dịch chỉ định; tự fallback sang GeckoTerminal DEX OHLCV cho token Solana (`NVDAX`, `SPCX`, `ANT`...) nếu CEX không niêm yết.
     pub fn consensus_candles_for_pair(
         &self,
         pair: &str,
@@ -734,7 +917,7 @@ impl Feeds {
         bars: usize,
         max_deviation_bps: f64,
     ) -> Result<ConsensusCandles, String> {
-        let (_canonical, okx_inst, kraken_pair) = normalize_trading_pair(pair);
+        let (canonical, okx_inst, kraken_pair) = normalize_trading_pair(pair);
         let bar = okx_bar_of(tf).ok_or_else(|| format!("FEED_UNKNOWN_TF: {tf}"))?;
         let interval = kraken_interval_of(tf).ok_or_else(|| format!("FEED_UNKNOWN_TF: {tf}"))?;
         let okx = self.okx_candles_for_pair(okx_inst, bar, bars).unwrap_or_default();
@@ -749,6 +932,22 @@ impl Feeds {
             sources.push("kraken");
         }
         if okx.is_empty() && kraken.is_empty() {
+            let is_local_mock =
+                self.okx_base().contains("127.0.0.1") || self.okx_base().contains("localhost");
+            if !is_local_mock {
+                if let Some(mint) = solana_mint_for_pair(canonical) {
+                    if let Ok(dex_candles) = self.geckoterminal_solana_candles(mint, tf, bars) {
+                        if !dex_candles.is_empty() {
+                            return Ok(ConsensusCandles {
+                                candles: dex_candles,
+                                sources: vec!["geckoterminal"],
+                                degraded: true,
+                                comparison: None,
+                            });
+                        }
+                    }
+                }
+            }
             return Err("FEED_NO_SOURCE_CANDLES".to_string());
         }
         if okx.is_empty() {
@@ -1456,5 +1655,25 @@ mod tests {
         assert!(solana_mint_for_pair("SPCX-USDT").is_some());
         assert!(solana_mint_for_pair("ANT-USDT").is_some());
         assert!(solana_mint_for_pair("ETH-USDT").is_none());
+
+        // Verify GeckoTerminal OHLCV parser drops unclosed bar, sorts ascending, and deduplicates
+        let now_ms = 1_700_003_600_000_i64; // exact hour boundary
+        let sample = serde_json::json!({
+            "data": {
+                "attributes": {
+                    "ohlcv_list": [
+                        [1_700_003_600, 141.0, 142.0, 140.5, 141.5, 5000.0], // UNCLOSED (ts + 3600s > now) -> must drop!
+                        [1_700_000_000, 140.0, 141.2, 139.8, 141.0, 12000.0], // closed bar t-1
+                        [1_699_996_400, "138.5", "140.1", "138.0", "140.0", "9500.5"], // closed bar t-2 (string nums)
+                        [1_700_000_000, 140.0, 141.2, 139.8, 141.0, 12000.0]  // duplicate -> must dedup!
+                    ]
+                }
+            }
+        });
+        let parsed = parse_geckoterminal_ohlcv_json(&sample, 3_600_000, now_ms);
+        assert_eq!(parsed.len(), 2, "must keep 2 closed bars and drop unclosed + duplicate");
+        assert_eq!(parsed[0].ts_ms, 1_699_996_400_000);
+        assert_eq!(parsed[1].ts_ms, 1_700_000_000_000);
+        assert!((parsed[0].close - 140.0).abs() < 1e-9);
     }
 }

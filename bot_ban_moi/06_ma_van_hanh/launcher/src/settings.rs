@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::envfile::EnvFile;
 use crate::keys::{derive_address, is_same_address, validate_address_for_network};
+use crate::paths::ProjectPaths;
 
 pub const MASKED_KEY: &str = "••••••••";
 
@@ -113,6 +114,7 @@ pub struct SettingsDto {
     pub v4_target_vol_pct: String,
     pub v4_kelly_fraction: String,
     pub solana_jito_enabled: bool,
+    pub enabled_pairs: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -180,12 +182,69 @@ pub struct SaveSettingsInput {
         deserialize_with = "deserialize_bool_or_string"
     )]
     pub solana_jito_enabled: String,
+    #[serde(default)]
+    pub enabled_pairs: String,
 }
 
 pub fn generate_auth_token() -> String {
     let mut bytes = [0u8; 16];
     rand::thread_rng().fill_bytes(&mut bytes);
     hex::encode(bytes)
+}
+
+/// 1-Click first-run bootstrap: nếu chưa có `.env`, sao chép từ `.env.example` (hoặc tạo cấu hình PAPER
+/// Solana an toàn), đồng thời tự sinh `DASHBOARD_AUTH_TOKEN` 32-hex nếu đang trống hoặc < 16 ký tự.
+pub fn ensure_first_run_env(paths: &ProjectPaths) -> Result<bool, String> {
+    let mut created = false;
+    if !paths.env_path.is_file() {
+        let example = paths
+            .env_path
+            .parent()
+            .map(|p| p.join(".env.example"))
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                let cand = paths.root_dir.join(".env.example");
+                if cand.is_file() {
+                    Some(cand)
+                } else {
+                    None
+                }
+            });
+        if let Some(parent) = paths.env_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("Không thể tạo thư mục chứa .env: {}", e))?;
+            }
+        }
+        if let Some(src) = example {
+            std::fs::copy(&src, &paths.env_path).map_err(|e| {
+                format!(
+                    "Không thể sao chép {} -> {}: {}",
+                    src.display(),
+                    paths.env_path.display(),
+                    e
+                )
+            })?;
+        } else {
+            let minimal = "NETWORK=Solana\r\nCHAIN_ID=solana-mainnet\r\nMODE=PAPER\r\nEXECUTION_MODE=PAPER\r\nSTRATEGY_VERSION=V4\r\nENABLED_PAIRS=CBBTC-USDT,NVDAX-USDT,SPCX-USDT,ANT-USDT\r\nV3_TRADING_PAIR=CBBTC-USDT\r\nRPC_URL_PRIMARY=https://api.mainnet-beta.solana.com\r\nDASHBOARD_HOST=127.0.0.1\r\nDASHBOARD_PORT=8787\r\n";
+            std::fs::write(&paths.env_path, minimal)
+                .map_err(|e| format!("Không thể tạo .env mặc định: {}", e))?;
+        }
+        created = true;
+    }
+
+    let mut env = EnvFile::load(&paths.env_path)?;
+    let needs_token = env
+        .get("DASHBOARD_AUTH_TOKEN")
+        .map(|t| t.trim().chars().count() < 16)
+        .unwrap_or(true);
+    if needs_token {
+        let mut updates = BTreeMap::new();
+        updates.insert("DASHBOARD_AUTH_TOKEN".to_string(), generate_auth_token());
+        env.set_many(&updates);
+        env.save_atomic(false)?;
+    }
+    Ok(created || needs_token)
 }
 
 pub fn normalize_network(raw: &str) -> Result<&'static str, String> {
@@ -345,7 +404,7 @@ pub fn load_settings_dto(env_path: &Path) -> SettingsDto {
             String::new()
         },
         tg_chat: env.get("TELEGRAM_CHAT_ID").unwrap_or("").to_string(),
-        max_slippage_bps: env.get("MAX_SLIPPAGE_BPS").unwrap_or("100").to_string(),
+        max_slippage_bps: env.get("MAX_SLIPPAGE_BPS").unwrap_or("50").to_string(),
         max_quote_age_ms: env.get("MAX_QUOTE_AGE_MS").unwrap_or("5000").to_string(),
         max_feed_dev_bps: env
             .get("MAX_FEED_QUOTE_DEVIATION_BPS")
@@ -403,6 +462,12 @@ pub fn load_settings_dto(env_path: &Path) -> SettingsDto {
         {
             "BTC-USDT" => "BTC-USDT",
             "SOL-USDT" => "SOL-USDT",
+            "CBBTC-USDT" => "CBBTC-USDT",
+            "NVDAX-USDT" => "NVDAX-USDT",
+            "SPCX-USDT" => "SPCX-USDT",
+            "ANT-USDT" => "ANT-USDT",
+            "ARB-USDT" => "ARB-USDT",
+            "LINK-USDT" => "LINK-USDT",
             _ => "ETH-USDT",
         }
         .to_string(),
@@ -432,6 +497,7 @@ pub fn load_settings_dto(env_path: &Path) -> SettingsDto {
             .get("SOLANA_JITO_ENABLED")
             .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"))
             .unwrap_or(false),
+        enabled_pairs: env.get("ENABLED_PAIRS").unwrap_or("").trim().to_string(),
     }
 }
 
@@ -465,13 +531,20 @@ pub fn validate_and_save_settings(env_path: &Path, input: &SaveSettingsInput) ->
         }
     };
 
-    let v3_trading_pair = match input.v3_trading_pair.trim().to_uppercase().as_str() {
+    let v3_trading_pair_up = input.v3_trading_pair.trim().to_uppercase();
+    let v3_trading_pair = match v3_trading_pair_up.as_str() {
         "" | "ETH-USDT" => "ETH-USDT",
         "BTC-USDT" => "BTC-USDT",
         "SOL-USDT" => "SOL-USDT",
+        "CBBTC-USDT" => "CBBTC-USDT",
+        "NVDAX-USDT" => "NVDAX-USDT",
+        "SPCX-USDT" => "SPCX-USDT",
+        "ANT-USDT" => "ANT-USDT",
+        "ARB-USDT" => "ARB-USDT",
+        "LINK-USDT" => "LINK-USDT",
         other => {
             return Err(format!(
-                "V3_TRADING_PAIR '{}' không hợp lệ (chỉ ETH-USDT, BTC-USDT hoặc SOL-USDT)",
+                "V3_TRADING_PAIR '{}' không hợp lệ (chỉ ETH/BTC/SOL/CBBTC/NVDAX/SPCX/ANT/ARB/LINK-USDT)",
                 other
             ))
         }
@@ -699,6 +772,10 @@ pub fn validate_and_save_settings(env_path: &Path, input: &SaveSettingsInput) ->
         "SOLANA_JITO_ENABLED".to_string(),
         solana_jito_enabled.to_string(),
     );
+    let enabled_pairs = input.enabled_pairs.trim();
+    if !enabled_pairs.is_empty() {
+        updates.insert("ENABLED_PAIRS".to_string(), enabled_pairs.to_string());
+    }
 
     env.set_many(&updates);
     let backup = env.save_atomic(true)?;
@@ -767,6 +844,7 @@ mod tests {
             v4_target_vol_pct: "18.0".to_string(),
             v4_kelly_fraction: "0.35".to_string(),
             solana_jito_enabled: "false".to_string(),
+            enabled_pairs: "".to_string(),
         }
     }
 
@@ -1128,5 +1206,35 @@ mod tests {
         assert!(err_key.contains("KHOÁ KHÔNG KHỚP VÍ"));
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn test_ensure_first_run_env_bootstraps_and_fills_token_and_multipair() {
+        let env_path = temp_env_path("first_run_bootstrap");
+        let root = env_path.parent().unwrap().to_path_buf();
+        let _ = fs::remove_file(&env_path);
+        fs::write(
+            root.join(".env.example"),
+            "NETWORK=Solana\nMODE=PAPER\nV3_TRADING_PAIR=CBBTC-USDT\nENABLED_PAIRS=CBBTC-USDT,NVDAX-USDT,SPCX-USDT,ANT-USDT\nDASHBOARD_AUTH_TOKEN=\n",
+        )
+        .unwrap();
+
+        let paths = ProjectPaths {
+            root_dir: root.clone(),
+            env_path: env_path.clone(),
+            core_exe: Some(root.join("ath_bot.exe")),
+        };
+        let changed = ensure_first_run_env(&paths).unwrap();
+        assert!(changed);
+        assert!(env_path.is_file());
+
+        let dto = load_settings_dto(&env_path);
+        assert_eq!(dto.network, "Solana");
+        assert_eq!(dto.v3_trading_pair, "CBBTC-USDT");
+        assert_eq!(dto.enabled_pairs, "CBBTC-USDT,NVDAX-USDT,SPCX-USDT,ANT-USDT");
+        assert_eq!(dto.token.len(), 32);
+        assert_eq!(dto.max_slippage_bps, "50");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

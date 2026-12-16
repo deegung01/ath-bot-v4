@@ -575,7 +575,7 @@ impl SolanaSignatureStatus {
         matches!(
             self.confirmation_status.as_deref(),
             Some("confirmed") | Some("finalized")
-        ) || (self.confirmation_status.is_none() && self.confirmations.is_none())
+        ) || (self.confirmation_status.is_none() && self.confirmations.is_some_and(|c| c > 0))
     }
 }
 
@@ -1501,6 +1501,112 @@ pub fn sign_solana_versioned_transaction(
     })
 }
 
+/// Verifies that a parsed Solana Legacy or v0 message invokes `expected_program_b58`
+/// in at least one top-level instruction BEFORE or AFTER signing (anti-blind-signing guard).
+pub fn verify_solana_message_invokes_program(
+    message_bytes: &[u8],
+    expected_program_b58: &str,
+) -> Result<(), String> {
+    let mut expected_bytes = [0u8; 32];
+    let decoded = bs58::decode(expected_program_b58.trim())
+        .into_vec()
+        .map_err(|e| format!("INVALID_TX: invalid expected Solana program id ({e})"))?;
+    if decoded.len() != 32 {
+        return Err("INVALID_TX: expected Solana program id must decode to 32 bytes".to_string());
+    }
+    expected_bytes.copy_from_slice(&decoded);
+
+    if message_bytes.is_empty() {
+        return Err("INVALID_TX: empty Solana message".to_string());
+    }
+    let header_offset = if (message_bytes[0] & 0x80) != 0 {
+        if (message_bytes[0] & 0x7f) != 0 {
+            return Err("INVALID_TX: unsupported Solana message version".to_string());
+        }
+        1usize
+    } else {
+        0usize
+    };
+    if message_bytes.len() < header_offset + 4 {
+        return Err("INVALID_TX: Solana message header too short".to_string());
+    }
+    let (num_static_keys, keys_len_bytes) = decode_compact_u16(&message_bytes[header_offset + 3..])?;
+    let first_key_offset = header_offset + 3 + keys_len_bytes;
+    let keys_end = first_key_offset
+        .checked_add(num_static_keys.saturating_mul(32))
+        .ok_or_else(|| "INVALID_TX: key offset overflow".to_string())?;
+    let blockhash_end = keys_end
+        .checked_add(32)
+        .ok_or_else(|| "INVALID_TX: blockhash offset overflow".to_string())?;
+    if message_bytes.len() <= blockhash_end {
+        return Err("INVALID_TX: truncated Solana message".to_string());
+    }
+
+    let mut cursor = blockhash_end;
+    let (num_instructions, ix_count_bytes) = decode_compact_u16(&message_bytes[cursor..])?;
+    cursor += ix_count_bytes;
+    let mut found_expected = false;
+
+    for _ in 0..num_instructions {
+        if cursor >= message_bytes.len() {
+            return Err("INVALID_TX: truncated Solana instruction".to_string());
+        }
+        let program_id_index = usize::from(message_bytes[cursor]);
+        cursor += 1;
+        if program_id_index >= num_static_keys {
+            return Err("INVALID_TX: program_id_index out of bounds".to_string());
+        }
+        let key_start = first_key_offset + program_id_index * 32;
+        let prog_slice = &message_bytes[key_start..key_start + 32];
+        if prog_slice == expected_bytes {
+            found_expected = true;
+        }
+        let (num_accounts, acc_len_bytes) = decode_compact_u16(&message_bytes[cursor..])?;
+        cursor = cursor
+            .checked_add(acc_len_bytes)
+            .and_then(|c| c.checked_add(num_accounts))
+            .ok_or_else(|| "INVALID_TX: accounts overflow".to_string())?;
+        if cursor > message_bytes.len() {
+            return Err("INVALID_TX: truncated instruction accounts".to_string());
+        }
+        let (data_len, data_len_bytes) = decode_compact_u16(&message_bytes[cursor..])?;
+        cursor = cursor
+            .checked_add(data_len_bytes)
+            .and_then(|c| c.checked_add(data_len))
+            .ok_or_else(|| "INVALID_TX: data overflow".to_string())?;
+        if cursor > message_bytes.len() {
+            return Err("INVALID_TX: truncated instruction data".to_string());
+        }
+    }
+
+    if !found_expected {
+        return Err(format!(
+            "TARGET_NOT_ALLOWED: Solana transaction does not invoke required program {}",
+            expected_program_b58.trim()
+        ));
+    }
+    Ok(())
+}
+
+/// Verifies a base64-encoded unsigned/signed Solana transaction invokes `expected_program_b58`
+/// BEFORE touching any private key.
+pub fn verify_solana_b64_tx_invokes_program(
+    tx_b64: &str,
+    expected_program_b58: &str,
+) -> Result<(), String> {
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(tx_b64.trim())
+        .map_err(|e| format!("INVALID_TX: invalid base64 swapTransaction ({e})"))?;
+    let (sig_count, sig_len_bytes) = decode_compact_u16(&raw)?;
+    let sigs_end = sig_len_bytes
+        .checked_add(sig_count.saturating_mul(64))
+        .ok_or_else(|| "INVALID_TX: signature section overflow".to_string())?;
+    if sigs_end >= raw.len() {
+        return Err("INVALID_TX: truncated Solana transaction signatures".to_string());
+    }
+    verify_solana_message_invokes_program(&raw[sigs_end..], expected_program_b58)
+}
+
 // ───────────────────────── OPTIONAL JITO BUNDLE CLIENT ─────────────────────────
 
 pub fn submit_jito_bundle(
@@ -2297,5 +2403,41 @@ mod tests {
             );
         }
         hj.join().unwrap();
+    }
+
+    #[test]
+    fn solana_status_fails_closed_on_missing_fields_and_verifies_jupiter_program_id() {
+        let malformed = SolanaSignatureStatus {
+            slot: 1,
+            confirmations: None,
+            confirmation_status: None,
+            err: None,
+        };
+        assert!(!malformed.is_confirmed(), "missing confirmation fields must fail closed");
+
+        let confirmed = SolanaSignatureStatus {
+            slot: 1,
+            confirmations: None,
+            confirmation_status: Some("confirmed".to_string()),
+            err: None,
+        };
+        assert!(confirmed.is_confirmed());
+
+        let jup_id = "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4";
+        let jup_bytes = bs58::decode(jup_id).into_vec().unwrap();
+        let mut msg_ok = vec![0x80, 1, 0, 1, 2];
+        msg_ok.extend_from_slice(&[1u8; 32]);
+        msg_ok.extend_from_slice(&jup_bytes);
+        msg_ok.extend_from_slice(&[8u8; 32]);
+        msg_ok.extend_from_slice(&[1, 1, 1, 0, 1, 0x99, 0]);
+        assert!(verify_solana_message_invokes_program(&msg_ok, jup_id).is_ok());
+
+        let mut msg_rogue = vec![0x80, 1, 0, 1, 2];
+        msg_rogue.extend_from_slice(&[1u8; 32]);
+        msg_rogue.extend_from_slice(&[7u8; 32]); // rogue program
+        msg_rogue.extend_from_slice(&[8u8; 32]);
+        msg_rogue.extend_from_slice(&[1, 1, 1, 0, 1, 0x99, 0]);
+        let err = verify_solana_message_invokes_program(&msg_rogue, jup_id).unwrap_err();
+        assert!(err.starts_with("TARGET_NOT_ALLOWED:"), "{err}");
     }
 }

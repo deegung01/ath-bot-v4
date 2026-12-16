@@ -22,16 +22,20 @@ impl ProjectPaths {
             starts.push(cwd);
         }
 
-        // 1. Try to find .env file
-        let mut root_dir = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        // 1. Try to find .env (or .env.example on clean 1-click first run)
+        let mut root_dir = starts
+            .first()
+            .cloned()
+            .or_else(|| env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."));
         let mut env_path = root_dir.join(".env");
 
         'outer: for start in &starts {
             let mut cur = start.clone();
             for _ in 0..6 {
-                // Check release layout first: .env co-located next to exe
+                // Check release layout first: .env (or .env.example) co-located next to exe
                 let rel_env = cur.join(".env");
-                if rel_env.is_file() {
+                if rel_env.is_file() || cur.join(".env.example").is_file() {
                     root_dir = cur.clone();
                     env_path = rel_env;
                     break 'outer;

@@ -4,7 +4,28 @@ import type { Poll } from '../poll';
 import type { MarketScannerPayload, ScannerPairItem, V4PortfolioPayload } from '../types';
 import { Btn, Pill, type PillTone } from './ui';
 
-export type SupportedTradingPair = 'ETH-USDT' | 'BTC-USDT' | 'SOL-USDT';
+export type SupportedTradingPair =
+  | 'ETH-USDT'
+  | 'BTC-USDT'
+  | 'SOL-USDT'
+  | 'CBBTC-USDT'
+  | 'NVDAX-USDT'
+  | 'SPCX-USDT'
+  | 'ANT-USDT'
+  | 'ARB-USDT'
+  | 'LINK-USDT';
+
+export const SUPPORTED_TRADING_PAIRS: readonly SupportedTradingPair[] = [
+  'CBBTC-USDT',
+  'NVDAX-USDT',
+  'SPCX-USDT',
+  'ANT-USDT',
+  'SOL-USDT',
+  'ETH-USDT',
+  'BTC-USDT',
+  'ARB-USDT',
+  'LINK-USDT'
+];
 
 export interface MarketScannerBarProps {
   readonly token: string;
@@ -43,8 +64,8 @@ function fmtChange(v: number | null): string {
   return `${clean > 0 ? '+' : ''}${clean.toFixed(2)}%`;
 }
 
-function isSupportedPair(p: string): p is SupportedTradingPair {
-  return p === 'ETH-USDT' || p === 'BTC-USDT' || p === 'SOL-USDT';
+export function isSupportedPair(p: string): p is SupportedTradingPair {
+  return (SUPPORTED_TRADING_PAIRS as readonly string[]).includes(p);
 }
 
 export function MarketScannerBar({
@@ -78,9 +99,12 @@ export function MarketScannerBar({
     }
   };
 
+  const gridColsCls =
+    items.length >= 4 ? 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-4' : 'grid-cols-1 md:grid-cols-3';
+
   return (
     <section className="flex flex-col gap-2 min-w-0 mb-3" aria-label="Bộ quét đa cặp trực tiếp">
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-3 min-w-0">
+      <div className={`grid ${gridColsCls} gap-3 min-w-0`}>
         {items.map((item) => {
           const pairKey = isSupportedPair(item.pair) ? item.pair : 'ETH-USDT';
           const isSelected = selectedPair === pairKey;

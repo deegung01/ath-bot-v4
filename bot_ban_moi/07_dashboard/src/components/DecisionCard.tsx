@@ -176,7 +176,11 @@ export function DecisionCard({ status, market, v4Signal, v3Signal, activePair, n
   const v4Data = v4Signal?.data ?? null;
   const v3Data = v3Signal?.data ?? null;
   const isPreviewPair = v4Data !== null && activePair !== undefined && v4Data.pair !== activePair;
-  const visibleGates = isPreviewPair ? d.gates.filter((g) => g.from === 'status') : d.gates;
+  const rawVisibleGates = isPreviewPair ? d.gates.filter((g) => g.from === 'status') : d.gates;
+  const visibleGates = [...rawVisibleGates].sort((a, b) => {
+    const rank = (g: Gate): number => (g.blocking || g.state === 'offline' ? 0 : g.state === 'warning' ? 1 : 2);
+    return rank(a) - rank(b);
+  });
   const notedGates = visibleGates.filter((g) => g.note !== null);
   const visibleBlockersCount = visibleGates.filter((g) => g.blocking).length;
 

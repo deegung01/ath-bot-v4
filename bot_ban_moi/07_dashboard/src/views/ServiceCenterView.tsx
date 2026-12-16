@@ -14,6 +14,11 @@ import {
   toFailure,
   updateRuntimeConfig
 } from '../api';
+import {
+  isSupportedPair,
+  SUPPORTED_TRADING_PAIRS,
+  type SupportedTradingPair
+} from '../components/MarketScannerBar';
 import { Btn, Pill } from '../components/ui';
 import type { Poll } from '../poll';
 import type {
@@ -59,7 +64,7 @@ export function ServiceCenterView({
   const [hotSaving, setHotSaving] = useState(false);
   const [hotMsg, setHotMsg] = useState<string | null>(null);
   const [hotStrategyVer, setHotStrategyVer] = useState<'V4' | 'V3' | 'V2'>('V4');
-  const [hotPair, setHotPair] = useState<'ETH-USDT' | 'BTC-USDT' | 'SOL-USDT'>('ETH-USDT');
+  const [hotPair, setHotPair] = useState<SupportedTradingPair>('CBBTC-USDT');
   const [hotProfile, setHotProfile] = useState<'HYBRID' | 'TREND_ONLY' | 'RANGE_MR' | 'GRID'>('HYBRID');
   const [hotCapMode, setHotCapMode] = useState<'AUTO' | 'MANUAL'>('AUTO');
   const [hotTargetVol, setHotTargetVol] = useState<number>(18);
@@ -174,7 +179,7 @@ export function ServiceCenterView({
     if (data.strategyVersion === 'V4' || data.strategyVersion === 'V3' || data.strategyVersion === 'V2') {
       setHotStrategyVer(data.strategyVersion);
     }
-    if (data.tradingPair === 'BTC-USDT' || data.tradingPair === 'SOL-USDT' || data.tradingPair === 'ETH-USDT') {
+    if (typeof data.tradingPair === 'string' && isSupportedPair(data.tradingPair)) {
       setHotPair(data.tradingPair);
     }
     if (
@@ -525,11 +530,17 @@ export function ServiceCenterView({
             <select
               className="input"
               value={hotPair}
-              onChange={(e) => setHotPair(e.target.value as 'ETH-USDT' | 'BTC-USDT' | 'SOL-USDT')}
+              onChange={(e) => {
+                if (isSupportedPair(e.target.value)) {
+                  setHotPair(e.target.value);
+                }
+              }}
             >
-              <option value="ETH-USDT">ETH-USDT</option>
-              <option value="BTC-USDT">BTC-USDT</option>
-              <option value="SOL-USDT">SOL-USDT</option>
+              {SUPPORTED_TRADING_PAIRS.map((p) => (
+                <option key={p} value={p}>
+                  {p}
+                </option>
+              ))}
             </select>
           </label>
           <label className="flex flex-col gap-1">

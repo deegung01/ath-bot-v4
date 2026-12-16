@@ -510,9 +510,20 @@ fn build_market_scanner(state: &AppState) -> Value {
     let now_ms = state.now_ms();
     let db_path = state.db_path();
 
-    let pairs: Vec<Value> = ["ETH-USDT", "BTC-USDT", "SOL-USDT"]
+    let scan_pairs: Vec<String> = match crate::v4_worker::env_or_process(state, "ENABLED_PAIRS") {
+        Some(raw) if !raw.trim().is_empty() => {
+            crate::v4_worker::parse_enabled_pairs(state, &active_pair)
+        }
+        _ => ["ETH-USDT", "BTC-USDT", "SOL-USDT"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+    };
+
+    let pairs: Vec<Value> = scan_pairs
         .iter()
-        .map(|&pair| {
+        .map(|pair_str| {
+            let pair = pair_str.as_str();
             let active = pair == active_pair;
             match state.feeds.consensus_candles_for_pair(pair, "1H", 26, cap_bps) {
                 Ok(res) if !res.candles.is_empty() => {
@@ -602,15 +613,22 @@ fn build_market_scanner(state: &AppState) -> Value {
                         "active": active,
                     })
                 }
-                _ => json!({
-                    "pair": pair,
-                    "priceUsd": Value::Null,
-                    "change24hPct": Value::Null,
-                    "high24h": Value::Null,
-                    "low24h": Value::Null,
-                    "regime": if is_v4 { "BEAR_SHIELD" } else { "SIDEWAY" },
-                    "active": active,
-                }),
+                _ => {
+                    let mid_px = state
+                        .feeds
+                        .pair_consensus_mid(pair, cap_bps, now_ms)
+                        .price
+                        .filter(|p| p.is_finite() && *p > 0.0);
+                    json!({
+                        "pair": pair,
+                        "priceUsd": mid_px,
+                        "change24hPct": Value::Null,
+                        "high24h": Value::Null,
+                        "low24h": Value::Null,
+                        "regime": if is_v4 { "BEAR_SHIELD" } else { "SIDEWAY" },
+                        "active": active,
+                    })
+                }
             }
         })
         .collect();
@@ -823,6 +841,18 @@ pub async fn paper_reset_handler(
             );
         } else {
             let _ = conn.execute("DELETE FROM pair_states", []);
+            let _ = engine::db::set_runtime_config(
+                &conn,
+                "v4_portfolio_initial_equity_usd",
+                &format!("{eq:.6}"),
+                now_ms,
+            );
+            let _ = engine::db::set_runtime_config(
+                &conn,
+                "v4_portfolio_peak_equity_usd",
+                &format!("{eq:.6}"),
+                now_ms,
+            );
             engine::db::save_pair_state(&conn, net.as_str(), canonical_pair, &new_v4_state, now_ms)
                 .map_err(|e| format!("paper_reset_save_pair_state: {e}"))?;
             let _ = conn.execute("DELETE FROM trades WHERE mode = 'PAPER'", []);

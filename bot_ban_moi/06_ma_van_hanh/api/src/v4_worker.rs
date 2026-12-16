@@ -82,6 +82,12 @@ pub struct V4PairWorkerState {
     pub last_action: String,
     pub last_reason: String,
     pub last_updated_ms: i64,
+    #[serde(default)]
+    pub last_regime: Option<engine::v4_regime::V4Regime>,
+    #[serde(default)]
+    pub last_regime_prob: Option<f64>,
+    #[serde(default)]
+    pub last_annualized_vol: Option<f64>,
 }
 
 impl Default for V4PairWorkerState {
@@ -103,6 +109,9 @@ impl Default for V4PairWorkerState {
             last_action: "INIT".to_string(),
             last_reason: "INITIALIZED".to_string(),
             last_updated_ms: 0,
+            last_regime: None,
+            last_regime_prob: None,
+            last_annualized_vol: None,
         }
     }
 }
@@ -851,8 +860,20 @@ pub fn run_v4_worker_tick_with_exec_for<T: SolanaTransport>(
     );
     let eval = strategy.step_bar(&last_bar, pair_state.equity_usd, est_gas_usd);
 
+    let eval_regime = eval.snapshot.regime.regime;
+    let eval_regime_prob = match eval_regime {
+        engine::v4_regime::V4Regime::TrendUp => eval.snapshot.regime.probs.trend_up,
+        engine::v4_regime::V4Regime::RangeMr => eval.snapshot.regime.probs.range_mr,
+        engine::v4_regime::V4Regime::VolExpansion => eval.snapshot.regime.probs.vol_expansion,
+        engine::v4_regime::V4Regime::BearShield => eval.snapshot.regime.probs.bear_shield,
+    };
+    let eval_yz_vol = eval.snapshot.features.yz_vol;
+
     pair_state.last_bar_h = last_hour;
     pair_state.last_updated_ms = now_ms;
+    pair_state.last_regime = Some(eval_regime);
+    pair_state.last_regime_prob = Some(eval_regime_prob);
+    pair_state.last_annualized_vol = Some(eval_yz_vol);
 
     let max_dev_bps = cap_bps;
     let feed_dev_bps = consensus
@@ -902,105 +923,18 @@ pub fn run_v4_worker_tick_with_exec_for<T: SolanaTransport>(
                 ));
             }
 
-            let cid = format!("v4-{net_str}-{canonical_pair}-{last_hour}-BUY");
-            let req = OrderExecRequest {
-                network,
-                pair: canonical_pair.to_string(),
-                side: ExecSide::Buy,
-                intent_type: IntentType::Entry,
-                mode: exec_mode,
-                client_order_id: cid,
-                notional_usd,
-                base_qty: 0.0,
-                mid_price: last_bar.close,
-                planned_tp_bps: planned_tp_bps.unwrap_or(strategy.strat_cfg.trail_activate_bps),
-                max_slippage_bps: f64::from(max_slippage_bps),
-                max_gas_usd: rt.max_gas_usd,
-                feed_agreed: !consensus.degraded,
-                feed_deviation_bps: feed_dev_bps,
-                max_feed_deviation_bps: max_dev_bps,
-                deployable_usd: pair_state.equity_usd,
-                min_order_usd: sizing_cfg.min_order_usd,
-                min_viable_usd: sizing_cfg.min_order_usd,
-                daily_loss_breached: false,
-                cooldown_active: pair_state.cooldown_bars > 0,
-                breaker: BREAKER_IDLE,
-                now_ms,
-            };
+            let portfolio_summary = compute_live_portfolio_summary(
+                state,
+                Some(&conn),
+                net_str,
+                canonical_pair,
+                Some((canonical_pair, eval_regime, eval_regime_prob, eval_yz_vol)),
+            )?;
 
-            let outcome = ExecutionAdapter::execute_order(&conn, &req, exec_ctx);
-            tx_hash_ref = outcome.tx_hash.clone();
-            if outcome.filled {
-                filled = true;
-                strategy.confirm_buy(
-                    outcome.fill_price,
-                    outcome.filled_notional_usd,
-                    hard_sl_bps,
-                    planned_tp_bps,
-                    is_range_mr,
-                    regime,
-                );
-                pair_state.position = strategy.position().copied();
-                pair_state.base_qty = outcome.filled_base_qty;
-                pair_state.total_gas_usd += outcome.gas_usd;
-
-                let cycle_id = format!("v4-{net_str}-{canonical_pair}-{last_hour}");
-                cycle_ref = Some(cycle_id.clone());
-                pair_state.open_cycle_id = Some(cycle_id.clone());
-
-                let _ = conn.execute(
-                    "UPDATE cycles SET state = 'SUPERSEDED' WHERE state = 'OPEN' AND symbol = ?1",
-                    rusqlite::params![canonical_pair],
-                );
-                let _ = db::open_cycle(&conn, &cycle_id, canonical_pair, now_ms);
-
-                let trade = TradeRecord {
-                    trade_id: format!("{cycle_id}-BUY"),
-                    cycle_id: Some(cycle_id.clone()),
-                    intent_id: outcome.order_id.clone(),
-                    tx_hash: outcome.tx_hash.clone(),
-                    side: "BUY".to_string(),
-                    at_ms: now_ms,
-                    amount_in: Some(format!("{:.6}", outcome.filled_notional_usd)),
-                    amount_out: Some(format!("{:.8}", outcome.filled_base_qty)),
-                    amount_in_symbol: Some("USDT".to_string()),
-                    amount_out_symbol: Some(
-                        canonical_pair.split('-').next().unwrap_or("ASSET").to_string(),
-                    ),
-                    fill_price_usd: Some(outcome.fill_price),
-                    value_usd: Some(outcome.filled_notional_usd),
-                    pool_fee_bps: Some(5.0),
-                    gas_usd: Some(outcome.gas_usd),
-                    realized_pnl_usd: None,
-                    mode: exec_mode.as_str().to_string(),
-                    note: Some(format!("V4 {reason} ({regime:?})")),
-                };
-                let _ = db::record_trade(&conn, &trade);
-                if let Some(ref sb_cfg) = sb {
-                    let _ = sb_cfg.upsert_trade(&trade);
-                    if let Some(ref oid) = outcome.order_id {
-                        if let Ok(Some(orow)) = db::get_order(&conn, oid) {
-                            let _ = sb_cfg.upsert_order(&orow);
-                        }
-                    }
-                }
-                alert_msg = Some(format!(
-                    "🟢 *ATH V4 BUY* ({} · {} · {})\nGiá: `${:.2}` | Vốn: `${:.2}` | Regime: `{:?}`",
-                    exec_mode.as_str(),
-                    net_str,
-                    canonical_pair,
-                    outcome.fill_price,
-                    outcome.filled_notional_usd,
-                    regime
-                ));
-            } else {
-                // CRITICAL SAFETY: failed BUY MUST leave strategy.position == None
+            if portfolio_summary.rotation_plan.portfolio_dd_halted {
                 pair_state.position = None;
-                action_label = outcome
-                    .gate_code
-                    .clone()
-                    .unwrap_or_else(|| "BUY_FAILED".to_string());
-                reason_label = outcome.note.clone();
+                action_label = "PORTFOLIO_DD_HALT".to_string();
+                reason_label = "PORTFOLIO_DD_10PCT_HALT".to_string();
                 let _ = db::insert_event(
                     &conn,
                     now_ms,
@@ -1008,11 +942,184 @@ pub fn run_v4_worker_tick_with_exec_for<T: SolanaTransport>(
                     &json!({
                         "network": net_str,
                         "pair": canonical_pair,
-                        "code": outcome.gate_code,
-                        "note": outcome.note,
+                        "code": "PORTFOLIO_DD_HALT",
+                        "portfolioDd": portfolio_summary.rotation_plan.portfolio_dd,
                     })
                     .to_string(),
                 );
+            } else {
+                let alloc_opt = portfolio_summary
+                    .rotation_plan
+                    .allocations
+                    .iter()
+                    .find(|a| a.pair.eq_ignore_ascii_case(canonical_pair));
+                let (alloc_selected, alloc_target_usd, alloc_reason) = match alloc_opt {
+                    Some(a) => (a.selected, a.target_notional_usd, a.reason.clone()),
+                    None => (false, 0.0, "PAIR_NOT_IN_ROTATION_UNIVERSE".to_string()),
+                };
+
+                if !alloc_selected || alloc_target_usd <= 0.0 {
+                    pair_state.position = None;
+                    action_label = "ROTATION_SKIP".to_string();
+                    reason_label = alloc_reason.clone();
+                    let _ = db::insert_event(
+                        &conn,
+                        now_ms,
+                        "V4_BUY_REJECTED",
+                        &json!({
+                            "network": net_str,
+                            "pair": canonical_pair,
+                            "code": "ROTATION_SKIP",
+                            "reason": alloc_reason,
+                        })
+                        .to_string(),
+                    );
+                } else {
+                    let pool_cap_usd =
+                        crate::execution::reference_pool_depth_usd(canonical_pair) * 0.15;
+                    let cash_cap_usd = portfolio_summary.cash_usd * 0.98;
+                    let effective_notional = notional_usd
+                        .min(alloc_target_usd)
+                        .min(pool_cap_usd)
+                        .min(cash_cap_usd);
+
+                    if effective_notional < sizing_cfg.min_order_usd {
+                        pair_state.position = None;
+                        action_label = "PORTFOLIO_CAP_SKIP".to_string();
+                        reason_label = "BELOW_MIN_ORDER_AFTER_PORTFOLIO_CAP".to_string();
+                        let _ = db::insert_event(
+                            &conn,
+                            now_ms,
+                            "V4_BUY_REJECTED",
+                            &json!({
+                                "network": net_str,
+                                "pair": canonical_pair,
+                                "code": "PORTFOLIO_CAP_SKIP",
+                                "effectiveNotionalUsd": effective_notional,
+                                "minOrderUsd": sizing_cfg.min_order_usd,
+                            })
+                            .to_string(),
+                        );
+                    } else {
+                        let cid = format!("v4-{net_str}-{canonical_pair}-{last_hour}-BUY");
+                        let req = OrderExecRequest {
+                            network,
+                            pair: canonical_pair.to_string(),
+                            side: ExecSide::Buy,
+                            intent_type: IntentType::Entry,
+                            mode: exec_mode,
+                            client_order_id: cid,
+                            notional_usd: effective_notional,
+                            base_qty: 0.0,
+                            mid_price: last_bar.close,
+                            planned_tp_bps: planned_tp_bps
+                                .unwrap_or(strategy.strat_cfg.trail_activate_bps),
+                            max_slippage_bps: f64::from(max_slippage_bps),
+                            max_gas_usd: rt.max_gas_usd,
+                            feed_agreed: !consensus.degraded,
+                            feed_deviation_bps: feed_dev_bps,
+                            max_feed_deviation_bps: max_dev_bps,
+                            deployable_usd: portfolio_summary.cash_usd.max(effective_notional),
+                            min_order_usd: sizing_cfg.min_order_usd,
+                            min_viable_usd: sizing_cfg.min_order_usd,
+                            daily_loss_breached: false,
+                            cooldown_active: pair_state.cooldown_bars > 0,
+                            breaker: BREAKER_IDLE,
+                            now_ms,
+                        };
+
+                        let outcome = ExecutionAdapter::execute_order(&conn, &req, exec_ctx);
+                        tx_hash_ref = outcome.tx_hash.clone();
+                        if outcome.filled {
+                            filled = true;
+                            strategy.confirm_buy(
+                                outcome.fill_price,
+                                outcome.filled_notional_usd,
+                                hard_sl_bps,
+                                planned_tp_bps,
+                                is_range_mr,
+                                regime,
+                            );
+                            pair_state.position = strategy.position().copied();
+                            pair_state.base_qty = outcome.filled_base_qty;
+                            pair_state.total_gas_usd += outcome.gas_usd;
+
+                            let cycle_id = format!("v4-{net_str}-{canonical_pair}-{last_hour}");
+                            cycle_ref = Some(cycle_id.clone());
+                            pair_state.open_cycle_id = Some(cycle_id.clone());
+
+                            let _ = conn.execute(
+                                "UPDATE cycles SET state = 'SUPERSEDED' WHERE state = 'OPEN' AND symbol = ?1",
+                                rusqlite::params![canonical_pair],
+                            );
+                            let _ = db::open_cycle(&conn, &cycle_id, canonical_pair, now_ms);
+
+                            let trade = TradeRecord {
+                                trade_id: format!("{cycle_id}-BUY"),
+                                cycle_id: Some(cycle_id.clone()),
+                                intent_id: outcome.order_id.clone(),
+                                tx_hash: outcome.tx_hash.clone(),
+                                side: "BUY".to_string(),
+                                at_ms: now_ms,
+                                amount_in: Some(format!("{:.6}", outcome.filled_notional_usd)),
+                                amount_out: Some(format!("{:.8}", outcome.filled_base_qty)),
+                                amount_in_symbol: Some("USDT".to_string()),
+                                amount_out_symbol: Some(
+                                    canonical_pair
+                                        .split('-')
+                                        .next()
+                                        .unwrap_or("ASSET")
+                                        .to_string(),
+                                ),
+                                fill_price_usd: Some(outcome.fill_price),
+                                value_usd: Some(outcome.filled_notional_usd),
+                                pool_fee_bps: Some(5.0),
+                                gas_usd: Some(outcome.gas_usd),
+                                realized_pnl_usd: None,
+                                mode: exec_mode.as_str().to_string(),
+                                note: Some(format!("V4 {reason} ({regime:?})")),
+                            };
+                            let _ = db::record_trade(&conn, &trade);
+                            if let Some(ref sb_cfg) = sb {
+                                let _ = sb_cfg.upsert_trade(&trade);
+                                if let Some(ref oid) = outcome.order_id {
+                                    if let Ok(Some(orow)) = db::get_order(&conn, oid) {
+                                        let _ = sb_cfg.upsert_order(&orow);
+                                    }
+                                }
+                            }
+                            alert_msg = Some(format!(
+                                "🟢 *ATH V4 BUY* ({} · {} · {})\nGiá: `${:.2}` | Vốn: `${:.2}` | Regime: `{:?}`",
+                                exec_mode.as_str(),
+                                net_str,
+                                canonical_pair,
+                                outcome.fill_price,
+                                outcome.filled_notional_usd,
+                                regime
+                            ));
+                        } else {
+                            // CRITICAL SAFETY: failed BUY MUST leave strategy.position == None
+                            pair_state.position = None;
+                            action_label = outcome
+                                .gate_code
+                                .clone()
+                                .unwrap_or_else(|| "BUY_FAILED".to_string());
+                            reason_label = outcome.note.clone();
+                            let _ = db::insert_event(
+                                &conn,
+                                now_ms,
+                                "V4_BUY_REJECTED",
+                                &json!({
+                                    "network": net_str,
+                                    "pair": canonical_pair,
+                                    "code": outcome.gate_code,
+                                    "note": outcome.note,
+                                })
+                                .to_string(),
+                            );
+                        }
+                    }
+                }
             }
         }
         V4Action::Exit {
@@ -1184,6 +1291,9 @@ pub fn run_v4_worker_tick_with_exec_for<T: SolanaTransport>(
     db::save_pair_state(&conn, net_str, canonical_pair, &pair_state, now_ms)
         .map_err(|e| format!("v4_worker_save_pair_state: {e}"))?;
 
+    // Refresh persisted shared portfolio peak after saving updated pair_state
+    let _ = compute_live_portfolio_summary(state, Some(&conn), net_str, canonical_pair, None);
+
     if let Some(ref sb_cfg) = sb {
         if let Ok(val) = serde_json::to_value(&pair_state) {
             let _ = sb_cfg.upsert_pair_state(net_str, canonical_pair, &val, now_ms);
@@ -1266,6 +1376,310 @@ pub fn load_v4_portfolio_rows(conn: &Connection) -> Result<Vec<(String, String, 
         }
     }
     Ok(out)
+}
+
+pub(crate) struct LivePortfolioSummary {
+    pub portfolio_equity_usd: f64,
+    pub portfolio_peak_equity_usd: f64,
+    pub deployed_usd: f64,
+    pub cash_usd: f64,
+    pub total_pnl_usd: f64,
+    pub total_pnl_pct: f64,
+    pub drawdown_pct: f64,
+    pub pairs_json: Vec<Value>,
+    pub rotation_plan: engine::v4_portfolio::PortfolioAllocationPlan,
+}
+
+fn skip1_return_from_cached(bars: &[db::CachedCandle], lookback_bars: usize) -> f64 {
+    if bars.len() < 3 {
+        return 0.0;
+    }
+    let end_idx = bars.len() - 2;
+    let start_idx = end_idx.saturating_sub(lookback_bars);
+    if start_idx >= end_idx {
+        return 0.0;
+    }
+    let p0 = bars[start_idx].close;
+    let p1 = bars[end_idx].close;
+    if p0.is_finite() && p1.is_finite() && p0 > 0.0 {
+        p1 / p0 - 1.0
+    } else {
+        0.0
+    }
+}
+
+fn trailing_annualized_vol_from_cached(bars: &[db::CachedCandle], window: usize) -> Option<f64> {
+    if bars.len() < 25 {
+        return None;
+    }
+    let start = bars.len().saturating_sub(window.saturating_add(1));
+    let slice = &bars[start..];
+    let mut rets = Vec::with_capacity(slice.len().saturating_sub(1));
+    for w in slice.windows(2) {
+        if w[0].close > 0.0 && w[1].close > 0.0 && w[0].close.is_finite() && w[1].close.is_finite() {
+            rets.push((w[1].close / w[0].close).ln());
+        }
+    }
+    if rets.len() < 24 {
+        return None;
+    }
+    let mean = rets.iter().sum::<f64>() / (rets.len() as f64);
+    let var = rets
+        .iter()
+        .map(|r| {
+            let d = *r - mean;
+            d * d
+        })
+        .sum::<f64>()
+        / ((rets.len() - 1) as f64);
+    let ann = var.max(0.0).sqrt() * (8_760.0_f64).sqrt();
+    if ann.is_finite() && ann > 0.0 {
+        Some(ann.clamp(0.10, 3.00))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn compute_live_portfolio_summary(
+    state: &AppState,
+    conn: Option<&Connection>,
+    active_net: &str,
+    active_pair: &str,
+    current_override: Option<(&str, engine::v4_regime::V4Regime, f64, f64)>,
+) -> Result<LivePortfolioSummary, String> {
+    let saved_rows = match conn {
+        Some(c) => load_v4_portfolio_rows(c)?,
+        None => Vec::new(),
+    };
+    let enabled_pairs = parse_enabled_pairs(state, active_pair);
+
+    // Build deduplicated portfolio universe: all saved rows + any enabled pairs on active_net not yet in DB.
+    let mut effective_rows: Vec<(String, String, V4PairWorkerState)> = saved_rows;
+    for ep in &enabled_pairs {
+        let exists = effective_rows
+            .iter()
+            .any(|(n, p, _)| n.eq_ignore_ascii_case(active_net) && p.eq_ignore_ascii_case(ep));
+        if !exists {
+            effective_rows.push((
+                active_net.to_string(),
+                ep.clone(),
+                V4PairWorkerState::default(),
+            ));
+        }
+    }
+    if effective_rows.is_empty() {
+        effective_rows.push((
+            active_net.to_string(),
+            active_pair.to_string(),
+            V4PairWorkerState::default(),
+        ));
+    }
+
+    let stored_init = conn
+        .and_then(|c| db::get_runtime_config(c, "v4_portfolio_initial_equity_usd").ok().flatten())
+        .and_then(|r| serde_json::from_str::<f64>(&r.value_json).ok())
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let env_init = state
+        .env_f64("INITIAL_CAPITAL_USD")
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let row_init = effective_rows
+        .iter()
+        .map(|(_, _, ps)| ps.initial_equity_usd)
+        .find(|v| v.is_finite() && *v > 0.0 && (*v - DEFAULT_INITIAL_EQUITY_USD).abs() > 1e-6);
+    let base_capital_usd = stored_init
+        .or(env_init)
+        .or(row_init)
+        .unwrap_or(DEFAULT_INITIAL_EQUITY_USD);
+
+    let now_ms = state.now_ms();
+    let cap_bps = state
+        .env_f64("MAX_FEED_QUOTE_DEVIATION_BPS")
+        .unwrap_or(100.0);
+
+    let mut sum_realized_pnl = 0.0_f64;
+    let mut sum_unrealized_pnl = 0.0_f64;
+    let mut total_deployed = 0.0_f64;
+    let mut pairs_json = Vec::with_capacity(effective_rows.len());
+    let mut snapshots = Vec::with_capacity(effective_rows.len());
+
+    for (net, pair, ps) in &effective_rows {
+        let cached_bars = match conn {
+            Some(c) => {
+                let cache_key = format!("{}:{pair}", net.to_ascii_lowercase());
+                db::load_candles_cache(c, &cache_key, "1H", 725).unwrap_or_default()
+            }
+            None => Vec::new(),
+        };
+
+        let mark_price = if ps.position.is_some() {
+            state
+                .feeds
+                .pair_consensus_mid(pair, cap_bps, now_ms)
+                .price
+                .or_else(|| cached_bars.last().map(|b| b.close))
+        } else {
+            cached_bars.last().map(|b| b.close)
+        };
+
+        let (unrealized_usd, unrealized_pct, size_usd) = match (ps.position, mark_price) {
+            (Some(pos), Some(mark)) if pos.entry_price > 0.0 => {
+                let pct = (mark / pos.entry_price - 1.0) * 100.0;
+                let usd = pos.notional_usd * (mark / pos.entry_price - 1.0);
+                (Some(usd), Some(pct), Some(pos.notional_usd))
+            }
+            (Some(pos), None) => (None, None, Some(pos.notional_usd)),
+            _ => (Some(0.0), Some(0.0), Some(0.0)),
+        };
+
+        let init_eq = if ps.initial_equity_usd > 0.0 {
+            ps.initial_equity_usd
+        } else {
+            DEFAULT_INITIAL_EQUITY_USD
+        };
+        let realized_pnl = ps.equity_usd - init_eq;
+        sum_realized_pnl += realized_pnl;
+        sum_unrealized_pnl += unrealized_usd.unwrap_or(0.0);
+        total_deployed += size_usd.unwrap_or(0.0);
+
+        let r7d = skip1_return_from_cached(&cached_bars, 168);
+        let r14d = skip1_return_from_cached(&cached_bars, 336);
+        let r30d = skip1_return_from_cached(&cached_bars, 720);
+        let realized_vol = trailing_annualized_vol_from_cached(&cached_bars, 168);
+
+        let (regime, regime_prob, annualized_vol) = match current_override {
+            Some((ovr_pair, ovr_reg, ovr_prob, ovr_vol))
+                if ovr_pair.eq_ignore_ascii_case(pair) && net.eq_ignore_ascii_case(active_net) =>
+            {
+                (
+                    ovr_reg,
+                    ovr_prob,
+                    if ovr_vol.is_finite() && ovr_vol > 0.0 {
+                        ovr_vol
+                    } else {
+                        realized_vol.unwrap_or(0.35)
+                    },
+                )
+            }
+            _ => (
+                ps.last_regime
+                    .or_else(|| ps.position.map(|p| p.entry_regime))
+                    .unwrap_or(engine::v4_regime::V4Regime::TrendUp),
+                ps.last_regime_prob.unwrap_or(0.70),
+                ps.last_annualized_vol
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .or(realized_vol)
+                    .unwrap_or(0.35),
+            ),
+        };
+
+        // Only pairs on the active network participate in live cross-sectional rotation
+        if net.eq_ignore_ascii_case(active_net) {
+            snapshots.push(engine::v4_portfolio::PairSnapshot {
+                pair: pair.clone(),
+                network: net.clone(),
+                r7d,
+                r14d,
+                r30d,
+                annualized_vol,
+                regime,
+                regime_prob,
+                is_open: ps.position.is_some(),
+                current_notional_usd: size_usd.unwrap_or(0.0),
+            });
+        }
+
+        pairs_json.push(json!({
+            "pair": pair,
+            "network": net,
+            "active": ps.position.is_some(),
+            "regime": ps.position.map(|p| p.entry_regime).or(ps.last_regime),
+            "entryPrice": ps.position.map(|p| p.entry_price),
+            "markPrice": mark_price,
+            "sizeUsd": size_usd,
+            "hardSlPrice": ps.position.map(|p| p.hard_sl_price),
+            "chandelierStopPrice": ps.position.and_then(|p| p.chandelier_stop_price),
+            "unrealizedPnlUsd": unrealized_usd,
+            "unrealizedPnlPct": unrealized_pct,
+            "realizedPnlUsd": realized_pnl,
+            "r7d": r7d,
+            "r14d": r14d,
+            "r30d": r30d,
+            "annualizedVol": annualized_vol,
+            "tradesCount": ps.trades_count,
+            "updatedMs": ps.last_updated_ms,
+        }));
+    }
+
+    let portfolio_equity_usd = (base_capital_usd + sum_realized_pnl + sum_unrealized_pnl).max(0.0);
+    let stored_peak = conn
+        .and_then(|c| db::get_runtime_config(c, "v4_portfolio_peak_equity_usd").ok().flatten())
+        .and_then(|r| serde_json::from_str::<f64>(&r.value_json).ok())
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let portfolio_peak_equity_usd = stored_peak
+        .unwrap_or(base_capital_usd)
+        .max(base_capital_usd)
+        .max(portfolio_equity_usd);
+
+    if let Some(c) = conn {
+        if stored_peak.is_none_or(|prev| portfolio_peak_equity_usd > prev + 1e-6) {
+            let _ = db::set_runtime_config(
+                c,
+                "v4_portfolio_peak_equity_usd",
+                &format!("{portfolio_peak_equity_usd:.6}"),
+                now_ms,
+            );
+        }
+    }
+
+    let mut port_cfg = engine::v4_portfolio::PortfolioConfig::default();
+    if let Some(k) = env_or_process(state, "V4_MAX_CONCURRENT_PAIRS")
+        .and_then(|s| s.parse::<usize>().ok())
+    {
+        port_cfg.top_k = k.clamp(1, 10);
+    }
+    if let Some(w) = state.env_f64("V4_MAX_PAIR_WEIGHT") {
+        if w.is_finite() {
+            port_cfg.max_pair_weight = w.clamp(0.05, 1.0);
+        }
+    }
+    if let Some(dd) = state.env_f64("V4_MAX_PORTFOLIO_DD") {
+        if dd.is_finite() {
+            port_cfg.max_portfolio_dd = dd.clamp(0.02, 0.50);
+        }
+    }
+
+    let rotation_plan = engine::v4_portfolio::compute_rotation_plan(
+        &snapshots,
+        portfolio_equity_usd,
+        portfolio_peak_equity_usd,
+        &port_cfg,
+    );
+
+    let drawdown_pct = if portfolio_peak_equity_usd > 0.0 {
+        ((portfolio_peak_equity_usd - portfolio_equity_usd) / portfolio_peak_equity_usd * 100.0)
+            .max(0.0)
+    } else {
+        0.0
+    };
+    let total_pnl_usd = portfolio_equity_usd - base_capital_usd;
+    let total_pnl_pct = if base_capital_usd > 0.0 {
+        total_pnl_usd / base_capital_usd * 100.0
+    } else {
+        0.0
+    };
+    let cash_usd = (portfolio_equity_usd - total_deployed).max(0.0);
+
+    Ok(LivePortfolioSummary {
+        portfolio_equity_usd,
+        portfolio_peak_equity_usd,
+        deployed_usd: total_deployed,
+        cash_usd,
+        total_pnl_usd,
+        total_pnl_pct,
+        drawdown_pct,
+        pairs_json,
+        rotation_plan,
+    })
 }
 
 #[cfg(test)]
@@ -1828,5 +2242,70 @@ mod tests {
                 "ANT-USDT".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn portfolio_rotation_shares_capital_caps_weight_and_halts_at_10pct_dd() {
+        let dir = std::env::temp_dir().join(format!("ath-v4-port-rot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+
+        let state = build_v4_test_state(
+            &dir,
+            "http://127.0.0.1:9",
+            &[
+                ("NETWORK", "solana"),
+                ("ENABLED_PAIRS", "CBBTC-USDT,NVDAX-USDT,SPCX-USDT,ANT-USDT"),
+            ],
+        );
+        let conn = db::open_file(&state.db_path()).unwrap();
+        db::migrate(&conn).unwrap();
+
+        // Seed 4 pairs each with default $1,000 state -> shared portfolio equity MUST be $1,000, NOT $4,000!
+        for p in ["CBBTC-USDT", "NVDAX-USDT", "SPCX-USDT", "ANT-USDT"] {
+            db::save_pair_state(&conn, "solana", p, &V4PairWorkerState::default(), 1_000).unwrap();
+        }
+        let summary =
+            compute_live_portfolio_summary(&state, Some(&conn), "solana", "CBBTC-USDT", None)
+                .unwrap();
+        assert!(
+            (summary.portfolio_equity_usd - 1_000.0).abs() < 1e-6,
+            "4 pairs must share $1,000 base capital, got {}",
+            summary.portfolio_equity_usd
+        );
+        assert!(!summary.rotation_plan.portfolio_dd_halted);
+        for alloc in &summary.rotation_plan.allocations {
+            assert!(
+                alloc.target_notional_usd <= 400.0 + 1e-6,
+                "pair {} exceeded 40% ($400) cap: {}",
+                alloc.pair,
+                alloc.target_notional_usd
+            );
+        }
+
+        // Simulate -$110 realized loss on NVDAX-USDT -> portfolio equity = $890 (11% DD >= 10% halt!)
+        let loss_ps = V4PairWorkerState {
+            equity_usd: 890.0,
+            initial_equity_usd: 1_000.0,
+            peak_equity_usd: 1_000.0,
+            ..Default::default()
+        };
+        db::save_pair_state(&conn, "solana", "NVDAX-USDT", &loss_ps, 2_000).unwrap();
+
+        let halted_summary =
+            compute_live_portfolio_summary(&state, Some(&conn), "solana", "CBBTC-USDT", None)
+                .unwrap();
+        assert!((halted_summary.portfolio_equity_usd - 890.0).abs() < 1e-6);
+        assert!(
+            halted_summary.rotation_plan.portfolio_dd_halted,
+            "11% portfolio drawdown must trigger portfolio_dd_halted"
+        );
+        assert!(halted_summary
+            .rotation_plan
+            .allocations
+            .iter()
+            .all(|a| !a.selected && a.target_notional_usd == 0.0));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

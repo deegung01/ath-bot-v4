@@ -31,7 +31,7 @@ use crate::app::{
     ActiveWfoJob, AppState,
 };
 use crate::feeds::normalize_trading_pair;
-use crate::v4_worker::{load_v4_portfolio_rows, V4PairWorkerState, DEFAULT_INITIAL_EQUITY_USD};
+use crate::v4_worker::{V4PairWorkerState, DEFAULT_INITIAL_EQUITY_USD};
 
 const MIN_BACKTEST_BARS: usize = 100;
 const MAX_BACKTEST_BARS: usize = 17_520;
@@ -313,134 +313,36 @@ pub(crate) fn build_v4_portfolio_payload(
     rt: &crate::app::V3RuntimeOverrides,
 ) -> Result<Value, String> {
     let db_path = state.db_path();
-    let rows = if db_path.is_file() {
+    let conn_opt = if db_path.is_file() {
         let conn = db::open_file(&db_path).map_err(|e| format!("DB_OPEN: {e}"))?;
         let _ = db::migrate(&conn);
-        load_v4_portfolio_rows(&conn)?
+        Some(conn)
     } else {
-        Vec::new()
+        None
     };
 
     let active_net = rt.network_enum().as_str();
     let (active_pair, _, _) = normalize_trading_pair(&rt.trading_pair);
-    let now_ms = state.now_ms();
-    let cap_bps = state
-        .env_f64("MAX_FEED_QUOTE_DEVIATION_BPS")
-        .unwrap_or(100.0);
-
-    let effective_rows = if rows.is_empty() {
-        vec![(
-            active_net.to_string(),
-            active_pair.to_string(),
-            V4PairWorkerState::default(),
-        )]
-    } else {
-        rows
-    };
-
-    let mut total_equity = 0.0_f64;
-    let mut total_initial = 0.0_f64;
-    let mut total_peak = 0.0_f64;
-    let mut total_deployed = 0.0_f64;
-    let mut pairs_json = Vec::with_capacity(effective_rows.len());
-    let mut snapshots = Vec::with_capacity(effective_rows.len());
-
-    for (net, pair, ps) in &effective_rows {
-        let mark_price = if ps.position.is_some() {
-            state
-                .feeds
-                .pair_consensus_mid(pair, cap_bps, now_ms)
-                .price
-        } else {
-            None
-        };
-        let (unrealized_usd, unrealized_pct, size_usd) = match (ps.position, mark_price) {
-            (Some(pos), Some(mark)) if pos.entry_price > 0.0 => {
-                let pct = (mark / pos.entry_price - 1.0) * 100.0;
-                let usd = pos.notional_usd * (mark / pos.entry_price - 1.0);
-                (Some(usd), Some(pct), Some(pos.notional_usd))
-            }
-            (Some(pos), None) => (None, None, Some(pos.notional_usd)),
-            _ => (Some(0.0), Some(0.0), Some(0.0)),
-        };
-
-        let eq = ps.equity_usd.max(0.0) + unrealized_usd.unwrap_or(0.0);
-        let init_eq = if ps.initial_equity_usd > 0.0 {
-            ps.initial_equity_usd
-        } else {
-            DEFAULT_INITIAL_EQUITY_USD
-        };
-        total_equity += eq;
-        total_initial += init_eq;
-        total_peak += ps.peak_equity_usd.max(eq);
-        total_deployed += size_usd.unwrap_or(0.0);
-
-        snapshots.push(engine::v4_portfolio::PairSnapshot {
-            pair: pair.clone(),
-            network: net.clone(),
-            r7d: 0.0,
-            r14d: 0.0,
-            r30d: 0.0,
-            annualized_vol: 0.35,
-            regime: ps
-                .position
-                .map(|p| p.entry_regime)
-                .unwrap_or(engine::v4_regime::V4Regime::TrendUp),
-            regime_prob: 0.70,
-            is_open: ps.position.is_some(),
-            current_notional_usd: size_usd.unwrap_or(0.0),
-        });
-
-        pairs_json.push(json!({
-            "pair": pair,
-            "network": net,
-            "active": ps.position.is_some(),
-            "regime": ps.position.map(|p| p.entry_regime),
-            "entryPrice": ps.position.map(|p| p.entry_price),
-            "markPrice": mark_price,
-            "sizeUsd": size_usd,
-            "hardSlPrice": ps.position.map(|p| p.hard_sl_price),
-            "chandelierStopPrice": ps.position.and_then(|p| p.chandelier_stop_price),
-            "unrealizedPnlUsd": unrealized_usd,
-            "unrealizedPnlPct": unrealized_pct,
-            "realizedPnlUsd": ps.equity_usd - init_eq,
-            "tradesCount": ps.trades_count,
-            "updatedMs": ps.last_updated_ms,
-        }));
-    }
-
-    let rotation_plan = engine::v4_portfolio::compute_rotation_plan(
-        &snapshots,
-        total_equity,
-        total_peak,
-        &engine::v4_portfolio::PortfolioConfig::default(),
-    );
-
-    let drawdown_pct = if total_peak > 0.0 {
-        ((total_peak - total_equity) / total_peak * 100.0).max(0.0)
-    } else {
-        0.0
-    };
-    let total_pnl_usd = total_equity - total_initial;
-    let total_pnl_pct = if total_initial > 0.0 {
-        total_pnl_usd / total_initial * 100.0
-    } else {
-        0.0
-    };
-    let cash_usd = (total_equity - total_deployed).max(0.0);
+    let summary = crate::v4_worker::compute_live_portfolio_summary(
+        state,
+        conn_opt.as_ref(),
+        active_net,
+        active_pair,
+        None,
+    )?;
 
     Ok(json!({
         "network": active_net,
         "mode": state.config.mode.as_str(),
-        "equityUsd": total_equity,
-        "peakEquityUsd": total_peak,
-        "drawdownPct": drawdown_pct,
-        "cashUsd": cash_usd,
-        "deployedUsd": total_deployed,
-        "totalPnlUsd": total_pnl_usd,
-        "totalPnlPct": total_pnl_pct,
-        "pairs": pairs_json,
-        "rotationPlan": rotation_plan,
+        "equityUsd": summary.portfolio_equity_usd,
+        "peakEquityUsd": summary.portfolio_peak_equity_usd,
+        "drawdownPct": summary.drawdown_pct,
+        "cashUsd": summary.cash_usd,
+        "deployedUsd": summary.deployed_usd,
+        "totalPnlUsd": summary.total_pnl_usd,
+        "totalPnlPct": summary.total_pnl_pct,
+        "pairs": summary.pairs_json,
+        "rotationPlan": summary.rotation_plan,
     }))
 }
 

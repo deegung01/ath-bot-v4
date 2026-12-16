@@ -1073,11 +1073,17 @@
               </div>
               <div class="field-row">
                 <div class="field">
-                  <label for="in-v3-trading-pair" title="V3_TRADING_PAIR">Cặp giao dịch</label>
+                  <label for="in-v3-trading-pair" title="V3_TRADING_PAIR">Cặp chính</label>
                   <select id="in-v3-trading-pair">
+                    <option value="CBBTC-USDT">CBBTC-USDT (Solana BTC)</option>
+                    <option value="NVDAX-USDT">NVDAX-USDT (Solana NVIDIA)</option>
+                    <option value="SPCX-USDT">SPCX-USDT (Solana SpaceX)</option>
+                    <option value="ANT-USDT">ANT-USDT (Solana Anthropic)</option>
+                    <option value="SOL-USDT">SOL-USDT</option>
                     <option value="ETH-USDT">ETH-USDT</option>
                     <option value="BTC-USDT">BTC-USDT</option>
-                    <option value="SOL-USDT">SOL-USDT</option>
+                    <option value="ARB-USDT">ARB-USDT</option>
+                    <option value="LINK-USDT">LINK-USDT</option>
                   </select>
                 </div>
                 <div class="field">
@@ -1088,6 +1094,13 @@
                     <option value="GRID">GRID (Lưới Sideway)</option>
                   </select>
                 </div>
+              </div>
+              <div class="field">
+                <label for="in-enabled-pairs" title="ENABLED_PAIRS">
+                  <span>Danh mục đa cặp tự luân chuyển (V4)</span>
+                  <span class="hint">Phân tách dấu phẩy</span>
+                </label>
+                <input id="in-enabled-pairs" type="text" placeholder="CBBTC-USDT,NVDAX-USDT,SPCX-USDT,ANT-USDT" autocomplete="off" spellcheck="false" />
               </div>
               <div class="field-row">
                 <div class="field">
@@ -1279,7 +1292,7 @@
                 <div class="field-3">
                   <div class="field">
                     <label for="in-slippage"><span>Slippage</span><span class="hint">bps</span></label>
-                    <input id="in-slippage" type="number" min="1" max="5000" value="100" />
+                    <input id="in-slippage" type="number" min="1" max="5000" value="50" />
                   </div>
                   <div class="field">
                     <label for="in-quote-age"><span>Quote Age</span><span class="hint">ms</span></label>
@@ -1508,7 +1521,8 @@
         v3CapitalMode: document.getElementById("in-v3-capital-mode").value,
         v3OrderSizePct: document.getElementById("in-v3-order-size-pct").value,
         v3TradingPair: document.getElementById("in-v3-trading-pair").value,
-        v3StrategyProfile: document.getElementById("in-v3-strategy-profile").value
+        v3StrategyProfile: document.getElementById("in-v3-strategy-profile").value,
+        enabledPairs: document.getElementById("in-enabled-pairs").value
       });
     });
 
@@ -1567,7 +1581,8 @@
         v3CapitalMode: document.getElementById("in-v3-capital-mode").value,
         v3OrderSizePct: document.getElementById("in-v3-order-size-pct").value,
         v3TradingPair: document.getElementById("in-v3-trading-pair").value,
-        v3StrategyProfile: document.getElementById("in-v3-strategy-profile").value
+        v3StrategyProfile: document.getElementById("in-v3-strategy-profile").value,
+        enabledPairs: document.getElementById("in-enabled-pairs").value
       });
     });
 
@@ -1649,8 +1664,14 @@
           kelly <= 1.0);
       const checks = [
         { ok: net === "Arbitrum One" || net === "Solana", text: `Mạng hợp lệ (${net})` },
-        { ok: wallet.length >= 32, text: "WALLET_ADDRESS đã điền" },
-        { ok: hasKey, text: "PRIVATE_KEY đã cấu hình (che vĩnh viễn)" },
+        {
+          ok: !liveRequested || wallet.length >= 32,
+          text: wallet.length >= 32 ? "WALLET_ADDRESS đã điền" : "WALLET_ADDRESS (Tuỳ chọn khi chạy PAPER)"
+        },
+        {
+          ok: !liveRequested || hasKey,
+          text: hasKey ? "PRIVATE_KEY đã cấu hình (che vĩnh viễn)" : "PRIVATE_KEY (Chỉ bắt buộc khi chạy LIVE)"
+        },
         { ok: rpc.startsWith("http://") || rpc.startsWith("https://"), text: "RPC_URL_PRIMARY hợp lệ" },
         { ok: tok.length >= 16, text: "DASHBOARD_AUTH_TOKEN đủ độ dài (≥ 16 ký tự)" },
         { ok: !liveRequested || confirmVal === "CONFIRM_LIVE", text: liveRequested ? "LIVE_CONFIRM = CONFIRM_LIVE" : `Chế độ an toàn (${mode})` },
@@ -1806,7 +1827,7 @@
       document.getElementById("in-token").value = cfg.token || "";
       document.getElementById("in-tg-token").value = cfg.tgToken || (cfg.hasTgToken ? MASK : "");
       document.getElementById("in-tg-chat").value = cfg.tgChat || "";
-      document.getElementById("in-slippage").value = cfg.maxSlippageBps || "100";
+      document.getElementById("in-slippage").value = cfg.maxSlippageBps || "50";
       document.getElementById("in-quote-age").value = cfg.maxQuoteAgeMs || "5000";
       document.getElementById("in-dev-bps").value = cfg.maxFeedDevBps || "150";
       document.getElementById("in-v3-hard-sl").value = typeof cfg.v3HardSlBps === "string" && cfg.v3HardSlBps ? cfg.v3HardSlBps : "350";
@@ -1818,8 +1839,13 @@
       document.getElementById("in-v3-capital-mode").value = cfg.v3CapitalMode === "MANUAL" ? "MANUAL" : "AUTO";
       document.getElementById("in-v3-order-size-pct").value =
         typeof cfg.v3OrderSizePct === "string" && cfg.v3OrderSizePct ? cfg.v3OrderSizePct : "0.95";
+      const validPairs = [
+        "ETH-USDT", "BTC-USDT", "SOL-USDT", "CBBTC-USDT", "NVDAX-USDT", "SPCX-USDT", "ANT-USDT", "ARB-USDT", "LINK-USDT"
+      ];
       document.getElementById("in-v3-trading-pair").value =
-        cfg.v3TradingPair === "BTC-USDT" || cfg.v3TradingPair === "SOL-USDT" ? cfg.v3TradingPair : "ETH-USDT";
+        validPairs.includes(cfg.v3TradingPair) ? cfg.v3TradingPair : "ETH-USDT";
+      document.getElementById("in-enabled-pairs").value =
+        typeof cfg.enabledPairs === "string" ? cfg.enabledPairs : "";
       document.getElementById("in-v3-strategy-profile").value =
         cfg.v3StrategyProfile === "GRID"
           ? "GRID"

@@ -1,22 +1,47 @@
-# LOCAL BOT TRADE — ATH BOT v3 ALL-IN-ONE
+# ATH Bot V4.1 — Quantitative Multi-Pair Solana & Arbitrum Trading Engine
 
-Dự án gồm mã nguồn **ATH Bot v3 All-In-One** (`bot_ban_moi/`), gói phát hành thương mại Windows x64 (`release/ATH-Bot/`), và bản lưu trữ tham chiếu (`bot_ban_cu/`).
+[![License: MIT](https://img.shields.io/badge/License-MIT-emerald.svg)](LICENSE)
 
----
-
-## 1. Kiến trúc ATH Bot v3 All-In-One (`bot_ban_moi/`)
-* **`06_ma_van_hanh/engine/` (Rust Core)**: Động cơ chiến lược **V3 Cash Shield + 3 Giáp** (Hard SL `-3.5%`, Trailing Stop `+4%/-3%`, Circuit Breaker `2-SL Lock 72h`, Warm-up 505 nến 1H), hỗ trợ hồ sơ `HYBRID` (Trend + Range scalp an toàn khi sideway) và `TREND_ONLY`, tự thích nghi vốn `AUTO` / `MANUAL`.
-* **`06_ma_van_hanh/api/` (Axum Backend)**: Máy chủ REST API & Telemetry cục bộ (bất biến loopback `127.0.0.1:8787`, Bearer Token), đa cặp `ETH-USDT` / `BTC-USDT` / `SOL-USDT`, Live Scanner 3 cặp (`/api/market/scanner`), Cấu hình Nóng (`/api/config/runtime`), Resume (`/api/resume`), Multi-RPC Arbitrum Failover, Telegram 2 chiều và đồng bộ Supabase Cloud.
-* **`06_ma_van_hanh/launcher/` (Rust WebView2 Launcher)**: Trình khởi chạy `ATH-Bot.exe` (`tao` + `wry` WebView2), tối ưu nhẹ cho **Intel N6000 / 4GB RAM**, che vĩnh viễn bí mật, **0 tệp `.bat`/`.cmd`**.
-* **`07_dashboard/` (Web Dashboard — Chart-First Cockpit 2026)**: Giao diện React + TypeScript (Carbon-Obsidian Pro, `lightweight-charts` offline) với Live Scanner 3 cặp, 3 Preset 1-Click (`An toàn` / `Cân bằng` / `Tăng trưởng`), biểu đồ nến trung tâm, Cấu hình Nóng, nút Resume 2 bước, Xuất CSV (`ath-bot-trades.csv`), và Bộ mô phỏng V3.
+**ATH Bot V4.1** là phần mềm giao dịch định lượng tự hành 1-Click trên Windows x64 (`ATH-Bot.exe` + `ath_bot.exe`), tối ưu siêu nhẹ cho phần cứng phổ thông (**Intel N6000 / 4GB RAM / 120GB SSD**), tuyệt đối **không dùng `.bat` / `.cmd`**, mặc định an toàn **`MODE=PAPER`**.
 
 ---
 
-## 2. Gói phát hành thương mại (`release/ATH-Bot/`)
-* Chứa `ATH-Bot.exe`, `ath_bot.exe`, `dashboard/dist/`, `.env` (mặc định `MODE=PAPER`, `V3_CAPITAL_MODE=AUTO`, `V3_TRADING_PAIR=ETH-USDT`, `V3_STRATEGY_PROFILE=HYBRID`), `HUONG_DAN_SU_DUNG.txt` và gói nén `release/ATH-Bot-v1.0.0-windows-x64.zip`.
-* Hỗ trợ **1-Click Cloud Free-Tier** (Supabase + Render + Vercel + UptimeRobot) để giám sát từ xa không cần mở port.
+## 1. Điểm nổi bật V4.1
+- **1-Click Zero-Config Bootstrap**: Giải nén ZIP và mở `ATH-Bot.exe` — tự động khởi tạo `.env` từ `.env.example`, tự sinh `DASHBOARD_AUTH_TOKEN` ngẫu nhiên 32-hex và tự chép vào Clipboard khi bấm **Mở Web Dashboard**.
+- **Đa cặp tự luân chuyển trên Solana Mainnet (Jupiter v6)**:
+  - Danh mục mặc định: `ENABLED_PAIRS=CBBTC-USDT,NVDAX-USDT,SPCX-USDT,ANT-USDT` (hỗ trợ thêm `SOL-USDT`, `ETH-USDT`, `BTC-USDT`, `ARB-USDT`, `LINK-USDT`).
+  - **Bảo vệ phí Gas SOL gốc**: Không dùng WSOL trong danh mục mặc định và khóa cứng dự trữ `>= 0.01 SOL` (`minSolBalanceLamports = 10_000_000`) để ví treo 24/7 cả tháng không bao giờ kẹt gas.
+  - **Nguồn nến 1H đa tầng**: OKX + Kraken + **GeckoTerminal / DexScreener** cho token SPL trên Solana, lưu đệm SQLite `candles_cache`.
+- **Quản trị Rủi ro Định lượng V4**:
+  - **Bayesian 4-State Regime Filter**: `TREND_UP`, `RANGE_MR`, `VOL_EXPANSION`, `BEAR_SHIELD` (tự động giữ 100% USDT Cash Shield khi thị trường xấu).
+  - **Shared Portfolio Equity & Volatility-Parity Rotation**: Xếp hạng đa cặp theo sức mạnh tương đối (`0.2*r7d + 0.3*r14d + 0.5*r30d`) chia biến động Yang-Zhang, trần `<= 40%` mỗi cặp, trần `<= 15%` độ sâu thanh khoản pool, và **ngắt `BUY` toàn danh mục khi Drawdown chạm `10%`**.
+  - **Walk-Forward Optimization (WFO) & Deflated Sharpe Ratio (DSR)**: Tích hợp sẵn bộ mô phỏng 17.520 nến 1H và kiểm định chống overfit ngay trên giao diện Web.
+- **Bảo mật & Chống ký mù (Fail-Closed)**:
+  - Xác thực Program ID `JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4` bên trong giao dịch Solana trước khi ký Ed25519 cục bộ.
+  - Đối soát `RecoveryGate` fail-closed (`confirmed` / `finalized`), Loopback `127.0.0.1:8787`, Constant-time Bearer Auth, che khoá riêng vĩnh viễn.
 
 ---
 
-## 3. Lưu trữ (`bot_ban_cu/`)
-Giữ nguyên trạng mã nguồn và tài liệu thế hệ trước để đối chiếu khi cần.
+## 2. Cấu trúc dự án
+- `bot_ban_moi/06_ma_van_hanh/engine/`: Rust Quant & Chain Core (`v4_vol`, `v4_features`, `v4_regime`, `v4_sizing`, `v4_strategy`, `v4_portfolio`, `v4_backtest`, `v4_wfo`, `chain/solana`, `recovery`, `db`).
+- `bot_ban_moi/06_ma_van_hanh/api/`: Axum REST API, Autonomous 24/7 V4 Multi-Pair Worker, GeckoTerminal/OKX/Kraken Feeds, Telegram 2 chiều & Supabase Telemetry.
+- `bot_ban_moi/06_ma_van_hanh/launcher/`: Trình điều khiển Desktop `ATH-Bot.exe` (`tao` + `wry` Edge WebView2).
+- `bot_ban_moi/07_dashboard/`: Giao diện Web **Chart-First Cockpit** (React + TypeScript + `lightweight-charts` offline).
+- `release/ATH-Bot/`: Bản đóng gói thương mại/mã nguồn mở 1-Click Windows x64 (`< 15 MB` ZIP).
+
+---
+
+## 3. Khởi chạy & Kiểm thử từ mã nguồn
+```powershell
+# Chạy toàn bộ kiểm thử Rust workspace
+cargo test --manifest-path bot_ban_moi/Cargo.toml --workspace --offline
+
+# Kiểm tra kiểu & build giao diện Web Dashboard
+npm --prefix bot_ban_moi/07_dashboard run build
+
+# Build binary phát hành tối ưu dung lượng
+cargo build --release --manifest-path bot_ban_moi/Cargo.toml -p api -p launcher --offline
+```
+
+## 4. Giấy phép
+Phát hành theo giấy phép **[MIT License](LICENSE)**. Phần mềm chỉ phục vụ mục đích công cụ kỹ thuật tự quản (non-custodial); người dùng tự chịu trách nhiệm với rủi ro thị trường khi bật chế độ `LIVE`.

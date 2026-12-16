@@ -23,8 +23,8 @@ use crate::keys::derive_address;
 use crate::paths::ProjectPaths;
 use crate::process::{ProcessManager, ProcessStatus};
 use crate::settings::{
-    clear_private_key, generate_auth_token, load_settings_dto, normalize_host,
-    validate_and_save_settings, SaveSettingsInput, MASKED_KEY,
+    clear_private_key, ensure_first_run_env, generate_auth_token, load_settings_dto,
+    normalize_host, validate_and_save_settings, SaveSettingsInput, MASKED_KEY,
 };
 
 #[derive(Debug)]
@@ -175,10 +175,25 @@ fn handle_ipc(
 
     match cmd {
         IpcCommand::Init => {
+            if let Ok(st) = state.lock() {
+                match ensure_first_run_env(&st.paths) {
+                    Ok(true) => st.process.add_log(
+                        "[OK] Đã tự khởi tạo cấu hình lần đầu (.env + API Token bảo mật 32-hex) — sẵn sàng bấm Khởi động!",
+                    ),
+                    Ok(false) => {}
+                    Err(e) => st
+                        .process
+                        .add_log(&format!("[CẢNH BÁO] Khởi tạo .env lần đầu thất bại: {}", e)),
+                }
+            }
             push_state(state, webview, true);
         }
         IpcCommand::StartBot => {
             if let Ok(mut st) = state.lock() {
+                if let Err(e) = ensure_first_run_env(&st.paths) {
+                    st.process
+                        .add_log(&format!("[CẢNH BÁO] Khởi tạo .env lần đầu thất bại: {}", e));
+                }
                 start_bot(&mut st);
             }
             push_state(state, webview, true);
@@ -198,9 +213,24 @@ fn handle_ipc(
             push_state(state, webview, true);
         }
         IpcCommand::OpenDashboard => {
+            let env_path = if let Ok(st) = state.lock() {
+                let _ = ensure_first_run_env(&st.paths);
+                st.paths.env_path.clone()
+            } else {
+                return;
+            };
+            let dto = load_settings_dto(&env_path);
+            if let Ok(json) = serde_json::to_string(&dto.token) {
+                let _ =
+                    webview.evaluate_script(&format!("window.__ATH_ON_COPY_TOKEN__({});", json));
+            }
             if let Ok(st) = state.lock() {
                 open_dashboard(&st);
+                st.process.add_log(
+                    "[OK] Đã tự chép API Token vào Clipboard — nhấn Ctrl+V vào ô Token trên Web Dashboard để đăng nhập.",
+                );
             }
+            push_state(state, webview, true);
         }
         IpcCommand::CopyToken => {
             let env_path = state.lock().unwrap().paths.env_path.clone();
@@ -210,7 +240,12 @@ fn handle_ipc(
             }
         }
         IpcCommand::LoadSettings => {
-            let env_path = state.lock().unwrap().paths.env_path.clone();
+            let env_path = if let Ok(st) = state.lock() {
+                let _ = ensure_first_run_env(&st.paths);
+                st.paths.env_path.clone()
+            } else {
+                return;
+            };
             let dto = load_settings_dto(&env_path);
             if let Ok(json) = serde_json::to_string(&dto) {
                 let _ = webview.evaluate_script(&format!("window.__ATH_ON_SETTINGS__({});", json));

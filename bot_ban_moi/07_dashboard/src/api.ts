@@ -180,7 +180,7 @@ export async function fetchV3Backtest(
   signal: AbortSignal,
   equity?: number,
   capitalMode?: 'AUTO' | 'MANUAL',
-  pair?: 'ETH-USDT' | 'BTC-USDT' | 'SOL-USDT',
+  pair?: string,
   strategyProfile?: 'HYBRID' | 'TREND_ONLY' | 'GRID'
 ): Promise<V3BacktestPayload> {
   const clamped = Math.min(17520, Math.max(100, Math.round(bars)));

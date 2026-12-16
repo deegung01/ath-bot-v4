@@ -17,14 +17,14 @@
  * `/api/candles` 60 s hoặc ngay khi đổi `tf` · `/api/alerts` 15 s; tab ẩn ⇒ bộ đếm chung TẠM DỪNG (`poll.ts`).
  */
 
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 
 import { Header, type DashboardTab } from './Header';
 import { describeFailure, getApiBase } from './api';
 import { CANDLE_BARS } from './chart/tv';
 import { DecisionCard } from './components/DecisionCard';
 import { EventLogTicker } from './components/EventLogTicker';
-import { MarketScannerBar, type SupportedTradingPair } from './components/MarketScannerBar';
+import { isSupportedPair, MarketScannerBar, type SupportedTradingPair } from './components/MarketScannerBar';
 import { PortfolioHeroStrip } from './components/PortfolioHeroStrip';
 import { QuantRegimePanel } from './components/QuantRegimePanel';
 import { QuickPresetsCard } from './components/QuickPresetsCard';
@@ -74,6 +74,8 @@ import { V4SimulatorView } from './views/V4SimulatorView';
 
 /** Số dòng sổ lệnh xin mỗi lần đọc (brief §1: `/api/ledger?limit=50`). */
 const LEDGER_LIMIT = 50;
+/** Nhịp poll chậm (30 s) cho metadata ít đổi để giảm tải CPU trên Intel N6000 / 4GB RAM. */
+const SLOW_META_POLL_MS = 30_000;
 
 /**
  * Đồng hồ HIỂN THỊ (1 s) — chỉ để tính "cách đây bao lâu" cho các mốc thời gian đã có.
@@ -97,10 +99,17 @@ export default function App(): ReactNode {
   const [tf, setTf] = useState('1H');
   const [range, setRange] = useState('today');
   const [activeTab, setActiveTab] = useState<DashboardTab>('overview');
-  const nowMs = useClockMs(5000);
+  const nowMs = useClockMs(10_000);
   const visible = useVisibility();
   const isOverview = activeTab === 'overview';
   const needsLiveMarket = isOverview || activeTab === 'telemetry';
+  const chartPairSyncedRef = useRef(false);
+
+  const clearUrlHashIfPresent = (): void => {
+    if (window.location.hash && window.location.hash !== '') {
+      window.history.replaceState(null, '', window.location.pathname + window.location.search);
+    }
+  };
 
   // Bắt sự kiện đổi hash (#swap, #status, #chart...) để tự chuyển tab tương ứng mà không mất link neo
   useEffect(() => {
@@ -152,17 +161,26 @@ export default function App(): ReactNode {
   const orders = usePoll<OrdersPayload>(isOverview ? `/api/orders?limit=${LEDGER_LIMIT}` : null, LEDGER_POLL_MS, token);
   const license = usePoll<LicenseStatusPayload>(
     isOverview || activeTab === 'service' ? '/api/license/status' : null,
-    ALERTS_POLL_MS,
+    SLOW_META_POLL_MS,
     token
   );
   const scanner = usePoll<MarketScannerPayload>(isOverview ? '/api/market/scanner' : null, ALERTS_POLL_MS, token);
   const configSummary = usePoll<ConfigSummaryPayload>(
     isOverview || activeTab === 'swap' ? '/api/config/summary' : null,
-    ALERTS_POLL_MS,
+    SLOW_META_POLL_MS,
     token
   );
-  const readiness = usePoll<ExecutionReadinessPayload>(isOverview ? '/api/execution/readiness' : null, ALERTS_POLL_MS, token);
+  const readiness = usePoll<ExecutionReadinessPayload>(isOverview ? '/api/execution/readiness' : null, SLOW_META_POLL_MS, token);
   const activePair = configSummary.data?.tradingPair ?? scanner.data?.activePair ?? 'ETH-USDT';
+
+  useEffect(() => {
+    if (chartPairSyncedRef.current) return;
+    const remotePair = configSummary.data?.tradingPair ?? scanner.data?.activePair;
+    if (typeof remotePair === 'string' && isSupportedPair(remotePair)) {
+      chartPairSyncedRef.current = true;
+      setChartPair(remotePair);
+    }
+  }, [configSummary.data, scanner.data]);
 
   const unauthorized = status.error !== null && status.error.status === 401 ? describeFailure(status.error) : null;
 
@@ -203,6 +221,9 @@ export default function App(): ReactNode {
         activeTab={activeTab}
         onTabChange={(tab) => {
           setActiveTab(tab);
+          if (tab === 'overview') {
+            clearUrlHashIfPresent();
+          }
           if (tab === 'swap') {
             market.refresh();
           }
@@ -240,8 +261,12 @@ export default function App(): ReactNode {
               v4Portfolio={v4Portfolio}
               selectedPair={chartPair}
               activePair={activePair}
-              onSelectPair={setChartPair}
+              onSelectPair={(p) => {
+                chartPairSyncedRef.current = true;
+                setChartPair(p);
+              }}
               onActivated={(pair) => {
+                chartPairSyncedRef.current = true;
                 setChartPair(pair);
                 scanner.refresh();
                 configSummary.refresh();
@@ -344,6 +369,7 @@ export default function App(): ReactNode {
             configSummary={configSummary.data}
             nowMs={nowMs}
             onBack={() => {
+              clearUrlHashIfPresent();
               setActiveTab('overview');
               window.scrollTo({ top: 0, behavior: 'smooth' });
             }}
@@ -363,6 +389,7 @@ export default function App(): ReactNode {
               <Btn
                 small
                 onClick={() => {
+                  clearUrlHashIfPresent();
                   setActiveTab('overview');
                   window.scrollTo({ top: 0, behavior: 'smooth' });
                 }}
@@ -398,6 +425,7 @@ export default function App(): ReactNode {
           <V4SimulatorView
             token={token}
             onBack={() => {
+              clearUrlHashIfPresent();
               setActiveTab('overview');
               window.scrollTo({ top: 0, behavior: 'smooth' });
             }}
@@ -420,6 +448,7 @@ export default function App(): ReactNode {
               v4Portfolio.refresh();
             }}
             onBack={() => {
+              clearUrlHashIfPresent();
               setActiveTab('overview');
               window.scrollTo({ top: 0, behavior: 'smooth' });
             }}

@@ -512,6 +512,12 @@ pub const NON_ERROR_LITERALS: &[(&str, &str)] = &[
     ("TREND_PULLBACK_ENTRY", "lý do vào lệnh V4 theo pullback xu hướng tăng"),
     ("WAIT_RANGE_SETUP", "lý do đứng ngoài V4 chờ điều kiện mean-reversion"),
     ("RANGE_MR_ENTRY", "lý do vào lệnh V4 mean-reversion trong vùng đi ngang"),
+    ("HOLD_OPEN_DD_HALT", "nhãn lý do giữ vị thế đang mở khi danh mục chạm ngưỡng dừng drawdown V4"),
+    ("KEEP_HYSTERESIS_BUFFER", "nhãn lý do giữ cặp đang mở trong vùng đệm hysteresis V4"),
+    ("NEGATIVE_MOMENTUM_FILTER", "nhãn lý do lọc bỏ cặp có động lượng tương đối âm trong luân chuyển V4"),
+    ("OUT_OF_TOP_K", "nhãn lý do cặp nằm ngoài top-K luân chuyển danh mục V4"),
+    ("PORTFOLIO_DD_HALT", "nhãn lý do chặn mở vị thế mới khi drawdown danh mục >= 10% V4"),
+    ("SELECTED_TOP_K", "nhãn lý do cặp được chọn trong top-K luân chuyển danh mục V4"),
     // ── KHÁC ──
     ("SOL", "tên tài sản native Solana (R4)"),
     ("CARGO_PKG_VERSION", "tên BIẾN của `env!(…)` trong `lib.rs` — không phải mã lỗi"),

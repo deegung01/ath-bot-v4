@@ -104,10 +104,9 @@ pub fn mask_license_key(raw: &str) -> String {
 
 /// Deterministic checksum for offline license keys `ATH-<TIER>-<14_HEX><2_HEX_CHECKSUM>`.
 pub fn compute_key_checksum(first_14_upper: &str) -> u8 {
-    first_14_upper
-        .as_bytes()
-        .iter()
-        .fold(0u8, |acc, &b| acc.wrapping_add(b) ^ 0x5A)
+    alloy::primitives::keccak256(
+        format!("ATH-BOT-V4-LICENSE-V2:{first_14_upper}").as_bytes(),
+    )[0]
 }
 
 /// Generate a valid offline key (used in tests and keygen helpers).
@@ -238,6 +237,19 @@ fn verify_supabase_license(cfg: &SupabaseConfig, raw_key: &str) -> Result<Licens
     })
 }
 
+fn is_explicit_license_rejection(err: &str) -> bool {
+    const MARKERS: [&str; 7] = [
+        "không tồn tại",
+        "401",
+        "403",
+        "404",
+        "INVALID",
+        "EXPIRED",
+        "REVOKED",
+    ];
+    MARKERS.iter().any(|m| err.contains(m))
+}
+
 pub fn resolve_initial_license(
     env: &BTreeMap<String, String>,
     cloud_mode: bool,
@@ -260,8 +272,23 @@ pub fn resolve_initial_license(
     };
 
     if let Some(cfg) = SupabaseConfig::from_env_map(env) {
-        if let Ok(info) = verify_supabase_license(&cfg, &key) {
-            return info;
+        match verify_supabase_license(&cfg, &key) {
+            Ok(info) => return info,
+            Err(err) if is_explicit_license_rejection(&err) => {
+                return LicenseInfo {
+                    active: false,
+                    plan_tier: "TRIAL".to_string(),
+                    deployment_mode: if cloud_mode { "CLOUD" } else { "LOCAL" }.to_string(),
+                    status: "INVALID".to_string(),
+                    masked_key: mask_license_key(&key),
+                    expires_at: None,
+                    max_bots: 1,
+                    features: features_for_tier("TRIAL"),
+                    source: "supabase".to_string(),
+                    note: Some(err),
+                };
+            }
+            Err(_) => {}
         }
     }
 
@@ -346,6 +373,7 @@ pub async fn license_activate_handler(
         let key_clone = raw_key.clone();
         match blocking("supabase_license", move || verify_supabase_license(&cfg, &key_clone)).await {
             Ok(Ok(info)) => Ok(info),
+            Ok(Err(err)) if is_explicit_license_rejection(&err) => Err(err),
             Ok(Err(_)) => validate_local_license_key(&raw_key, cloud_mode),
             Err(e) => Err(e),
         }
@@ -597,13 +625,14 @@ pub async fn config_runtime_handler(
         }
     }
     if let Some(ref pair_raw) = patch.trading_pair {
-        let up = pair_raw.trim().to_ascii_uppercase();
-        match up.as_str() {
-            "ETH-USDT" | "BTC-USDT" | "SOL-USDT" => next.trading_pair = up,
+        let (canonical, _, _) = crate::feeds::normalize_trading_pair(pair_raw.trim());
+        match canonical {
+            "ETH-USDT" | "BTC-USDT" | "SOL-USDT" | "CBBTC-USDT" | "NVDAX-USDT" | "SPCX-USDT"
+            | "ANT-USDT" | "ARB-USDT" | "LINK-USDT" => next.trading_pair = canonical.to_string(),
             _ => {
                 return bad_request(
                     "invalid_runtime_config",
-                    "tradingPair chỉ hỗ trợ ETH-USDT, BTC-USDT hoặc SOL-USDT",
+                    "tradingPair chỉ hỗ trợ ETH-USDT, BTC-USDT, SOL-USDT, CBBTC-USDT, NVDAX-USDT, SPCX-USDT, ANT-USDT, ARB-USDT hoặc LINK-USDT",
                 )
             }
         }

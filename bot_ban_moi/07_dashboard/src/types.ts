@@ -740,7 +740,7 @@ export interface ConfigSummaryPayload {
 export interface RuntimeConfigPatch {
   readonly strategyVersion?: 'V4' | 'V3' | 'V2';
   readonly network?: 'Arbitrum One' | 'Solana';
-  readonly tradingPair?: 'ETH-USDT' | 'BTC-USDT' | 'SOL-USDT';
+  readonly tradingPair?: string;
   readonly strategyProfile?: 'HYBRID' | 'TREND_ONLY' | 'RANGE_MR' | 'GRID';
   readonly capitalMode?: 'AUTO' | 'MANUAL';
   readonly orderSizePct?: number;
@@ -908,7 +908,7 @@ export interface V4PortfolioPayload {
 }
 
 export interface V4BacktestRequest {
-  readonly pair?: 'ETH-USDT' | 'BTC-USDT' | 'SOL-USDT';
+  readonly pair?: string;
   readonly bars?: number; // 100..=17520
   readonly initialCapitalUsd?: number;
   readonly targetVolPct?: number;
@@ -978,7 +978,7 @@ export interface V4BacktestPayload {
 }
 
 export interface V4WfoStartRequest {
-  readonly pair?: 'ETH-USDT' | 'BTC-USDT' | 'SOL-USDT';
+  readonly pair?: string;
   readonly bars?: number;
 }
 

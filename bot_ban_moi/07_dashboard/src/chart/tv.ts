@@ -5,17 +5,32 @@
  * `VITE_ALLOW_EXTERNAL_TV=true`; mặc định 100% nội bộ qua `/vendor/lightweight-charts.standalone.production.js`.
  */
 
-export type ChartPair = 'ETH-USDT' | 'BTC-USDT' | 'SOL-USDT';
+export type ChartPair =
+  | 'ETH-USDT'
+  | 'BTC-USDT'
+  | 'SOL-USDT'
+  | 'CBBTC-USDT'
+  | 'NVDAX-USDT'
+  | 'SPCX-USDT'
+  | 'ANT-USDT'
+  | 'ARB-USDT'
+  | 'LINK-USDT';
 
 const PAIR_SYMBOL_MAP: Readonly<Record<ChartPair, string>> = {
   'ETH-USDT': 'BINANCE:ETHUSDT',
   'BTC-USDT': 'BINANCE:BTCUSDT',
-  'SOL-USDT': 'BINANCE:SOLUSDT'
+  'SOL-USDT': 'BINANCE:SOLUSDT',
+  'CBBTC-USDT': 'COINBASE:BTCUSD',
+  'NVDAX-USDT': 'NASDAQ:NVDA',
+  'SPCX-USDT': 'SOLANA:SPCXUSDT',
+  'ANT-USDT': 'SOLANA:ANTUSDT',
+  'ARB-USDT': 'BINANCE:ARBUSDT',
+  'LINK-USDT': 'BINANCE:LINKUSDT'
 };
 
 export function resolveChartSymbol(pair: string | null | undefined): string {
-  if (pair === 'BTC-USDT' || pair === 'SOL-USDT' || pair === 'ETH-USDT') {
-    return PAIR_SYMBOL_MAP[pair];
+  if (pair !== null && pair !== undefined && pair in PAIR_SYMBOL_MAP) {
+    return PAIR_SYMBOL_MAP[pair as ChartPair];
   }
   return PAIR_SYMBOL_MAP['ETH-USDT'];
 }

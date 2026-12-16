@@ -21,7 +21,17 @@ export interface V4SimulatorViewProps {
 
 const BAR_PRESETS: readonly number[] = [505, 1500, 8760, 17520];
 const EQUITY_PRESETS: readonly number[] = [25, 100, 1000, 10000, 100000];
-const PAIR_PRESETS = ['ETH-USDT', 'BTC-USDT', 'SOL-USDT'] as const;
+const PAIR_PRESETS = [
+  'CBBTC-USDT',
+  'NVDAX-USDT',
+  'SPCX-USDT',
+  'ANT-USDT',
+  'SOL-USDT',
+  'ETH-USDT',
+  'BTC-USDT',
+  'ARB-USDT',
+  'LINK-USDT'
+] as const;
 const PROFILE_PRESETS = ['V4_AUTO', 'TREND_UP', 'RANGE_MR'] as const;
 
 type TradingPair = (typeof PAIR_PRESETS)[number];
@@ -78,7 +88,7 @@ export function V4SimulatorView({ token, onBack }: V4SimulatorViewProps): ReactN
   const [bars, setBars] = useState<number>(1500);
   const [btEquity, setBtEquity] = useState<number>(1000);
   const [btEquityDraft, setBtEquityDraft] = useState<string>('1000');
-  const [pair, setPair] = useState<TradingPair>('ETH-USDT');
+  const [pair, setPair] = useState<TradingPair>('CBBTC-USDT');
   const [profile, setProfile] = useState<V4Profile>('V4_AUTO');
   const [targetVolPct, setTargetVolPct] = useState<number>(18);
   const [targetVolDraft, setTargetVolDraft] = useState<string>('18');
@@ -140,28 +150,33 @@ export function V4SimulatorView({ token, onBack }: V4SimulatorViewProps): ReactN
     const ac = new AbortController();
     setBtLoading(true);
     setBtError(null);
-    runV4Backtest(
-      token,
-      {
-        pair,
-        bars,
-        initialCapitalUsd: btEquity,
-        targetVolPct,
-        kellyFraction,
-        profile
-      },
-      ac.signal
-    )
-      .then((res) => {
-        setBtData(res);
-        setBtLoading(false);
-      })
-      .catch((e: unknown) => {
-        if (isAbort(e)) return;
-        setBtError(toFailure(e));
-        setBtLoading(false);
-      });
-    return () => ac.abort();
+    const timer = window.setTimeout(() => {
+      runV4Backtest(
+        token,
+        {
+          pair,
+          bars,
+          initialCapitalUsd: btEquity,
+          targetVolPct,
+          kellyFraction,
+          profile
+        },
+        ac.signal
+      )
+        .then((res) => {
+          setBtData(res);
+          setBtLoading(false);
+        })
+        .catch((e: unknown) => {
+          if (isAbort(e)) return;
+          setBtError(toFailure(e));
+          setBtLoading(false);
+        });
+    }, 400);
+    return () => {
+      window.clearTimeout(timer);
+      ac.abort();
+    };
   }, [token, bars, btEquity, pair, profile, targetVolPct, kellyFraction, reloadTick]);
 
   // Async WFO polling (750ms, pauses when document.hidden, AbortController cleanup)
