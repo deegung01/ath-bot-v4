@@ -182,11 +182,16 @@ export function EventLogTicker({
 
           <button
             type="button"
-            className="ticker-filter ml-1"
+            className="ticker-filter ml-1 inline-flex items-center gap-1"
             onClick={() => setPaused(!paused)}
             title={paused ? 'Tiếp tục cập nhật' : 'Tạm dừng cuộn'}
           >
-            {paused ? '▶ Tiếp tục' : '⏸ Tạm dừng'}
+            {paused ? (
+              <svg width="10" height="10" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+            ) : (
+              <svg width="10" height="10" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>
+            )}
+            <span>{paused ? 'Tiếp tục' : 'Tạm dừng'}</span>
           </button>
         </div>
       </div>
@@ -210,13 +215,13 @@ export function EventLogTicker({
 
             return (
               <div key={evt.id} className="event-log-row" title={evt.detail ?? evt.message}>
-                <span className="ticker-time flex-none select-none text-[11px]">
+                <span className="ticker-time flex-none select-none text-xs">
                   [{timeStr}]
                 </span>
-                <span className={`${tagClass} flex-none text-[11px] tracking-tight`}>
+                <span className={`${tagClass} flex-none text-xs tracking-tight`}>
                   [{evt.tag}]
                 </span>
-                <span className="text-[var(--color-text-primary)] truncate flex-1 text-[12px]">
+                <span className="text-[var(--color-text-primary)] truncate flex-1 text-xs">
                   {evt.message}
                 </span>
               </div>

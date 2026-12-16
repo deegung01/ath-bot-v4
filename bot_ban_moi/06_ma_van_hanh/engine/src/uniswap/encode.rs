@@ -56,6 +56,14 @@ pub fn compute_amount_out_minimum(amount_out: U256, slippage_bps: i64) -> Result
         / U256::from(10_000u64))
 }
 
+/// Hard guard rejecting zero `amount_out_minimum` before building/signing any Arbitrum swap.
+pub fn require_nonzero_amount_out_minimum(amount_out_minimum: U256) -> Result<(), String> {
+    if amount_out_minimum == U256::ZERO {
+        return Err("ZERO_AMOUNT_OUT_MIN: amountOutMinimum == 0 bi cam (khong bao ve truot gia)".to_string());
+    }
+    Ok(())
+}
+
 /// `approve(spender, cap)` — gửi tới **chính token**, `value = 0` (E3: approve TRỰC TIẾP cho router,
 /// KHÔNG Permit2).
 ///
@@ -624,5 +632,12 @@ mod tests {
         let a = Address::from_str("0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9").unwrap();
         assert_eq!(a, USDT0);
         assert!(Address::from_str("0xkhong-phai-dia-chi").is_err());
+    }
+
+    #[test]
+    fn zero_amount_out_minimum_is_rejected() {
+        let err = require_nonzero_amount_out_minimum(U256::ZERO).unwrap_err();
+        assert!(err.contains("ZERO_AMOUNT_OUT_MIN"), "{err}");
+        assert!(require_nonzero_amount_out_minimum(U256::from(1u64)).is_ok());
     }
 }

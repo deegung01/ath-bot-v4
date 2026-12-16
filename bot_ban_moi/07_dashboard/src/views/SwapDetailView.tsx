@@ -31,12 +31,21 @@ import {
   word
 } from '../format';
 import type { Poll } from '../poll';
-import type { MarketPayload, PoolCandidate, SourcePrice, SwapDetailPayload } from '../types';
+import type {
+  ConfigSummaryPayload,
+  MarketPayload,
+  PoolCandidate,
+  SourcePrice,
+  SwapDetailPayload,
+  V4SignalPayload
+} from '../types';
 
 export interface SwapDetailViewProps {
   readonly market: Poll<MarketPayload>;
   readonly explorerBase: string | null;
   readonly network?: string | null;
+  readonly v4Signal?: V4SignalPayload | null;
+  readonly configSummary?: ConfigSummaryPayload | null;
   readonly nowMs: number;
   readonly onBack: () => void;
 }
@@ -52,7 +61,7 @@ function simulationBadge(sim: SwapDetailPayload['simulation'] | undefined): { te
   return { text: 'Chưa rõ', tone: 'default' };
 }
 
-export function SwapDetailView({ market, explorerBase, network, nowMs, onBack }: SwapDetailViewProps): ReactNode {
+export function SwapDetailView({ market, explorerBase, network, v4Signal = null, configSummary = null, nowMs, onBack }: SwapDetailViewProps): ReactNode {
   const m = market.data;
   const s: SwapDetailPayload | null = m?.swap ?? null;
   const prices = m?.prices ?? null;
@@ -71,6 +80,13 @@ export function SwapDetailView({ market, explorerBase, network, nowMs, onBack }:
     (explorerBase !== null && explorerBase !== undefined && (explorerBase.includes('solscan') || explorerBase.includes('solana'))) ||
     (pool?.pair !== null && pool?.pair !== undefined && (pool.pair.symbolIn.includes('SOL') || pool.pair.symbolOut.includes('SOL')));
 
+  const stratVersion = v4Signal?.strategyVersion ?? configSummary?.strategyVersion ?? 'V4';
+  const targetVolPct = v4Signal?.sizing.targetVolPct ?? configSummary?.targetVolPct ?? 18;
+  const kellyFraction = v4Signal?.sizing.kellyFraction ?? configSummary?.kellyFraction ?? 0.35;
+  const jitoEnabled = s?.jitoEnabled ?? configSummary?.solanaJitoEnabled ?? configSummary?.jitoEnabled ?? false;
+  const kellySizePct = s?.kellySizePct ?? v4Signal?.sizing.finalSizePct ?? null;
+  const volTargetMult = s?.volTargetMult ?? v4Signal?.sizing.volTargetMult ?? null;
+
   // Tính toán các chuỗi hiển thị theo định dạng mẫu
   const formattedIn = s ? amount(s.amountIn, s.decimalsIn, 'quote không trả amountIn').text : '—';
   const formattedOut = s ? amount(s.amountOut, s.decimalsOut, 'quote không trả amountOut').text : '—';
@@ -87,40 +103,36 @@ export function SwapDetailView({ market, explorerBase, network, nowMs, onBack }:
   const impactPct = totalBps > 0 ? (impactBps / totalBps) * 100 : 33.4;
 
   return (
-    <div style={{ maxWidth: '1440px', margin: '0 auto', boxSizing: 'border-box', display: 'flex', flexDirection: 'column', gap: '16px' }}>
+    <div className="max-w-[1440px] mx-auto w-full flex flex-col gap-4">
       {/* Tiêu đề trang + trạng thái mô phỏng + badge mạng + nút điều hướng */}
-      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '12px', alignItems: 'center', justifyContent: 'space-between' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
-          <h1 style={{ margin: 0, fontSize: '24px', fontWeight: 700, letterSpacing: '-0.02em', color: '#F8FAFC' }}>
+      <div className="flex flex-wrap gap-3 items-center justify-between">
+        <div className="flex items-center gap-3 flex-wrap">
+          <h1 className="m-0 text-2xl font-bold tracking-tight text-[var(--color-text-primary)]">
             Chi tiết một lệnh swap
           </h1>
           <span className={`pill ${simInfo.tone === 'default' ? '' : simInfo.tone}`}>
             {simInfo.text}
           </span>
-          <span
-            className="pill"
-            style={{
-              borderColor: isSolana ? 'rgba(153, 69, 255, 0.4)' : 'rgba(0, 210, 255, 0.4)',
-              color: isSolana ? '#14F195' : '#00D2FF',
-              background: isSolana ? 'rgba(153, 69, 255, 0.12)' : 'rgba(0, 210, 255, 0.12)'
-            }}
-          >
-            ● {isSolana ? 'Solana Mainnet (ed25519)' : 'Arbitrum One L2 (EVM)'}
+          <span className="pill">
+            {isSolana ? 'Solana Mainnet (ed25519)' : 'Arbitrum One L2 (EVM)'}
           </span>
+          <span className="pill">
+            {stratVersion} · σ* {targetVolPct}% · λK {kellyFraction}
+          </span>
+          {s?.activeOrderStatus ? (
+            <span className={`pill ${s.activeOrderStatus === 'CONFIRMED' ? 'ok' : s.activeOrderStatus === 'FAILED' || s.activeOrderStatus === 'REVERTED' || s.activeOrderStatus === 'EXPIRED' ? 'bad' : 'warn'}`}>
+              FSM: {s.activeOrderStatus}{s.activeOrderId ? ` (${shortAddrText(s.activeOrderId)})` : ''}
+            </span>
+          ) : null}
           <Btn small onClick={market.refresh} disabled={market.loading} title="Đọc lại /api/market ngay bây giờ">
             {market.loading ? 'Đang đọc…' : 'Đọc lại'}
           </Btn>
         </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
+        <div className="flex items-center gap-3 flex-wrap">
           <span className="src">Mọi số hạng đều có nhãn + nguồn; thiếu thì hiện “—” kèm lý do</span>
-          <button
-            type="button"
-            className="btn btn2 btn-sm"
-            onClick={onBack}
-            title="Quay lại màn hình Tổng quan"
-          >
+          <Btn small onClick={onBack} title="Quay lại màn hình Tổng quan">
             ← Quay lại Tổng quan
-          </button>
+          </Btn>
         </div>
       </div>
 
@@ -129,58 +141,58 @@ export function SwapDetailView({ market, explorerBase, network, nowMs, onBack }:
         {/* CỘT TRÁI (1.5fr): Thẻ Mô hình chi phí */}
         <section className="card wrap" aria-label="Mô hình chi phí swap">
           <div className="flex items-center justify-between gap-md mb-2 flex-wrap">
-            <p className="lbl m-0">Ma trận mô hình chi phí swap & kinh tế giao dịch</p>
-            <span className="src">Mô hình: {s?.costModel || 'chuẩn kết hợp'}</span>
+            <p className="lbl m-0">Ma trận mô hình chi phí swap &amp; kinh tế giao dịch</p>
+            <span className="src">Mô hình: {s?.costModel || 'V4 unified economics'}</span>
           </div>
 
           {/* Thanh phân bổ cấu thành chi phí trực quan (Visual Cost Breakdown Bar) */}
           {s?.available && totalBps > 0 && (
-            <div className="mb-4 p-3 rounded-lg border border-[rgba(255,255,255,0.08)] bg-[rgba(18,23,34,0.7)]">
-              <div className="flex justify-between items-center text-xs font-mono text-[var(--color-muted-text)] mb-2">
+            <div className="mb-4 p-3 rounded-lg border border-[var(--color-border-subtle)] bg-[var(--color-bg-elevated)]">
+              <div className="flex justify-between items-center flex-wrap gap-2 text-xs font-mono text-[var(--color-muted-text)] mb-2">
                 <span>Cấu thành chi phí swap ({totalBps.toFixed(2)} bps tổng):</span>
-                <span className="flex items-center gap-3">
+                <span className="flex items-center flex-wrap gap-2 sm:gap-3">
                   <span className="flex items-center gap-1">
-                    <span className="w-2.5 h-2.5 rounded-sm bg-[#00E676] inline-block" />
+                    <span className="w-2.5 h-2.5 rounded-sm bg-[var(--color-trading-green)] inline-block" />
                     Phí pool ({poolPct.toFixed(1)}%)
                   </span>
                   <span className="flex items-center gap-1">
-                    <span className="w-2.5 h-2.5 rounded-sm bg-[#00D2FF] inline-block" />
+                    <span className="w-2.5 h-2.5 rounded-sm bg-[var(--color-accent)] inline-block" />
                     Phí mạng ({gasPct.toFixed(1)}%)
                   </span>
                   <span className="flex items-center gap-1">
-                    <span className="w-2.5 h-2.5 rounded-sm bg-[#FF3366] inline-block" />
+                    <span className="w-2.5 h-2.5 rounded-sm bg-[var(--color-trading-red)] inline-block" />
                     Trượt giá ({impactPct.toFixed(1)}%)
                   </span>
                 </span>
               </div>
-              <div className="w-full h-3 rounded-full overflow-hidden flex bg-[rgba(255,255,255,0.05)] border border-[rgba(255,255,255,0.06)]">
-                <div style={{ width: `${poolPct}%` }} className="bg-[#00E676] h-full transition-all" title={`Phí pool: ${poolBps.toFixed(2)} bps (${poolPct.toFixed(1)}%)`} />
-                <div style={{ width: `${gasPct}%` }} className="bg-[#00D2FF] h-full transition-all" title={`Phí mạng: ${gasBps.toFixed(2)} bps (${gasPct.toFixed(1)}%)`} />
-                <div style={{ width: `${impactPct}%` }} className="bg-[#FF3366] h-full transition-all" title={`Trượt giá: ${impactBps.toFixed(2)} bps (${impactPct.toFixed(1)}%)`} />
+              <div className="w-full h-3 rounded-full overflow-hidden flex bg-[var(--color-bg-base)] border border-[var(--color-border-subtle)]">
+                <div style={{ width: `${poolPct}%` }} className="bg-[var(--color-trading-green)] h-full transition-[width]" title={`Phí pool: ${poolBps.toFixed(2)} bps (${poolPct.toFixed(1)}%)`} />
+                <div style={{ width: `${gasPct}%` }} className="bg-[var(--color-accent)] h-full transition-[width]" title={`Phí mạng: ${gasBps.toFixed(2)} bps (${gasPct.toFixed(1)}%)`} />
+                <div style={{ width: `${impactPct}%` }} className="bg-[var(--color-trading-red)] h-full transition-[width]" title={`Trượt giá: ${impactBps.toFixed(2)} bps (${impactPct.toFixed(1)}%)`} />
               </div>
             </div>
           )}
 
           {s === null ? (
-            <div style={{ padding: '32px 16px', textAlign: 'center' }}>
+            <div className="py-8 px-4 text-center">
               <p className="src">Đang tải dữ liệu mô hình chi phí từ /api/market…</p>
             </div>
           ) : !s.available ? (
             <>
-              <p className="msg err" style={{ margin: '0 0 12px' }}>
+              <p className="msg err mb-3">
                 Bảng chi tiết swap để TRỐNG — lý do từ API: {s.reason ?? 'chưa dựng được lệnh swap'}
               </p>
               <table>
                 <thead>
                   <tr>
                     <th>Hạng mục</th>
-                    <th style={{ textAlign: 'right' }}>Giá trị</th>
+                    <th className="text-right">Giá trị</th>
                     <th>Nguồn / cách tính</th>
                   </tr>
                 </thead>
                 <tbody>
                   <tr>
-                    <td colSpan={3} className="src" style={{ padding: '24px 8px', textAlign: 'center' }}>
+                    <td colSpan={3} className="src py-6 px-2 text-center whitespace-normal break-words">
                       chưa dựng được lệnh swap ⇒ KHÔNG bịa số nào (kể cả 0). Khi có pool + cỡ lệnh + gas, bảng này sẽ hiển thị đầy đủ các hạng mục.
                     </td>
                   </tr>
@@ -189,25 +201,26 @@ export function SwapDetailView({ market, explorerBase, network, nowMs, onBack }:
             </>
           ) : (
             <>
-              <table>
+              <div className="vscroll">
+                <table>
                 <thead>
                   <tr>
                     <th>Hạng mục</th>
-                    <th style={{ textAlign: 'right' }}>Giá trị</th>
+                    <th className="text-right">Giá trị</th>
                     <th>Nguồn / cách tính</th>
                   </tr>
                 </thead>
                 <tbody>
                   {/* NHÓM 1: THÔNG SỐ LỆNH */}
-                  <tr className="bg-[rgba(255,255,255,0.02)]">
-                    <td colSpan={3} className="font-semibold text-xs text-[var(--color-neon-cyan)] uppercase tracking-wider py-2">
+                  <tr className="bg-[var(--bg-elevated)]">
+                    <td colSpan={3} className="font-semibold text-xs text-[var(--text-secondary)] uppercase tracking-wider py-2">
                       1. Thông số lệnh & Định lượng quy mô
                     </td>
                   </tr>
                   <tr>
                     <td>Chiều lệnh</td>
                     <td className="n">{s.side || '—'}</td>
-                    <td className="src">config/intent (§108)</td>
+                    <td className="src">Cấu hình tham số lệnh</td>
                   </tr>
                   <tr>
                     <td>Lượng vào → ước nhận</td>
@@ -229,10 +242,28 @@ export function SwapDetailView({ market, explorerBase, network, nowMs, onBack }:
                     <td className="n">{`${s.decimalsIn ?? '—'} / ${s.decimalsOut ?? '—'}`}</td>
                     <td className="src">allowlist token mint/contract</td>
                   </tr>
+                  <tr>
+                    <td>Định cỡ V4 (Final / Vol×)</td>
+                    <td className="n">
+                      {kellySizePct !== null ? `${kellySizePct.toFixed(1)}%` : '—'}
+                      {volTargetMult !== null ? ` · ×${volTargetMult.toFixed(2)}` : ''}
+                    </td>
+                    <td className="src">v4_sizing (σ* {targetVolPct}% · λK {kellyFraction})</td>
+                  </tr>
+                  {s.activeOrderId || s.activeOrderStatus ? (
+                    <tr>
+                      <td>Order FSM</td>
+                      <td className="n">
+                        {s.activeOrderStatus ?? '—'}
+                        {s.activeOrderId ? ` (${shortAddrText(s.activeOrderId)})` : ''}
+                      </td>
+                      <td className="src">SQLite orders (12-state FSM)</td>
+                    </tr>
+                  ) : null}
 
                   {/* NHÓM 2: TÁC ĐỘNG THỊ TRƯỜNG & PHÍ POOL */}
-                  <tr className="bg-[rgba(255,255,255,0.02)]">
-                    <td colSpan={3} className="font-semibold text-xs text-[var(--color-neon-cyan)] uppercase tracking-wider py-2">
+                  <tr className="bg-[var(--bg-elevated)]">
+                    <td colSpan={3} className="font-semibold text-xs text-[var(--text-secondary)] uppercase tracking-wider py-2">
                       2. Tác động thị trường & Phí Pool
                     </td>
                   </tr>
@@ -244,7 +275,7 @@ export function SwapDetailView({ market, explorerBase, network, nowMs, onBack }:
                   <tr>
                     <td>Trượt giá / price impact</td>
                     <td className="n">{s.priceImpactBps !== null ? `${s.priceImpactBps.toFixed(2)} bps` : '—'}</td>
-                    <td className="src">§61: |chi phí giá so với mid| − nửa phí pool</td>
+                    <td className="src">Độ trượt giá thực tế so với mid-market</td>
                   </tr>
                   <tr>
                     <td>Dung sai trượt (dùng / trần)</td>
@@ -254,12 +285,12 @@ export function SwapDetailView({ market, explorerBase, network, nowMs, onBack }:
                   <tr>
                     <td>Lệch feed vs quote</td>
                     <td className="n">{s.feedQuoteDeviationBps !== null ? `${s.feedQuoteDeviationBps.toFixed(2)} bps` : '—'}</td>
-                    <td className="src">cổng §68: |giá thực thi − mid| so với trần</td>
+                    <td className="src">Bảo vệ lệch giá: so sánh với trần an toàn</td>
                   </tr>
 
                   {/* NHÓM 3: CHI PHÍ THỰC THI MẠNG ĐA MẠNG ĐỘNG */}
-                  <tr className="bg-[rgba(255,255,255,0.02)]">
-                    <td colSpan={3} className="font-semibold text-xs text-[var(--color-neon-cyan)] uppercase tracking-wider py-2">
+                  <tr className="bg-[var(--bg-elevated)]">
+                    <td colSpan={3} className="font-semibold text-xs text-[var(--color-text-secondary)] uppercase tracking-wider py-2">
                       3. Chi phí thực thi mạng ({isSolana ? 'Solana Mainnet' : 'Arbitrum One L2'})
                     </td>
                   </tr>
@@ -267,16 +298,26 @@ export function SwapDetailView({ market, explorerBase, network, nowMs, onBack }:
                     <>
                       <tr>
                         <td>Phí cơ sở Solana (Base Fee)</td>
-                        <td className="n text-[#14F195]">5,000 lamports (0.000005 SOL)</td>
+                        <td className="n text-[var(--color-trading-green)]">5,000 lamports (0.000005 SOL)</td>
                         <td className="src">Đặc thù giao thức Solana (5,000 lamports / signature)</td>
                       </tr>
                       <tr>
-                        <td>Priority Fee & Compute Units (Solana)</td>
+                        <td>Priority Fee &amp; Compute Units (Solana)</td>
                         <td className="n">
                           {s.gasUsd !== null ? `$${s.gasUsd.toFixed(6)}` : '—'}
                           {s.gasUnits ? ` · ${s.gasUnits} CU` : ''}
                         </td>
                         <td className="src">ComputeBudget::setComputeUnitPrice (micro-lamports)</td>
+                      </tr>
+                      <tr>
+                        <td>Jito Bundle &amp; Block Height Expiry</td>
+                        <td className="n">
+                          {jitoEnabled
+                            ? `BẬT${s.jitoTipLamports !== null && s.jitoTipLamports !== undefined ? ` · ${s.jitoTipLamports} lamports` : ''}`
+                            : 'TẮT (Standard RPC)'}
+                          {s.lastValidBlockHeight !== null && s.lastValidBlockHeight !== undefined ? ` · BH ${s.lastValidBlockHeight}` : ''}
+                        </td>
+                        <td className="src">SOLANA_JITO_ENABLED · lastValidBlockHeight</td>
                       </tr>
                     </>
                   ) : (
@@ -312,8 +353,8 @@ export function SwapDetailView({ market, explorerBase, network, nowMs, onBack }:
                   </tr>
 
                   {/* NHÓM 4: CHỈ TIÊU LỢI NHUẬN & HÒA VỐN */}
-                  <tr className="bg-[rgba(255,255,255,0.02)]">
-                    <td colSpan={3} className="font-semibold text-xs text-[var(--color-neon-cyan)] uppercase tracking-wider py-2">
+                  <tr className="bg-[var(--bg-elevated)]">
+                    <td colSpan={3} className="font-semibold text-xs text-[var(--color-text-secondary)] uppercase tracking-wider py-2">
                       4. Chỉ tiêu lợi nhuận, Chi phí vòng & PnL kỳ vọng
                     </td>
                   </tr>
@@ -337,7 +378,7 @@ export function SwapDetailView({ market, explorerBase, network, nowMs, onBack }:
                   </tr>
                   <tr>
                     <td>PnL ròng dự kiến (USD)</td>
-                    <td className={`n font-bold ${s.expectedNetPnlUsd !== null && s.expectedNetPnlUsd > 0 ? 'text-[#00E676]' : s.expectedNetPnlUsd !== null && s.expectedNetPnlUsd < 0 ? 'text-[#FF3366]' : ''}`}>
+                    <td className={`n font-bold ${s.expectedNetPnlUsd !== null && s.expectedNetPnlUsd > 0 ? 'text-[var(--color-trading-green)]' : s.expectedNetPnlUsd !== null && s.expectedNetPnlUsd < 0 ? 'text-[var(--color-trading-red)]' : ''}`}>
                       {s.expectedNetPnlUsd !== null ? signed(s.expectedNetPnlUsd, '—', ' USD', 6).text : '—'}
                     </td>
                     <td className="src">(plannedTargetBps − totalCostBps) × cỡ lệnh</td>
@@ -345,15 +386,16 @@ export function SwapDetailView({ market, explorerBase, network, nowMs, onBack }:
                   <tr>
                     <td>Mô hình chi phí đang dùng</td>
                     <td className="n">{s.costModel || '—'}</td>
-                    <td className="src">một mô hình duy nhất (§61/§63) — engine khai báo</td>
+                    <td className="src">Mô hình kinh tế giao dịch thống nhất</td>
                   </tr>
                 </tbody>
               </table>
+              </div>
 
-              <div style={{ marginTop: '14px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+              <div className="mt-3.5 flex justify-between items-center flex-wrap gap-2">
                 <span className="src">
                   Kiểm tra nhanh: nhận tối thiểu ≤ ước nhận:{' '}
-                  <strong className="text-white">
+                  <strong className="text-[var(--text-primary)]">
                     {word(
                       lteRaw(s.amountOutMinimum, s.amountOut),
                       'ĐÚNG',
@@ -380,22 +422,22 @@ export function SwapDetailView({ market, explorerBase, network, nowMs, onBack }:
               <thead>
                 <tr>
                   <th>Nguồn</th>
-                  <th style={{ textAlign: 'right' }}>Giá</th>
-                  <th style={{ textAlign: 'right' }}>Tuổi</th>
+                  <th className="text-right">Giá</th>
+                  <th className="text-right">Tuổi</th>
                   <th>Đo lúc (UTC)</th>
                 </tr>
               </thead>
               <tbody>
                 {prices === null || prices.perSource.length === 0 ? (
                   <tr>
-                    <td colSpan={4} className="src" style={{ padding: '16px 8px', textAlign: 'center' }}>
+                    <td colSpan={4} className="src py-4 px-2 text-center">
                       chưa có nguồn nào trả giá trong lần đọc này
                     </td>
                   </tr>
                 ) : (
                   prices.perSource.map((src) => (
                     <tr key={src.source}>
-                      <td className="font-semibold text-white">{sourceLabel(src)}</td>
+                      <td className="font-semibold text-[var(--text-primary)]">{sourceLabel(src)}</td>
                       <td className="n">{src.price.toFixed(3)}</td>
                       <td className="n">{src.ageMs} ms</td>
                       <td className="src">{utc(src.tsMs, '—').text.slice(11)}</td>
@@ -406,18 +448,23 @@ export function SwapDetailView({ market, explorerBase, network, nowMs, onBack }:
             </table>
 
             {/* Pills lệch nguồn + đồng thuận chuẩn */}
-            <div style={{ margin: '14px 0 0', display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
+            <div className="mt-3.5 flex flex-wrap gap-2">
               <span className={`pill ${agreed ? 'ok' : devBps !== null && devBps !== undefined ? 'bad' : ''}`}>
                 Lệch 2 nguồn {devBps !== null && devBps !== undefined ? devBps.toFixed(2) : '—'} / {prices?.capBps ?? 100} bps
               </span>
-              <span className={`pill ${agreed ? 'ok' : 'bad'}`}>
-                {agreed ? '✓ Đồng thuận 2 nguồn' : '✕ Lệch quá trần'}
+              <span className={`pill pill-icon ${agreed ? 'ok' : 'bad'} inline-flex items-center gap-1.5`}>
+                {agreed ? (
+                  <svg aria-hidden="true" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="var(--semantic-success)" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+                ) : (
+                  <svg aria-hidden="true" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+                )}
+                <span>{agreed ? 'Đồng thuận 2 nguồn' : 'Lệch quá trần'}</span>
               </span>
             </div>
 
             {prices?.pool?.execPrice ? (
-              <p className="src" style={{ margin: '10px 0 0' }}>
-                Giá POOL: <strong className="text-white">{prices.pool.execPrice}</strong> (chênh {prices.pool.diffBps !== null ? `${prices.pool.diffBps > 0 ? '+' : ''}${prices.pool.diffBps.toFixed(2)} bps` : '—'})
+              <p className="src mt-2.5">
+                Giá POOL: <strong className="text-[var(--text-primary)]">{prices.pool.execPrice}</strong> (chênh {prices.pool.diffBps !== null ? `${prices.pool.diffBps > 0 ? '+' : ''}${prices.pool.diffBps.toFixed(2)} bps` : '—'})
               </p>
             ) : null}
           </section>
@@ -426,7 +473,7 @@ export function SwapDetailView({ market, explorerBase, network, nowMs, onBack }:
           <section className="card wrap" aria-label="Ứng viên theo fee tier">
             <div className="flex items-center justify-between gap-md mb-2 flex-wrap">
               <p className="lbl m-0">Ứng viên theo fee tier / AMM pool</p>
-              <span className="text-[11px] font-mono text-[var(--color-neon-cyan)]">
+              <span className="text-xs font-mono text-[var(--text-muted)]">
                 {isSolana ? 'Solscan' : 'Arbiscan'}
               </span>
             </div>
@@ -434,14 +481,14 @@ export function SwapDetailView({ market, explorerBase, network, nowMs, onBack }:
               <thead>
                 <tr>
                   <th>Fee</th>
-                  <th style={{ textAlign: 'right' }}>Bps</th>
+                  <th className="text-right">Bps</th>
                   <th>Pool / Address</th>
                 </tr>
               </thead>
               <tbody>
                 {candidates.length === 0 ? (
                   <tr>
-                    <td colSpan={3} className="src" style={{ padding: '16px 8px', textAlign: 'center' }}>
+                    <td colSpan={3} className="src py-4 px-2 text-center">
                       chưa có ứng viên fee tier nào từ quoter
                     </td>
                   </tr>
@@ -453,7 +500,7 @@ export function SwapDetailView({ market, explorerBase, network, nowMs, onBack }:
                         <td>
                           {c.fee}
                           {c.chosen ? (
-                            <span className="pill ok" style={{ marginLeft: '8px', padding: '2px 8px', fontSize: '11px' }}>
+                            <span className="pill ok ml-2 py-0.5 px-2 text-xs">
                               Đã chọn
                             </span>
                           ) : null}
@@ -478,7 +525,7 @@ export function SwapDetailView({ market, explorerBase, network, nowMs, onBack }:
                 )}
               </tbody>
             </table>
-            <p className="src" style={{ margin: '12px 0 0' }}>
+            <p className="src mt-3">
               Xếp hạng theo giá trị RÒNG sau gas (netOutRaw), bằng nhau thì fee thấp hơn.
             </p>
           </section>
@@ -486,11 +533,11 @@ export function SwapDetailView({ market, explorerBase, network, nowMs, onBack }:
       </div>
 
       {notes.length > 0 ? (
-        <section className="card" style={{ padding: '14px 18px' }}>
-          <p className="lbl" style={{ margin: '0 0 6px' }}>Ghi chú kỹ thuật</p>
-          <ul style={{ margin: 0, paddingLeft: '20px' }}>
+        <section className="card p-4">
+          <p className="lbl mb-1.5">Ghi chú kỹ thuật</p>
+          <ul className="m-0 pl-5">
             {notes.map((note, idx) => (
-              <li key={idx} className="src" style={{ lineHeight: 1.5 }}>
+              <li key={idx} className="src leading-relaxed">
                 {note}
               </li>
             ))}

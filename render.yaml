@@ -1,0 +1,43 @@
+services:
+  - type: web
+    name: ath-bot-api
+    runtime: docker
+    plan: free
+    dockerfilePath: ./cloud/render/Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    envVars:
+      - key: CLOUD_MODE
+        value: "true"
+      - key: PORT
+        value: "10000"
+      - key: MODE
+        value: PAPER
+      - key: EXECUTION_MODE
+        value: PAPER
+      - key: STRATEGY_VERSION
+        value: V3
+      - key: V3_CAPITAL_MODE
+        value: AUTO
+      - key: DASHBOARD_HOST
+        value: 127.0.0.1
+      - key: DASHBOARD_AUTH_TOKEN
+        sync: false
+      - key: ATH_LICENSE_KEY
+        sync: false
+      - key: CORS_ALLOWED_ORIGIN
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: ARB_RPC_PRIMARY
+        value: https://arb1.arbitrum.io/rpc
+      - key: ARB_RPC_FALLBACK_1
+        value: https://arbitrum-one-rpc.publicnode.com
+      - key: ARB_RPC_FALLBACK_2
+        value: https://1rpc.io/arb
+      - key: MAX_SLIPPAGE_BPS
+        value: "50"
+      - key: MAX_GAS_USD_PER_TX
+        value: "0.025"

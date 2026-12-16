@@ -10,4 +10,16 @@ node_modules/
 temp_e2e_sandbox/
 *.tmp
 *.bak
+*.bak.*
 *~
+*.WebView2/
+.env
+**/.env
+.env.bak.*
+*.db
+*.db-wal
+*.db-shm
+paper-summary.json
+heartbeat.json
+tests/e2e/.v4_tmp_*/
+tests/e2e/screenshots/

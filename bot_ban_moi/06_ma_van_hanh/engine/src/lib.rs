@@ -51,6 +51,15 @@ pub mod recovery;
 pub mod regime;
 pub mod tier;
 pub mod uniswap;
+pub mod v3_engine;
+pub mod v4_backtest;
+pub mod v4_features;
+pub mod v4_portfolio;
+pub mod v4_regime;
+pub mod v4_sizing;
+pub mod v4_strategy;
+pub mod v4_vol;
+pub mod v4_wfo;
 
 /// Phiên bản lõi (đi kèm log khởi động; `/health` sẽ dùng ở P9-4).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -61,15 +70,3 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// `alloy::primitives::Address`** — kiểu 20 byte có kiểm định dạng ở thời điểm biên dịch, so sánh/`Hash`
 /// chuẩn, và `Display` cho dạng EIP-55 checksum. Từ đây, địa chỉ không còn là "chuỗi có thể gõ sai".
 pub use alloy::primitives::Address;
-
-#[cfg(all(windows, target_env = "gnu"))]
-#[no_mangle]
-pub unsafe extern "C" fn nanosleep64(
-    req: *const std::ffi::c_void,
-    rem: *mut std::ffi::c_void,
-) -> std::ffi::c_int {
-    extern "C" {
-        fn nanosleep(req: *const std::ffi::c_void, rem: *mut std::ffi::c_void) -> std::ffi::c_int;
-    }
-    nanosleep(req, rem)
-}

@@ -2,6 +2,7 @@
 //! Enforces:
 //! - NETWORK: Strictly "Arbitrum One" or "Solana".
 //! - PRIVATE_KEY: Never sent back to UI; masked as "••••••••" when present; verifies address derivation match (fail-closed).
+//! - TELEGRAM_BOT_TOKEN & SUPABASE_SERVICE_ROLE_KEY: Masked as "••••••••" on load/save; preserved when unchanged.
 //! - DASHBOARD_HOST: Strictly loopback ("127.0.0.1", "localhost", "::1").
 //! - DASHBOARD_AUTH_TOKEN: 32-hex crypto random token generator.
 
@@ -15,6 +16,59 @@ use crate::envfile::EnvFile;
 use crate::keys::{derive_address, is_same_address, validate_address_for_network};
 
 pub const MASKED_KEY: &str = "••••••••";
+
+fn default_paper() -> String {
+    "PAPER".to_string()
+}
+
+fn default_v4() -> String {
+    "V4".to_string()
+}
+
+fn default_v4_target_vol() -> String {
+    "18.0".to_string()
+}
+
+fn default_v4_kelly() -> String {
+    "0.35".to_string()
+}
+
+fn default_false_str() -> String {
+    "false".to_string()
+}
+
+fn deserialize_bool_or_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct BoolOrStringVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for BoolOrStringVisitor {
+        type Value = String;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a boolean or string")
+        }
+
+        fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+            Ok(if v { "true" } else { "false" }.to_string())
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(v.to_string())
+        }
+
+        fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+            Ok(v)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok("false".to_string())
+        }
+    }
+
+    deserializer.deserialize_any(BoolOrStringVisitor)
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -34,6 +88,31 @@ pub struct SettingsDto {
     pub max_slippage_bps: String,
     pub max_quote_age_ms: String,
     pub max_feed_dev_bps: String,
+    // Additive F13 V3, Multi-RPC & Cloud fields
+    pub has_tg_token: bool,
+    pub execution_mode: String,
+    pub strategy_version: String,
+    pub v3_hard_sl_bps: String,
+    pub v3_trail_activate_bps: String,
+    pub v3_trail_distance_bps: String,
+    pub circuit_breaker_sl_streak: String,
+    pub circuit_breaker_lock_h: String,
+    pub max_gas_usd_per_tx: String,
+    pub arb_rpc_primary: String,
+    pub arb_rpc_fallback_1: String,
+    pub arb_rpc_fallback_2: String,
+    pub supabase_url: String,
+    pub supabase_service_role_key: String,
+    pub has_supabase_key: bool,
+    pub ath_license_key: String,
+    pub v3_capital_mode: String,
+    pub v3_order_size_pct: String,
+    pub v3_trading_pair: String,
+    pub v3_strategy_profile: String,
+    // Additive V4 strategy & execution fields
+    pub v4_target_vol_pct: String,
+    pub v4_kelly_fraction: String,
+    pub solana_jito_enabled: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -54,6 +133,53 @@ pub struct SaveSettingsInput {
     pub max_slippage_bps: String,
     pub max_quote_age_ms: String,
     pub max_feed_dev_bps: String,
+    // Additive F13 V3, Multi-RPC & Cloud fields
+    #[serde(default = "default_paper")]
+    pub execution_mode: String,
+    #[serde(default = "default_v4")]
+    pub strategy_version: String,
+    #[serde(default)]
+    pub v3_hard_sl_bps: String,
+    #[serde(default)]
+    pub v3_trail_activate_bps: String,
+    #[serde(default)]
+    pub v3_trail_distance_bps: String,
+    #[serde(default)]
+    pub circuit_breaker_sl_streak: String,
+    #[serde(default)]
+    pub circuit_breaker_lock_h: String,
+    #[serde(default)]
+    pub max_gas_usd_per_tx: String,
+    #[serde(default)]
+    pub arb_rpc_primary: String,
+    #[serde(default)]
+    pub arb_rpc_fallback_1: String,
+    #[serde(default)]
+    pub arb_rpc_fallback_2: String,
+    #[serde(default)]
+    pub supabase_url: String,
+    #[serde(default)]
+    pub supabase_service_role_key: String,
+    #[serde(default)]
+    pub ath_license_key: String,
+    #[serde(default)]
+    pub v3_capital_mode: String,
+    #[serde(default)]
+    pub v3_order_size_pct: String,
+    #[serde(default)]
+    pub v3_trading_pair: String,
+    #[serde(default)]
+    pub v3_strategy_profile: String,
+    // Additive V4 strategy & execution fields
+    #[serde(default = "default_v4_target_vol")]
+    pub v4_target_vol_pct: String,
+    #[serde(default = "default_v4_kelly")]
+    pub v4_kelly_fraction: String,
+    #[serde(
+        default = "default_false_str",
+        deserialize_with = "deserialize_bool_or_string"
+    )]
+    pub solana_jito_enabled: String,
 }
 
 pub fn generate_auth_token() -> String {
@@ -85,6 +211,54 @@ pub fn normalize_host(raw: &str) -> Result<&'static str, String> {
     }
 }
 
+fn validate_http_url(label: &str, raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .ok_or_else(|| format!("{} phải bắt đầu bằng http:// hoặc https://", label))?;
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!("{} không được chứa khoảng trắng", label));
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    let authority = authority.split('?').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err(format!("{} có tên miền không hợp lệ", label));
+    }
+    Ok(())
+}
+
+fn parse_f64_range(label: &str, raw: &str, min: f64, max: f64) -> Result<(), String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return Ok(());
+    }
+    let v: f64 = t
+        .parse()
+        .map_err(|_| format!("{} phải là số trong khoảng {}..={}", label, min, max))?;
+    if !v.is_finite() || v < min || v > max {
+        return Err(format!("{} phải nằm trong khoảng {}..={}", label, min, max));
+    }
+    Ok(())
+}
+
+fn parse_u64_range(label: &str, raw: &str, min: u64, max: u64) -> Result<(), String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return Ok(());
+    }
+    let v: u64 = t
+        .parse()
+        .map_err(|_| format!("{} phải là số nguyên {}..={}", label, min, max))?;
+    if v < min || v > max {
+        return Err(format!("{} phải nằm trong khoảng {}..={}", label, min, max));
+    }
+    Ok(())
+}
+
 pub fn load_settings_dto(env_path: &Path) -> SettingsDto {
     let env = EnvFile::load(env_path)
         .unwrap_or_else(|_| EnvFile::parse(env_path.to_path_buf(), ""));
@@ -102,16 +276,57 @@ pub fn load_settings_dto(env_path: &Path) -> SettingsDto {
         _ => "PAPER",
     };
 
+    let execution_mode = match env
+        .get("EXECUTION_MODE")
+        .unwrap_or(mode)
+        .trim()
+        .to_uppercase()
+        .as_str()
+    {
+        "LIVE" => "LIVE",
+        "DRY_RUN" => "DRY_RUN",
+        _ => "PAPER",
+    };
+
+    let strategy_version = match env
+        .get("STRATEGY_VERSION")
+        .unwrap_or("V4")
+        .trim()
+        .to_uppercase()
+        .as_str()
+    {
+        "V2" => "V2",
+        "V3" => "V3",
+        _ => "V4",
+    };
+
     let has_private_key = env
         .get("PRIVATE_KEY")
+        .map(|k| !k.trim().is_empty())
+        .unwrap_or(false);
+
+    let has_tg_token = env
+        .get("TELEGRAM_BOT_TOKEN")
+        .map(|k| !k.trim().is_empty())
+        .unwrap_or(false);
+
+    let has_supabase_key = env
+        .get("SUPABASE_SERVICE_ROLE_KEY")
         .map(|k| !k.trim().is_empty())
         .unwrap_or(false);
 
     let default_rpc = if network == "Solana" {
         "https://api.mainnet-beta.solana.com"
     } else {
-        "https://arb1.arbitrum.io/rpc"
+        "https://arbitrum-one-rpc.publicnode.com"
     };
+
+    let arb_rpc_primary = env
+        .get("ARB_RPC_PRIMARY")
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| env.get("RPC_URL_PRIMARY").filter(|s| !s.trim().is_empty()))
+        .unwrap_or("https://arbitrum-one-rpc.publicnode.com")
+        .to_string();
 
     SettingsDto {
         network: network.to_string(),
@@ -124,7 +339,11 @@ pub fn load_settings_dto(env_path: &Path) -> SettingsDto {
         host: env.get("DASHBOARD_HOST").unwrap_or("127.0.0.1").to_string(),
         port: env.get("DASHBOARD_PORT").unwrap_or("8787").to_string(),
         token: env.get("DASHBOARD_AUTH_TOKEN").unwrap_or("").to_string(),
-        tg_token: env.get("TELEGRAM_BOT_TOKEN").unwrap_or("").to_string(),
+        tg_token: if has_tg_token {
+            MASKED_KEY.to_string()
+        } else {
+            String::new()
+        },
         tg_chat: env.get("TELEGRAM_CHAT_ID").unwrap_or("").to_string(),
         max_slippage_bps: env.get("MAX_SLIPPAGE_BPS").unwrap_or("100").to_string(),
         max_quote_age_ms: env.get("MAX_QUOTE_AGE_MS").unwrap_or("5000").to_string(),
@@ -132,6 +351,87 @@ pub fn load_settings_dto(env_path: &Path) -> SettingsDto {
             .get("MAX_FEED_QUOTE_DEVIATION_BPS")
             .unwrap_or("150")
             .to_string(),
+        has_tg_token,
+        execution_mode: execution_mode.to_string(),
+        strategy_version: strategy_version.to_string(),
+        v3_hard_sl_bps: env.get("V3_HARD_SL_BPS").unwrap_or("350").to_string(),
+        v3_trail_activate_bps: env.get("V3_TRAIL_ACTIVATE_BPS").unwrap_or("400").to_string(),
+        v3_trail_distance_bps: env.get("V3_TRAIL_DISTANCE_BPS").unwrap_or("300").to_string(),
+        circuit_breaker_sl_streak: env
+            .get("CIRCUIT_BREAKER_SL_STREAK")
+            .unwrap_or("2")
+            .to_string(),
+        circuit_breaker_lock_h: env.get("CIRCUIT_BREAKER_LOCK_H").unwrap_or("72").to_string(),
+        max_gas_usd_per_tx: env.get("MAX_GAS_USD_PER_TX").unwrap_or("0.025").to_string(),
+        arb_rpc_primary,
+        arb_rpc_fallback_1: env
+            .get("ARB_RPC_FALLBACK_1")
+            .unwrap_or("https://arb1.arbitrum.io/rpc")
+            .to_string(),
+        arb_rpc_fallback_2: env
+            .get("ARB_RPC_FALLBACK_2")
+            .unwrap_or("https://1rpc.io/arb")
+            .to_string(),
+        supabase_url: env.get("SUPABASE_URL").unwrap_or("").to_string(),
+        supabase_service_role_key: if has_supabase_key {
+            MASKED_KEY.to_string()
+        } else {
+            String::new()
+        },
+        has_supabase_key,
+        ath_license_key: env.get("ATH_LICENSE_KEY").unwrap_or("").to_string(),
+        v3_capital_mode: if env
+            .get("V3_CAPITAL_MODE")
+            .map(|v| v.trim().eq_ignore_ascii_case("MANUAL"))
+            .unwrap_or(false)
+        {
+            "MANUAL".to_string()
+        } else {
+            "AUTO".to_string()
+        },
+        v3_order_size_pct: env
+            .get("V3_ORDER_SIZE_PCT")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("0.95")
+            .to_string(),
+        v3_trading_pair: match env
+            .get("V3_TRADING_PAIR")
+            .unwrap_or("ETH-USDT")
+            .trim()
+            .to_uppercase()
+            .as_str()
+        {
+            "BTC-USDT" => "BTC-USDT",
+            "SOL-USDT" => "SOL-USDT",
+            _ => "ETH-USDT",
+        }
+        .to_string(),
+        v3_strategy_profile: match env
+            .get("V3_STRATEGY_PROFILE")
+            .unwrap_or("HYBRID")
+            .trim()
+            .to_uppercase()
+            .as_str()
+        {
+            "TREND_ONLY" => "TREND_ONLY",
+            "GRID" | "SPOT_GRID" => "GRID",
+            _ => "HYBRID",
+        }
+        .to_string(),
+        v4_target_vol_pct: env
+            .get("V4_TARGET_VOL_PCT")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("18.0")
+            .to_string(),
+        v4_kelly_fraction: env
+            .get("V4_KELLY_FRACTION")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("0.35")
+            .to_string(),
+        solana_jito_enabled: env
+            .get("SOLANA_JITO_ENABLED")
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"))
+            .unwrap_or(false),
     }
 }
 
@@ -144,6 +444,49 @@ pub fn validate_and_save_settings(env_path: &Path, input: &SaveSettingsInput) ->
         "DRY_RUN" => "DRY_RUN",
         "PAPER" => "PAPER",
         other => return Err(format!("MODE '{}' không hợp lệ", other)),
+    };
+
+    let execution_mode = match input.execution_mode.trim().to_uppercase().as_str() {
+        "" | "PAPER" => "PAPER",
+        "DRY_RUN" => "DRY_RUN",
+        "LIVE" => "LIVE",
+        other => return Err(format!("EXECUTION_MODE '{}' không hợp lệ", other)),
+    };
+
+    let strategy_version = match input.strategy_version.trim().to_uppercase().as_str() {
+        "" | "V4" => "V4",
+        "V3" => "V3",
+        "V2" => "V2",
+        other => {
+            return Err(format!(
+                "STRATEGY_VERSION '{}' không hợp lệ (chỉ V4, V3 hoặc V2)",
+                other
+            ))
+        }
+    };
+
+    let v3_trading_pair = match input.v3_trading_pair.trim().to_uppercase().as_str() {
+        "" | "ETH-USDT" => "ETH-USDT",
+        "BTC-USDT" => "BTC-USDT",
+        "SOL-USDT" => "SOL-USDT",
+        other => {
+            return Err(format!(
+                "V3_TRADING_PAIR '{}' không hợp lệ (chỉ ETH-USDT, BTC-USDT hoặc SOL-USDT)",
+                other
+            ))
+        }
+    };
+
+    let v3_strategy_profile = match input.v3_strategy_profile.trim().to_uppercase().as_str() {
+        "" | "HYBRID" => "HYBRID",
+        "TREND_ONLY" => "TREND_ONLY",
+        "GRID" | "SPOT_GRID" => "GRID",
+        other => {
+            return Err(format!(
+                "V3_STRATEGY_PROFILE '{}' không hợp lệ (chỉ HYBRID, TREND_ONLY hoặc GRID)",
+                other
+            ))
+        }
     };
 
     let port_num: u16 = input
@@ -183,56 +526,48 @@ pub fn validate_and_save_settings(env_path: &Path, input: &SaveSettingsInput) ->
     }
 
     let rpc_primary = input.rpc_primary.trim();
-    if !rpc_primary.is_empty()
-        && !rpc_primary.starts_with("http://")
-        && !rpc_primary.starts_with("https://")
-    {
-        return Err("RPC_URL_PRIMARY phải bắt đầu bằng http:// hoặc https://".to_string());
-    }
+    validate_http_url("RPC_URL_PRIMARY", rpc_primary)?;
     let rpc_fallback = input.rpc_fallback.trim();
-    if !rpc_fallback.is_empty()
-        && !rpc_fallback.starts_with("http://")
-        && !rpc_fallback.starts_with("https://")
-    {
-        return Err("RPC_URL_FALLBACK phải bắt đầu bằng http:// hoặc https://".to_string());
-    }
+    validate_http_url("RPC_URL_FALLBACK", rpc_fallback)?;
+    let arb_rpc_primary = input.arb_rpc_primary.trim();
+    validate_http_url("ARB_RPC_PRIMARY", arb_rpc_primary)?;
+    let arb_rpc_fallback_1 = input.arb_rpc_fallback_1.trim();
+    validate_http_url("ARB_RPC_FALLBACK_1", arb_rpc_fallback_1)?;
+    let arb_rpc_fallback_2 = input.arb_rpc_fallback_2.trim();
+    validate_http_url("ARB_RPC_FALLBACK_2", arb_rpc_fallback_2)?;
+    let supabase_url = input.supabase_url.trim().trim_end_matches('/');
+    validate_http_url("SUPABASE_URL", supabase_url)?;
 
-    if !input.max_slippage_bps.trim().is_empty() {
-        let v: u32 = input
-            .max_slippage_bps
-            .trim()
-            .parse()
-            .map_err(|_| "MAX_SLIPPAGE_BPS phải là số nguyên 1..=5000".to_string())?;
-        if !(1..=5000).contains(&v) {
-            return Err("MAX_SLIPPAGE_BPS phải nằm trong khoảng 1..=5000".to_string());
-        }
-    }
-    if !input.max_quote_age_ms.trim().is_empty() {
-        let v: u32 = input
-            .max_quote_age_ms
-            .trim()
-            .parse()
-            .map_err(|_| "MAX_QUOTE_AGE_MS phải là số nguyên 500..=60000".to_string())?;
-        if !(500..=60000).contains(&v) {
-            return Err("MAX_QUOTE_AGE_MS phải nằm trong khoảng 500..=60000".to_string());
-        }
-    }
-    if !input.max_feed_dev_bps.trim().is_empty() {
-        let v: u32 = input
-            .max_feed_dev_bps
-            .trim()
-            .parse()
-            .map_err(|_| "MAX_FEED_QUOTE_DEVIATION_BPS phải là số nguyên 1..=5000".to_string())?;
-        if !(1..=5000).contains(&v) {
-            return Err("MAX_FEED_QUOTE_DEVIATION_BPS phải nằm trong khoảng 1..=5000".to_string());
-        }
-    }
+    parse_u64_range("MAX_SLIPPAGE_BPS", &input.max_slippage_bps, 1, 5000)?;
+    parse_u64_range("MAX_QUOTE_AGE_MS", &input.max_quote_age_ms, 500, 60000)?;
+    parse_u64_range("MAX_FEED_QUOTE_DEVIATION_BPS", &input.max_feed_dev_bps, 1, 5000)?;
 
-    if mode == "LIVE" {
+    parse_f64_range("V3_HARD_SL_BPS", &input.v3_hard_sl_bps, 50.0, 5000.0)?;
+    parse_f64_range("V3_TRAIL_ACTIVATE_BPS", &input.v3_trail_activate_bps, 50.0, 5000.0)?;
+    parse_f64_range("V3_TRAIL_DISTANCE_BPS", &input.v3_trail_distance_bps, 50.0, 5000.0)?;
+    parse_u64_range("CIRCUIT_BREAKER_SL_STREAK", &input.circuit_breaker_sl_streak, 1, 20)?;
+    parse_u64_range("CIRCUIT_BREAKER_LOCK_H", &input.circuit_breaker_lock_h, 1, 720)?;
+    parse_f64_range("MAX_GAS_USD_PER_TX", &input.max_gas_usd_per_tx, 0.001, 10.0)?;
+    parse_f64_range("V3_ORDER_SIZE_PCT", &input.v3_order_size_pct, 0.05, 0.95)?;
+    parse_f64_range("V4_TARGET_VOL_PCT", &input.v4_target_vol_pct, 5.0, 60.0)?;
+    parse_f64_range("V4_KELLY_FRACTION", &input.v4_kelly_fraction, 0.05, 1.0)?;
+
+    let solana_jito_enabled = match input.solana_jito_enabled.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" => "true",
+        "" | "false" | "0" | "no" => "false",
+        other => {
+            return Err(format!(
+                "SOLANA_JITO_ENABLED '{}' không hợp lệ (chỉ true hoặc false)",
+                other
+            ))
+        }
+    };
+
+    if mode == "LIVE" || execution_mode == "LIVE" {
         if wallet.is_empty() {
             return Err("Chế độ LIVE bắt buộc phải có WALLET_ADDRESS!".to_string());
         }
-        if rpc_primary.is_empty() {
+        if rpc_primary.is_empty() && arb_rpc_primary.is_empty() {
             return Err("Chế độ LIVE bắt buộc phải có RPC_URL_PRIMARY!".to_string());
         }
         if input.live_confirm.trim() != "CONFIRM_LIVE" {
@@ -247,6 +582,8 @@ pub fn validate_and_save_settings(env_path: &Path, input: &SaveSettingsInput) ->
     let mut updates = BTreeMap::new();
     updates.insert("NETWORK".to_string(), net.to_string());
     updates.insert("MODE".to_string(), mode.to_string());
+    updates.insert("EXECUTION_MODE".to_string(), execution_mode.to_string());
+    updates.insert("STRATEGY_VERSION".to_string(), strategy_version.to_string());
     updates.insert("WALLET_ADDRESS".to_string(), wallet.to_string());
     if is_new_key {
         updates.insert("PRIVATE_KEY".to_string(), priv_key.to_string());
@@ -254,11 +591,46 @@ pub fn validate_and_save_settings(env_path: &Path, input: &SaveSettingsInput) ->
     updates.insert("LIVE_CONFIRM".to_string(), input.live_confirm.trim().to_string());
     updates.insert("RPC_URL_PRIMARY".to_string(), rpc_primary.to_string());
     updates.insert("RPC_URL_FALLBACK".to_string(), rpc_fallback.to_string());
+    updates.insert("ARB_RPC_PRIMARY".to_string(), arb_rpc_primary.to_string());
+    updates.insert("ARB_RPC_FALLBACK_1".to_string(), arb_rpc_fallback_1.to_string());
+    updates.insert("ARB_RPC_FALLBACK_2".to_string(), arb_rpc_fallback_2.to_string());
+    updates.insert("SUPABASE_URL".to_string(), supabase_url.to_string());
+    updates.insert(
+        "ATH_LICENSE_KEY".to_string(),
+        input.ath_license_key.trim().to_ascii_uppercase(),
+    );
+    let cap_mode = if input.v3_capital_mode.trim().eq_ignore_ascii_case("MANUAL") {
+        "MANUAL"
+    } else {
+        "AUTO"
+    };
+    updates.insert("V3_CAPITAL_MODE".to_string(), cap_mode.to_string());
+    updates.insert("V3_TRADING_PAIR".to_string(), v3_trading_pair.to_string());
+    updates.insert(
+        "V3_STRATEGY_PROFILE".to_string(),
+        v3_strategy_profile.to_string(),
+    );
+    if !input.v3_order_size_pct.trim().is_empty() {
+        updates.insert(
+            "V3_ORDER_SIZE_PCT".to_string(),
+            input.v3_order_size_pct.trim().to_string(),
+        );
+    }
     updates.insert("DASHBOARD_HOST".to_string(), host.to_string());
     updates.insert("DASHBOARD_PORT".to_string(), port_num.to_string());
     updates.insert("DASHBOARD_AUTH_TOKEN".to_string(), input.token.trim().to_string());
-    updates.insert("TELEGRAM_BOT_TOKEN".to_string(), input.tg_token.trim().to_string());
+
+    let tg_token = input.tg_token.trim();
+    if tg_token != MASKED_KEY {
+        updates.insert("TELEGRAM_BOT_TOKEN".to_string(), tg_token.to_string());
+    }
     updates.insert("TELEGRAM_CHAT_ID".to_string(), input.tg_chat.trim().to_string());
+
+    let sb_key = input.supabase_service_role_key.trim();
+    if sb_key != MASKED_KEY {
+        updates.insert("SUPABASE_SERVICE_ROLE_KEY".to_string(), sb_key.to_string());
+    }
+
     if !input.max_slippage_bps.trim().is_empty() {
         updates.insert("MAX_SLIPPAGE_BPS".to_string(), input.max_slippage_bps.trim().to_string());
     }
@@ -271,6 +643,62 @@ pub fn validate_and_save_settings(env_path: &Path, input: &SaveSettingsInput) ->
             input.max_feed_dev_bps.trim().to_string(),
         );
     }
+    if !input.v3_hard_sl_bps.trim().is_empty() {
+        updates.insert("V3_HARD_SL_BPS".to_string(), input.v3_hard_sl_bps.trim().to_string());
+    }
+    if !input.v3_trail_activate_bps.trim().is_empty() {
+        updates.insert(
+            "V3_TRAIL_ACTIVATE_BPS".to_string(),
+            input.v3_trail_activate_bps.trim().to_string(),
+        );
+    }
+    if !input.v3_trail_distance_bps.trim().is_empty() {
+        updates.insert(
+            "V3_TRAIL_DISTANCE_BPS".to_string(),
+            input.v3_trail_distance_bps.trim().to_string(),
+        );
+    }
+    if !input.circuit_breaker_sl_streak.trim().is_empty() {
+        updates.insert(
+            "CIRCUIT_BREAKER_SL_STREAK".to_string(),
+            input.circuit_breaker_sl_streak.trim().to_string(),
+        );
+    }
+    if !input.circuit_breaker_lock_h.trim().is_empty() {
+        updates.insert(
+            "CIRCUIT_BREAKER_LOCK_H".to_string(),
+            input.circuit_breaker_lock_h.trim().to_string(),
+        );
+    }
+    if !input.max_gas_usd_per_tx.trim().is_empty() {
+        updates.insert(
+            "MAX_GAS_USD_PER_TX".to_string(),
+            input.max_gas_usd_per_tx.trim().to_string(),
+        );
+    }
+
+    let target_vol = input.v4_target_vol_pct.trim();
+    updates.insert(
+        "V4_TARGET_VOL_PCT".to_string(),
+        if target_vol.is_empty() {
+            "18.0".to_string()
+        } else {
+            target_vol.to_string()
+        },
+    );
+    let kelly = input.v4_kelly_fraction.trim();
+    updates.insert(
+        "V4_KELLY_FRACTION".to_string(),
+        if kelly.is_empty() {
+            "0.35".to_string()
+        } else {
+            kelly.to_string()
+        },
+    );
+    updates.insert(
+        "SOLANA_JITO_ENABLED".to_string(),
+        solana_jito_enabled.to_string(),
+    );
 
     env.set_many(&updates);
     let backup = env.save_atomic(true)?;
@@ -318,6 +746,27 @@ mod tests {
             max_slippage_bps: "100".to_string(),
             max_quote_age_ms: "5000".to_string(),
             max_feed_dev_bps: "150".to_string(),
+            execution_mode: "PAPER".to_string(),
+            strategy_version: "V3".to_string(),
+            v3_hard_sl_bps: "350".to_string(),
+            v3_trail_activate_bps: "400".to_string(),
+            v3_trail_distance_bps: "300".to_string(),
+            circuit_breaker_sl_streak: "2".to_string(),
+            circuit_breaker_lock_h: "72".to_string(),
+            max_gas_usd_per_tx: "0.025".to_string(),
+            arb_rpc_primary: "https://arb1.arbitrum.io/rpc".to_string(),
+            arb_rpc_fallback_1: "https://arbitrum-one-rpc.publicnode.com".to_string(),
+            arb_rpc_fallback_2: "https://1rpc.io/arb".to_string(),
+            supabase_url: "".to_string(),
+            supabase_service_role_key: "".to_string(),
+            ath_license_key: "".to_string(),
+            v3_capital_mode: "AUTO".to_string(),
+            v3_order_size_pct: "0.95".to_string(),
+            v3_trading_pair: "ETH-USDT".to_string(),
+            v3_strategy_profile: "HYBRID".to_string(),
+            v4_target_vol_pct: "18.0".to_string(),
+            v4_kelly_fraction: "0.35".to_string(),
+            solana_jito_enabled: "false".to_string(),
         }
     }
 
@@ -385,14 +834,299 @@ mod tests {
         inp.tg_token = "123:abc".to_string();
         inp.rpc_fallback = "https://fallback.example.com".to_string();
         assert!(validate_and_save_settings(&path, &inp).is_ok());
-        assert_eq!(load_settings_dto(&path).tg_token, "123:abc");
+
+        let dto_saved = load_settings_dto(&path);
+        assert_eq!(dto_saved.tg_token, MASKED_KEY);
+        assert!(dto_saved.has_tg_token);
+
+        // Saving MASKED_KEY preserves existing TELEGRAM_BOT_TOKEN in .env
+        inp.tg_token = MASKED_KEY.to_string();
+        assert!(validate_and_save_settings(&path, &inp).is_ok());
+        assert_eq!(EnvFile::load(&path).unwrap().get("TELEGRAM_BOT_TOKEN"), Some("123:abc"));
 
         inp.tg_token = "".to_string();
         inp.rpc_fallback = "".to_string();
         assert!(validate_and_save_settings(&path, &inp).is_ok());
         let dto = load_settings_dto(&path);
         assert_eq!(dto.tg_token, "");
+        assert!(!dto.has_tg_token);
         assert_eq!(dto.rpc_fallback, "");
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn test_v3_supabase_and_multi_rpc_validation_and_masking() {
+        let path = temp_env_path("v3_cloud");
+
+        let mut bad = base_input();
+        bad.execution_mode = "PROD".to_string();
+        assert!(validate_and_save_settings(&path, &bad).is_err());
+
+        bad = base_input();
+        bad.strategy_version = "V9".to_string();
+        assert!(validate_and_save_settings(&path, &bad).is_err());
+
+        bad = base_input();
+        bad.arb_rpc_fallback_1 = "ws://arb1.arbitrum.io".to_string();
+        assert!(validate_and_save_settings(&path, &bad).is_err());
+
+        bad = base_input();
+        bad.v3_hard_sl_bps = "10".to_string();
+        assert!(validate_and_save_settings(&path, &bad).is_err());
+
+        bad = base_input();
+        bad.max_gas_usd_per_tx = "0".to_string();
+        assert!(validate_and_save_settings(&path, &bad).is_err());
+
+        bad = base_input();
+        bad.circuit_breaker_sl_streak = "0".to_string();
+        assert!(validate_and_save_settings(&path, &bad).is_err());
+
+        bad = base_input();
+        bad.supabase_url = "https://user:pass@evil.supabase.co".to_string();
+        assert!(validate_and_save_settings(&path, &bad).is_err());
+
+        // Valid V3 + Cloud save with secret masking
+        let mut good = base_input();
+        good.supabase_url = "https://demo.supabase.co/".to_string();
+        good.supabase_service_role_key = "sb_secret_xyz".to_string();
+        good.v3_hard_sl_bps = "325".to_string();
+        good.v3_trail_activate_bps = "450".to_string();
+        good.v3_trail_distance_bps = "275".to_string();
+        good.circuit_breaker_sl_streak = "3".to_string();
+        good.circuit_breaker_lock_h = "48".to_string();
+        good.max_gas_usd_per_tx = "0.02".to_string();
+        assert!(validate_and_save_settings(&path, &good).is_ok());
+
+        let dto = load_settings_dto(&path);
+        assert_eq!(dto.execution_mode, "PAPER");
+        assert_eq!(dto.strategy_version, "V3");
+        assert_eq!(dto.supabase_url, "https://demo.supabase.co");
+        assert_eq!(dto.supabase_service_role_key, MASKED_KEY);
+        assert!(dto.has_supabase_key);
+        assert_eq!(dto.v3_hard_sl_bps, "325");
+        assert_eq!(dto.circuit_breaker_lock_h, "48");
+
+        // Re-saving with MASKED_KEY preserves sb_secret_xyz in .env
+        good.supabase_service_role_key = MASKED_KEY.to_string();
+        assert!(validate_and_save_settings(&path, &good).is_ok());
+        assert_eq!(
+            EnvFile::load(&path).unwrap().get("SUPABASE_SERVICE_ROLE_KEY"),
+            Some("sb_secret_xyz")
+        );
+
+        // Clearing with empty string removes secret
+        good.supabase_service_role_key = "".to_string();
+        assert!(validate_and_save_settings(&path, &good).is_ok());
+        let cleared = load_settings_dto(&path);
+        assert_eq!(cleared.supabase_service_role_key, "");
+        assert!(!cleared.has_supabase_key);
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn test_v3_order_size_pct_validation_and_default() {
+        let path = temp_env_path("v3_order_size");
+
+        let mut bad = base_input();
+        bad.v3_order_size_pct = "0.04".to_string();
+        assert!(validate_and_save_settings(&path, &bad).is_err());
+
+        bad.v3_order_size_pct = "0.96".to_string();
+        assert!(validate_and_save_settings(&path, &bad).is_err());
+
+        bad.v3_order_size_pct = "abc".to_string();
+        assert!(validate_and_save_settings(&path, &bad).is_err());
+
+        let mut good = base_input();
+        good.v3_capital_mode = "MANUAL".to_string();
+        good.v3_order_size_pct = "0.50".to_string();
+        assert!(validate_and_save_settings(&path, &good).is_ok());
+
+        let dto = load_settings_dto(&path);
+        assert_eq!(dto.v3_capital_mode, "MANUAL");
+        assert_eq!(dto.v3_order_size_pct, "0.50");
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn test_v3_trading_pair_and_strategy_profile() {
+        let path = temp_env_path("v3_pair_profile");
+
+        let mut bad = base_input();
+        bad.v3_trading_pair = "DOGE-USDT".to_string();
+        assert!(validate_and_save_settings(&path, &bad).is_err());
+
+        bad = base_input();
+        bad.v3_strategy_profile = "AGGRESSIVE".to_string();
+        assert!(validate_and_save_settings(&path, &bad).is_err());
+
+        let mut good = base_input();
+        good.v3_trading_pair = "BTC-USDT".to_string();
+        good.v3_strategy_profile = "TREND_ONLY".to_string();
+        assert!(validate_and_save_settings(&path, &good).is_ok());
+
+        let dto = load_settings_dto(&path);
+        assert_eq!(dto.v3_trading_pair, "BTC-USDT");
+        assert_eq!(dto.v3_strategy_profile, "TREND_ONLY");
+
+        good.v3_trading_pair = "SOL-USDT".to_string();
+        good.v3_strategy_profile = "GRID".to_string();
+        assert!(validate_and_save_settings(&path, &good).is_ok());
+
+        let dto_grid = load_settings_dto(&path);
+        assert_eq!(dto_grid.v3_trading_pair, "SOL-USDT");
+        assert_eq!(dto_grid.v3_strategy_profile, "GRID");
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn test_v4_defaults_and_legacy_env_backward_compatibility() {
+        let path = temp_env_path("v4_defaults");
+
+        // Legacy V3 .env missing STRATEGY_VERSION and all V4 keys -> defaults to V4
+        fs::write(&path, "NETWORK=Arbitrum One\nMODE=PAPER\n").unwrap();
+        let dto_missing = load_settings_dto(&path);
+        assert_eq!(dto_missing.strategy_version, "V4");
+        assert_eq!(dto_missing.v4_target_vol_pct, "18.0");
+        assert_eq!(dto_missing.v4_kelly_fraction, "0.35");
+        assert!(!dto_missing.solana_jito_enabled);
+
+        // Explicit STRATEGY_VERSION=V3 is preserved
+        fs::write(&path, "NETWORK=Arbitrum One\nMODE=PAPER\nSTRATEGY_VERSION=V3\n").unwrap();
+        let dto_v3 = load_settings_dto(&path);
+        assert_eq!(dto_v3.strategy_version, "V3");
+
+        // Legacy JSON SaveSettingsInput omitting V4 fields defaults cleanly
+        let legacy_json = r#"{
+            "network": "Arbitrum One",
+            "mode": "PAPER",
+            "liveConfirm": "",
+            "wallet": "",
+            "privateKey": "",
+            "rpcPrimary": "https://arb1.arbitrum.io/rpc",
+            "rpcFallback": "",
+            "host": "127.0.0.1",
+            "port": "8787",
+            "token": "0123456789abcdef0123456789abcdef",
+            "tgToken": "",
+            "tgChat": "",
+            "maxSlippageBps": "100",
+            "maxQuoteAgeMs": "5000",
+            "maxFeedDevBps": "150"
+        }"#;
+        let parsed: SaveSettingsInput = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.strategy_version, "V4");
+        assert_eq!(parsed.v4_target_vol_pct, "18.0");
+        assert_eq!(parsed.v4_kelly_fraction, "0.35");
+        assert_eq!(parsed.solana_jito_enabled, "false");
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn test_v4_strategy_version_vol_kelly_jito_validation_and_persistence() {
+        let path = temp_env_path("v4_persist");
+
+        // Reject invalid strategy versions
+        for invalid_ver in ["V1", "V5"] {
+            let mut bad = base_input();
+            bad.strategy_version = invalid_ver.to_string();
+            assert!(validate_and_save_settings(&path, &bad).is_err());
+        }
+
+        // Reject invalid V4_TARGET_VOL_PCT
+        for invalid_vol in ["4.9", "60.1", "NaN", "abc"] {
+            let mut bad = base_input();
+            bad.v4_target_vol_pct = invalid_vol.to_string();
+            assert!(validate_and_save_settings(&path, &bad).is_err());
+        }
+
+        // Reject invalid V4_KELLY_FRACTION
+        for invalid_kelly in ["0.04", "1.01", "inf"] {
+            let mut bad = base_input();
+            bad.v4_kelly_fraction = invalid_kelly.to_string();
+            assert!(validate_and_save_settings(&path, &bad).is_err());
+        }
+
+        // Reject invalid SOLANA_JITO_ENABLED
+        let mut bad_jito = base_input();
+        bad_jito.solana_jito_enabled = "maybe".to_string();
+        assert!(validate_and_save_settings(&path, &bad_jito).is_err());
+
+        // Accept V2, V3, V4 and bool/string jito deserialization
+        let mut good = base_input();
+        good.strategy_version = "V2".to_string();
+        assert!(validate_and_save_settings(&path, &good).is_ok());
+        assert_eq!(load_settings_dto(&path).strategy_version, "V2");
+
+        good.strategy_version = "V4".to_string();
+        good.v4_target_vol_pct = "22.5".to_string();
+        good.v4_kelly_fraction = "0.40".to_string();
+        good.solana_jito_enabled = "true".to_string();
+        assert!(validate_and_save_settings(&path, &good).is_ok());
+
+        let env = EnvFile::load(&path).unwrap();
+        assert_eq!(env.get("STRATEGY_VERSION"), Some("V4"));
+        assert_eq!(env.get("V4_TARGET_VOL_PCT"), Some("22.5"));
+        assert_eq!(env.get("V4_KELLY_FRACTION"), Some("0.40"));
+        assert_eq!(env.get("SOLANA_JITO_ENABLED"), Some("true"));
+
+        let dto = load_settings_dto(&path);
+        assert_eq!(dto.strategy_version, "V4");
+        assert_eq!(dto.v4_target_vol_pct, "22.5");
+        assert_eq!(dto.v4_kelly_fraction, "0.40");
+        assert!(dto.solana_jito_enabled);
+
+        // JSON boolean solanaJitoEnabled deserializes cleanly
+        let json_bool = r#"{
+            "network": "Solana",
+            "mode": "PAPER",
+            "liveConfirm": "",
+            "wallet": "",
+            "privateKey": "",
+            "rpcPrimary": "https://api.mainnet-beta.solana.com",
+            "rpcFallback": "",
+            "host": "127.0.0.1",
+            "port": "8787",
+            "token": "0123456789abcdef0123456789abcdef",
+            "tgToken": "",
+            "tgChat": "",
+            "maxSlippageBps": "100",
+            "maxQuoteAgeMs": "5000",
+            "maxFeedDevBps": "150",
+            "strategyVersion": "V4",
+            "v4TargetVolPct": "25.5",
+            "v4KellyFraction": "0.50",
+            "solanaJitoEnabled": true
+        }"#;
+        let parsed_bool: SaveSettingsInput = serde_json::from_str(json_bool).unwrap();
+        assert_eq!(parsed_bool.solana_jito_enabled, "true");
+        assert!(validate_and_save_settings(&path, &parsed_bool).is_ok());
+        assert!(load_settings_dto(&path).solana_jito_enabled);
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn test_v4_live_confirm_and_key_masking_remain_fail_closed() {
+        let path = temp_env_path("v4_security");
+        let mut inp = base_input();
+        inp.strategy_version = "V4".to_string();
+        inp.mode = "LIVE".to_string();
+        inp.execution_mode = "LIVE".to_string();
+        inp.live_confirm = "".to_string();
+        let err_confirm = validate_and_save_settings(&path, &inp).unwrap_err();
+        assert!(err_confirm.contains("CONFIRM_LIVE"));
+
+        inp.live_confirm = "CONFIRM_LIVE".to_string();
+        inp.private_key = "0000000000000000000000000000000000000000000000000000000000000001".to_string();
+        let err_key = validate_and_save_settings(&path, &inp).unwrap_err();
+        assert!(err_key.contains("KHOÁ KHÔNG KHỚP VÍ"));
+
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }

@@ -18,29 +18,31 @@ use serde_json::{json, Map, Value};
 use crate::app::AppState;
 
 /// Trần thời gian một lần probe `eth_chainId` (quá hạn ⇒ endpoint được coi là KHÔNG sống).
-pub const RPC_PROBE_TIMEOUT_S: u64 = 2;
+pub const RPC_PROBE_TIMEOUT_S: u64 = 5;
 
 /// Endpoint RPC nào đang được hỏi.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RpcEndpoint {
     Primary,
     Fallback,
+    Fallback2,
 }
 
 /// Kết quả probe MỘT endpoint: (sống, độ trễ ms — `Some` khi đã đo, kể cả khi lỗi nhanh).
 pub type RpcProbeResult = (bool, Option<i64>);
 
-/// Kết quả probe 2 endpoint của MỘT lượt dựng `/api/status`. `None` = chưa probe (không khai URL
+/// Kết quả probe các endpoint của MỘT lượt dựng `/api/status`. `None` = chưa probe (không khai URL
 /// trong `.env`, hoặc client lỗi) ⇒ payload giữ `null` + note (KHÔNG bịa `false`).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RpcProbe {
     pub primary: Option<RpcProbeResult>,
     pub fallback: Option<RpcProbeResult>,
+    pub fallback2: Option<RpcProbeResult>,
 }
 
 impl RpcProbe {
     pub fn is_empty(&self) -> bool {
-        self.primary.is_none() && self.fallback.is_none()
+        self.primary.is_none() && self.fallback.is_none() && self.fallback2.is_none()
     }
 }
 
@@ -61,17 +63,32 @@ fn probe_client() -> Result<&'static reqwest::blocking::Client, String> {
         .map_err(Clone::clone)
 }
 
+fn resolve_probe_url(state: &AppState, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| {
+        state
+            .env_str(key)
+            .map(str::to_string)
+            .or_else(|| {
+                std::env::var(key)
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+    })
+}
+
 /// Probe MỘT endpoint RPC bằng `eth_chainId` (POST JSON-RPC). URL lấy từ `.env`, **KHÔNG bao giờ**
 /// lọt vào payload/log (payload host bị test chặn chuỗi `http`).
 ///
 /// Trả `None` khi `.env` không khai URL (không có gì để probe — không bịa `false`); trả
 /// `Some((sống, ms))` khi đã hỏi thật: sống = response HTTP OK + JSON-RPC `result` là chuỗi `0x…`.
 pub fn probe_rpc(state: &AppState, endpoint: RpcEndpoint) -> Option<RpcProbeResult> {
-    let key = match endpoint {
-        RpcEndpoint::Primary => "RPC_URL_PRIMARY",
-        RpcEndpoint::Fallback => "RPC_URL_FALLBACK",
+    let keys: &[&str] = match endpoint {
+        RpcEndpoint::Primary => &["ARB_RPC_PRIMARY", "RPC_URL_PRIMARY"],
+        RpcEndpoint::Fallback => &["ARB_RPC_FALLBACK_1", "RPC_URL_FALLBACK"],
+        RpcEndpoint::Fallback2 => &["ARB_RPC_FALLBACK_2"],
     };
-    let url = state.env_str(key)?.to_string();
+    let url = resolve_probe_url(state, keys)?;
     let client = probe_client().ok()?;
     let body = json!({ "jsonrpc": "2.0", "id": 1, "method": "eth_chainId", "params": [] });
     let start = std::time::Instant::now();
@@ -109,8 +126,10 @@ pub struct HostInputs {
     pub started_at_ms: i64,
     /// Thời điểm lần đọc chain THÀNH CÔNG gần nhất (KHÔNG phải URL RPC — bí mật không đi vào payload).
     pub rpc_last_ok_at_ms: Option<i64>,
-    /// Kết quả probe 2 endpoint RPC của lượt này (`None` = chưa probe ⇒ `null` + note).
+    /// Kết quả probe các endpoint RPC của lượt này (`None` = chưa probe ⇒ `null` + note).
     pub rpc_probe: RpcProbe,
+    /// Telemetry đã lọc bí mật từ `FailoverChainReader` (nếu có).
+    pub failover_telemetry: Option<engine::chain::FailoverTelemetry>,
 }
 
 fn file_mtime_ms(path: &Path) -> Option<i64> {
@@ -231,7 +250,7 @@ pub fn read_host_indicators(input: &HostInputs) -> (Value, Vec<String>) {
         "watchdog/watcher: nhân bot chưa có file trạng thái watchdog (§107 nợ) ⇒ armed/restarts24h = null"
             .to_string(),
     );
-    if input.rpc_probe.is_empty() {
+    if input.rpc_probe.is_empty() && input.failover_telemetry.is_none() {
         notes.push(
             "rpc: lượt này CHƯA probe được endpoint nào (không khai URL trong .env hoặc client lỗi) ⇒ primaryUp/fallbackUp = null"
                 .to_string(),
@@ -244,6 +263,8 @@ pub fn read_host_indicators(input: &HostInputs) -> (Value, Vec<String>) {
     if !input.watchdog_enabled {
         notes.push("watchdog: .env không bật WATCHDOG ⇒ enabled = false".to_string());
     }
+
+    let rpc_json = build_rpc_json(input);
 
     let backup_interval = input.backup_interval_hours;
     let indicators = json!({
@@ -270,18 +291,85 @@ pub fn read_host_indicators(input: &HostInputs) -> (Value, Vec<String>) {
                 _ => Value::Null,
             }
         },
-        "rpc": {
+        "rpc": rpc_json,
+        "egressViolations": Value::Null
+    });
+    let _ = Map::<String, Value>::new();
+    (indicators, notes)
+}
+
+fn build_rpc_json(input: &HostInputs) -> Value {
+    if let Some(tel) = &input.failover_telemetry {
+        let mut endpoints_json = Vec::with_capacity(tel.endpoints.len());
+        let mut primary_up: Option<bool> = None;
+        let mut primary_lat: Option<i64> = None;
+        let mut fallback_up: Option<bool> = None;
+        let mut fallback_lat: Option<i64> = None;
+
+        for ep in &tel.endpoints {
+            let probe_for_slot = match ep.label.as_str() {
+                "primary" => input.rpc_probe.primary,
+                "fallback_1" => input.rpc_probe.fallback,
+                "fallback_2" => input.rpc_probe.fallback2,
+                _ => None,
+            };
+            let up = ep.up.or_else(|| probe_for_slot.map(|(u, _)| u));
+            let latency_ms = ep
+                .latency_ms
+                .or_else(|| probe_for_slot.and_then(|(_, ms)| ms));
+
+            if ep.label == "primary" {
+                primary_up = up;
+                primary_lat = latency_ms;
+            } else if ep.label == "fallback_1" {
+                fallback_up = up;
+                fallback_lat = latency_ms;
+            }
+
+            endpoints_json.push(json!({
+                "label": ep.label,
+                "host": ep.host,
+                "active": ep.active,
+                "up": up,
+                "latencyMs": latency_ms,
+                "lastOkAtMs": ep.last_ok_at_ms,
+                "consecutiveFailures": ep.consecutive_failures,
+            }));
+        }
+
+        if primary_up.is_none() {
+            primary_up = input.rpc_probe.primary.map(|(u, _)| u);
+            primary_lat = input.rpc_probe.primary.and_then(|(_, ms)| ms);
+        }
+        if fallback_up.is_none() {
+            fallback_up = input.rpc_probe.fallback.map(|(u, _)| u);
+            fallback_lat = input.rpc_probe.fallback.and_then(|(_, ms)| ms);
+        }
+
+        json!({
+            "activeEndpoint": tel.active_endpoint,
+            "activeHost": tel.active_host,
+            "endpoints": endpoints_json,
+            "primaryUp": primary_up,
+            "primaryLatencyMs": primary_lat,
+            "fallbackUp": fallback_up,
+            "fallbackLatencyMs": fallback_lat,
+            "lastOkAtMs": tel.last_ok_at_ms.or(input.rpc_last_ok_at_ms),
+            "note": "FailoverChainReader đa điểm nối (chuyển mạch giữa đường khi timeout/429/5xx, ẩn API key)"
+        })
+    } else {
+        json!({
+            "activeEndpoint": "offline",
+            "activeHost": Value::Null,
+            "endpoints": [],
             "primaryUp": input.rpc_probe.primary.map(|(up, _)| json!(up)).unwrap_or(Value::Null),
             "primaryLatencyMs": input.rpc_probe.primary.and_then(|(_, ms)| ms).map(|ms| json!(ms)).unwrap_or(Value::Null),
             "fallbackUp": input.rpc_probe.fallback.map(|(up, _)| json!(up)).unwrap_or(Value::Null),
             "fallbackLatencyMs": input.rpc_probe.fallback.and_then(|(_, ms)| ms).map(|ms| json!(ms)).unwrap_or(Value::Null),
             "lastOkAtMs": input.rpc_last_ok_at_ms,
-            "note": "probe eth_chainId ĐO TRỰC TIẾP trong tiến trình dashboard mỗi lần dựng /api/status (không phải failover giữa-đường của nhân bot — vẫn còn nợ)"
-        },
-        "egressViolations": Value::Null
-    });
-    let _ = Map::<String, Value>::new();
-    (indicators, notes)
+            "note": "chế độ offline hoặc probe trực tiếp eth_chainId (chưa có FailoverChainReader)"
+        })
+    }
 }
 
 #[cfg(test)]
@@ -315,6 +403,7 @@ mod tests {
             started_at_ms: 900_000,
             rpc_last_ok_at_ms: None,
             rpc_probe: RpcProbe::default(),
+            failover_telemetry: None,
         }
     }
 
@@ -418,6 +507,7 @@ mod tests {
         probed.rpc_probe = RpcProbe {
             primary: Some((true, Some(123))),
             fallback: Some((false, Some(2_000))),
+            fallback2: None,
         };
         let (value, _) = read_host_indicators(&probed);
         assert_eq!(value["rpc"]["primaryUp"], Value::Bool(true));

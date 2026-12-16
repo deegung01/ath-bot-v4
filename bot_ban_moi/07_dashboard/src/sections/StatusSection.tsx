@@ -7,10 +7,10 @@
 
 import type { ReactNode } from 'react';
 
-import { Btn, Notes, Row, Section } from '../components/ui';
-import { codesText, duration, int, mergeNotes, num, str, usd, utc, value, word, type Value } from '../format';
+import { Btn, Notes, Pill, Row, Section } from '../components/ui';
+import { codesText, duration, int, mergeNotes, num, safeRpcHost, str, usd, utc, value, word, type Value } from '../format';
 import type { Poll } from '../poll';
-import type { DashboardStatus } from '../types';
+import type { DashboardStatus, RpcEndpointStatus } from '../types';
 
 /** MODE: `LIVE` là trạng thái NGUY HIỂM (tiền thật) ⇒ cảnh báo; `PAPER`/`DRY` là trạng thái an toàn. */
 function modeValue(mode: string): Value {
@@ -31,9 +31,40 @@ function bytes(v: number | null | undefined, reason: string): Value {
   return value(`${v.toLocaleString('en-US')} B`, 'none', null, `byte chính xác: ${v}`);
 }
 
+function rpcActiveValue(rpc: DashboardStatus['host']['rpc'], endpoints: readonly RpcEndpointStatus[]): Value {
+  const active =
+    rpc.activeEndpoint ??
+    (rpc.primaryUp === true
+      ? 'primary'
+      : rpc.fallbackUp === true
+        ? 'fallback_1'
+        : rpc.primaryUp === false && rpc.fallbackUp === false
+          ? 'offline'
+          : null);
+  if (active === null || active === '') {
+    return value('—', 'none', rpc.note ?? 'chưa xác định endpoint RPC đang chạy');
+  }
+  const matched = endpoints.find((e) => e.active || e.label === active);
+  const latMs =
+    matched?.latencyMs ??
+    (active === 'primary' ? rpc.primaryLatencyMs : active.startsWith('fallback') ? rpc.fallbackLatencyMs : null);
+  const latStr = latMs !== null && latMs !== undefined && Number.isFinite(latMs) ? ` · ${Math.round(latMs)} ms` : '';
+  const tone = active === 'offline' ? 'bad' : active === 'primary' ? 'good' : 'warn';
+  return value(`${active}${latStr}`, tone, null, matched ? safeRpcHost(matched.host) : null);
+}
+
+function fmtRpcSide(up: boolean | null, latMs: number | null | undefined): string {
+  const status = up === null ? '—' : up ? 'UP' : 'DOWN';
+  if (latMs !== null && latMs !== undefined && Number.isFinite(latMs)) {
+    return `${status} (${Math.round(latMs)} ms)`;
+  }
+  return status;
+}
+
 export function StatusSection({ poll, nowMs }: { readonly poll: Poll<DashboardStatus>; readonly nowMs: number }): ReactNode {
   const s = poll.data;
   const notes = mergeNotes([s?.notes]);
+  const rpcEndpoints = s?.host.rpc.endpoints ?? [];
   return (
     <Section
       id="status"
@@ -121,16 +152,45 @@ export function StatusSection({ poll, nowMs }: { readonly poll: Poll<DashboardSt
             <Row k="BACKUP — lần OK gần nhất" v={utc(s.host.backup.lastOkAtMs, 'chưa có backup nào được ghi nhận')} />
             <Row k="BACKUP — kích thước" v={bytes(s.host.backup.lastSizeBytes, 'chưa có kích thước backup')} />
             <Row k="BACKUP — kỳ tới" v={utc(s.host.backup.nextDueAtMs, 'chưa tính được kỳ backup tới')} />
+            <Row k="RPC — endpoint đang chạy" v={rpcActiveValue(s.host.rpc, rpcEndpoints)} hint="endpoint RPC đang phục vụ (multi-RPC failover)" />
             <Row
               k="RPC — primary / fallback"
               v={value(
-                `${s.host.rpc.primaryUp === null ? '—' : s.host.rpc.primaryUp ? 'UP' : 'DOWN'} / ${s.host.rpc.fallbackUp === null ? '—' : s.host.rpc.fallbackUp ? 'UP' : 'DOWN'}`,
-                s.host.rpc.primaryUp === null ? 'none' : s.host.rpc.primaryUp ? 'good' : 'bad'
+                `${fmtRpcSide(s.host.rpc.primaryUp, s.host.rpc.primaryLatencyMs)} / ${fmtRpcSide(s.host.rpc.fallbackUp, s.host.rpc.fallbackLatencyMs)}`,
+                s.host.rpc.primaryUp === null ? 'none' : s.host.rpc.primaryUp ? 'good' : s.host.rpc.fallbackUp ? 'warn' : 'bad'
               )}
             />
             <Row k="RPC — lần OK gần nhất" v={utc(s.host.rpc.lastOkAtMs, 'chưa có lần gọi RPC nào thành công')} />
             <Row k="EGRESS vi phạm (phải = 0)" v={int(s.host.egressViolations, 'chưa đọc được bộ đếm egress', '')} />
           </div>
+
+          {rpcEndpoints.length > 0 ? (
+            <div className="rpc-ep-list" aria-label="Danh sách RPC failover endpoints">
+              {rpcEndpoints.map((ep) => (
+                <div className="rpc-ep-row" key={ep.label} data-active={ep.active ? 'true' : 'false'}>
+                  <div className="flex items-center justify-between gap-2 min-w-0">
+                    <span className="mono text-xs font-semibold text-[var(--text-primary)] truncate">
+                      {ep.label} · {safeRpcHost(ep.host)}
+                    </span>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {ep.active ? <Pill tone="ok">ACTIVE</Pill> : null}
+                      <Pill tone={ep.up === null ? 'default' : ep.up ? 'ok' : 'bad'}>
+                        {ep.up === null ? '—' : ep.up ? 'UP' : 'DOWN'}
+                      </Pill>
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 text-xs text-[var(--text-secondary)] mono">
+                    <span>
+                      {ep.latencyMs !== null && Number.isFinite(ep.latencyMs) ? `${Math.round(ep.latencyMs)} ms` : '—'}
+                      {' · '}
+                      {ep.consecutiveFailures > 0 ? `lỗi ×${ep.consecutiveFailures}` : '0 lỗi'}
+                    </span>
+                    <span>OK: {utc(ep.lastOkAtMs, '—').text}</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : null}
 
           <h3>Nguồn của từng nhóm số (API tự khai)</h3>
           <div className="sources">

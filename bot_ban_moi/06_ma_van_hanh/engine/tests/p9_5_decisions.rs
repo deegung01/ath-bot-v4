@@ -17,7 +17,7 @@ use std::sync::OnceLock;
 /// Fixture nến thật (OKX ETH-USDT 1m, 899 nến đã đóng) — cùng file mà probe TS đọc.
 const FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../build/p9/fixtures/candles_p9_5.json"
+    "/../../build/p9/fixtures/candles_p9_5.json"
 );
 
 /// sha256 của fixture (md5 `7f86af6971f9f751bc29fdffa6acf0ce`; xem notes_P9-5 §1).

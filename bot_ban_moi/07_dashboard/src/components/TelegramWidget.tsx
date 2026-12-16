@@ -24,15 +24,15 @@ function TelegramPlaneIcon(): ReactNode {
     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" className="flex-none">
       <path
         d="M22 2L11 13"
-        stroke="#00D2FF"
+        stroke="var(--color-accent)"
         strokeWidth="2"
         strokeLinecap="round"
         strokeLinejoin="round"
       />
       <path
         d="M22 2L15 22L11 13L2 9L22 2Z"
-        fill="rgba(0, 210, 255, 0.2)"
-        stroke="#00D2FF"
+        fill="var(--accent-subtle)"
+        stroke="var(--color-accent)"
         strokeWidth="2"
         strokeLinecap="round"
         strokeLinejoin="round"
@@ -67,12 +67,12 @@ export function TelegramWidget({ token, nowMs }: TelegramWidgetProps): ReactNode
 
   // Sắc thái chấm trạng thái
   const dotColor = !isEnabled
-    ? '#64748B'
+    ? 'var(--color-text-dim)'
     : hasError
-      ? '#FF3366'
+      ? 'var(--color-trading-red)'
       : isActive
-        ? '#00E676'
-        : '#F59E0B';
+        ? 'var(--color-trading-green)'
+        : 'var(--color-warning-amber)';
 
   const tooltip = !isEnabled
     ? 'Telegram 2-way Bot: Chưa kích hoạt trong .env (TELEGRAM_BOT_TOKEN)'
@@ -89,24 +89,21 @@ export function TelegramWidget({ token, nowMs }: TelegramWidgetProps): ReactNode
       onClick={() => poll.refresh()}
     >
       <span
-        className="w-2 h-2 rounded-full flex-none"
+        className="w-1.5 h-1.5 rounded-full flex-none"
         style={{
-          background: dotColor,
-          boxShadow: `0 0 8px ${dotColor}`,
-          animation: isEnabled && isActive ? 'radar-pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite' : undefined
+          background: dotColor
         }}
       />
       <TelegramPlaneIcon />
-      <span className="font-semibold text-white tracking-tight">{username}</span>
+      <span className="font-semibold text-[var(--color-text-primary)] tracking-tight">{username}</span>
       {lastCmd ? (
         <span
-          className="text-[11px] px-1.5 py-0.5 rounded font-mono"
-          style={{ background: 'rgba(0, 210, 255, 0.15)', color: '#00D2FF' }}
+          className="text-xs px-1.5 py-0.5 rounded font-mono bg-[var(--color-bg-subtle)] text-[var(--color-accent)] border border-[var(--color-border-subtle)]"
         >
           {lastCmd} {timeAgoText ? `(${timeAgoText})` : ''}
         </span>
       ) : (
-        <span className="text-[11px] text-[#94A3B8]">
+        <span className="text-xs text-[var(--color-text-dim)]">
           {isEnabled ? (isActive ? 'Sẵn sàng' : 'Chờ lệnh') : 'Tắt'}
         </span>
       )}

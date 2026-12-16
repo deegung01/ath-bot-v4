@@ -27,3 +27,13 @@ Every agent and sub-agent MUST consult this matrix before acting so each sub-tas
 ## 5. Verification, Testing & Git
 - **Completion Proof**: `verification-before-completion`, `verify-and-stop`, `test-driven-development`.
 - **Git & Docs**: `caveman-commit`, `documentation-and-adrs`.
+
+## Color Discipline & Visual Self-Evaluation Gate (Bắt buộc cho mọi task UI)
+1. **Operate Color Discipline (`impeccable/colorize.md` + `mode-operate.md`)**:
+   - Canvas trung tính chroma thấp, phân tầng bề mặt rõ ràng (`canvas` < `surface` < `elevated`) bằng viền 1px mảnh, tuyệt đối không dùng glow/neon trang trí hay trộn nền ánh navy với accent xanh lá/teal.
+   - Tối đa **1 màu nhấn (brand/action accent)** chỉ dành cho CTA chính, tab đang chọn và focus ring.
+   - Status pills/chips dùng nền trung tính + chấm trạng thái `6px`; màu semantic (`success`, `error`, `warning`) chỉ dùng khi có trạng thái thật, không lạm dụng lên tiêu đề tĩnh hoặc thẻ số liệu.
+   - Khai báo màu tập trung qua CSS variables (`:root`), cấm hardcode hex trong React components; kiểm tra tương phản tối thiểu WCAG AA (`4.5:1` cho body text).
+2. **Mandatory Visual Self-Evaluation Gate**:
+   - Trước khi báo hoàn thành, bắt buộc chụp Playwright (desktop + mobile) và đọc trực tiếp ảnh bằng `read_file`.
+   - Tự chấm điểm công tâm theo `impeccable/reference/critique-rubric.md` (phân tích rõ điểm mạnh/điểm còn yếu của phối màu, bố cục, tương phản) thay vì chỉ báo "đã đẹp".

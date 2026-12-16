@@ -11,12 +11,13 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Serialize};
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
-use tao::event_loop::{ControlFlow, EventLoopBuilder};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::window::WindowBuilder;
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use wry::{WebView, WebViewBuilder};
 
+use crate::connectivity::{run_connectivity_tests, TestConnectivityInput};
 use crate::envfile::EnvFile;
 use crate::keys::derive_address;
 use crate::paths::ProjectPaths;
@@ -30,6 +31,7 @@ use crate::settings::{
 enum UserEvent {
     PollTick,
     IpcMessage(String),
+    ConnectivityResult(String),
 }
 
 #[derive(Debug, Deserialize)]
@@ -40,6 +42,7 @@ enum IpcCommand {
     StopBot,
     RestartBot,
     OpenDashboard,
+    CopyToken,
     LoadSettings,
     GenToken,
     DeriveAddress {
@@ -49,6 +52,7 @@ enum IpcCommand {
     },
     SaveSettings(SaveSettingsInput),
     ClearPrivateKey,
+    TestConnectivity(TestConnectivityInput),
 }
 
 #[derive(Serialize)]
@@ -140,14 +144,25 @@ pub fn run_app() {
                 push_state(&state, &webview, false);
             }
             Event::UserEvent(UserEvent::IpcMessage(raw)) => {
-                handle_ipc(&raw, &state, &webview);
+                handle_ipc(&raw, &state, &webview, &proxy);
+            }
+            Event::UserEvent(UserEvent::ConnectivityResult(json)) => {
+                let _ = webview.evaluate_script(&format!(
+                    "window.__ATH_ON_CONNECTIVITY_TEST__({});",
+                    json
+                ));
             }
             _ => {}
         }
     });
 }
 
-fn handle_ipc(raw: &str, state: &Arc<Mutex<AppState>>, webview: &WebView) {
+fn handle_ipc(
+    raw: &str,
+    state: &Arc<Mutex<AppState>>,
+    webview: &WebView,
+    proxy: &EventLoopProxy<UserEvent>,
+) {
     let cmd: IpcCommand = match serde_json::from_str(raw) {
         Ok(c) => c,
         Err(e) => {
@@ -185,6 +200,13 @@ fn handle_ipc(raw: &str, state: &Arc<Mutex<AppState>>, webview: &WebView) {
         IpcCommand::OpenDashboard => {
             if let Ok(st) = state.lock() {
                 open_dashboard(&st);
+            }
+        }
+        IpcCommand::CopyToken => {
+            let env_path = state.lock().unwrap().paths.env_path.clone();
+            let dto = load_settings_dto(&env_path);
+            if let Ok(json) = serde_json::to_string(&dto.token) {
+                let _ = webview.evaluate_script(&format!("window.__ATH_ON_COPY_TOKEN__({});", json));
             }
         }
         IpcCommand::LoadSettings => {
@@ -242,6 +264,20 @@ fn handle_ipc(raw: &str, state: &Arc<Mutex<AppState>>, webview: &WebView) {
             };
             let _ = webview.evaluate_script(&format!("window.__ATH_ON_SAVE_RESULT__({});", resp));
             push_state(state, webview, true);
+        }
+        IpcCommand::TestConnectivity(input) => {
+            let env_path = state.lock().unwrap().paths.env_path.clone();
+            let state_bg = Arc::clone(state);
+            let proxy_bg = proxy.clone();
+            thread::spawn(move || {
+                let report = run_connectivity_tests(&env_path, &input);
+                if let Ok(st) = state_bg.lock() {
+                    st.process.add_log(&format!("[Vỏ] {}", report.summary));
+                }
+                if let Ok(json) = serde_json::to_string(&report) {
+                    let _ = proxy_bg.send_event(UserEvent::ConnectivityResult(json));
+                }
+            });
         }
     }
 }

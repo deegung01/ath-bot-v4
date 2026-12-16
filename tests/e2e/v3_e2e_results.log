@@ -1,0 +1,151 @@
+==============================================================================
+ATH BOT V3 5-PILLAR E2E VERIFICATION LOG
+Execution Date UTC: 2026-12-02 16:53:00
+Options: Tier=all SkipPlaywright=False SkipBinaryCheck=False
+==============================================================================
+
+------------------------------------------------------------------------------
+START: V3 Tier 1: 5-Pillar Feature Coverage (v3_tier1_pillars.ps1)
+------------------------------------------------------------------------------
+==========================================================
+ V3 TIER 1: 5-PILLAR FEATURE COVERAGE (25 TESTS)
+==========================================================
+
+=== [SUITE] R1: Autonomous V3 24/7 Worker & Dual Storage ===
+  [PASS] T1-R1-1: Worker auto-migrates argx.db with v3_state, trades, equity, events, cycles
+  [PASS] T1-R1-2: Worker evaluates UptrendBuy in PAPER mode without PRIVATE_KEY (BUY row, broadcasts=0)
+  [PASS] T1-R1-3: Worker evaluates rally + TRAILING_STOP EXIT with fee, gas, net PnL & equity snapshot
+  [PASS] T1-R1-4: Worker atomically writes paper-summary.json and updates /api/ledger
+  [PASS] T1-R1-5: Dual storage mirrors v3_state, trades, and bot_events to Supabase REST
+
+=== [SUITE] R2: Mid-Flight Multi-RPC Auto-Failover ===
+  [PASS] T1-R2-1: ARB_RPC_PRIMARY -> FALLBACK_1 -> FALLBACK_2 wiring exposes activeEndpoint='primary' and 3 endpoints
+  [PASS] T1-R2-2: /api/status exposes numeric latencyMs >= 0 and up=true per healthy endpoint
+  [PASS] T1-R2-3: Mid-flight failover on HTTP 429 from primary switches to fallback_1
+  [PASS] T1-R2-4: Mid-flight failover on HTTP 503 from fallback_1 switches to fallback_2
+  [PASS] T1-R2-5: Restoring primary to 200 recovers activeEndpoint back to primary after cooldown
+
+=== [SUITE] R3: 2-Way Telegram Command & Push Alert Center ===
+  [PASS] T1-R3-5: Worker sends automatic Telegram push alerts for BUY and TRAILING_STOP
+  [PASS] T1-R3-1: Authorized /v3 command replies with live V3 state and armor summary
+  [PASS] T1-R3-2: Authorized /pnl command replies with realized PnL & win/loss stats
+  [PASS] T1-R3-3: Authorized /halt creates HALT file and /api/status reports halted=true
+  [PASS] T1-R3-4: Authorized /resume deletes HALT file and /api/status reports halted=false
+
+=== [SUITE] R4: Historical Backtest API, Equity Curve & Chart Overlays ===
+  [PASS] T1-R4-1: GET /api/v3/backtest with Bearer token returns 200 OK & V3/1H metadata
+  [PASS] T1-R4-2: Backtest summary exposes Win Rate %, Max DD %, Profit Factor & Buy&Hold metrics
+  [PASS] T1-R4-3: Backtest equityCurve points include time, close, ema168, ema480, v3EquityUsd, buyHoldEquityUsd
+  [PASS] T1-R4-4: Backtest trades[] log entries expose entry/exit, fee, gas, netPnlUsd & TRAILING_STOP reason
+  [PASS] T1-R4-5: Playwright renders Overview EMA168/480 overlays & Backtest tab with 0 errors
+
+=== [SUITE] R5: Desktop Launcher Contract, CI/CD & Clean dist/ Sync ===
+  [PASS] T1-R5-1: launcher/src/ui.html preserves all 47 original DOM IDs
+  [PASS] T1-R5-2: launcher/src/ui.html preserves 10 original sendIpc commands and 5 callbacks
+  [PASS] T1-R5-3: Launcher ui.html & settings.rs include V3/Cloud/Multi-RPC inputs & 1-click connectivity test
+  [PASS] T1-R5-4: .github/workflows/ci.yml exists and covers v3_engine, api, launcher, and 07_dashboard
+  [PASS] T1-R5-5: Clean dist/ mirror parity across 07_dashboard, api/dashboard, dashboard, and release/ATH-Bot
+
+V3 Tier 1 Complete: Total: 25, Passed: 25, Failed: 0, Skipped: 0
+
+END: V3 Tier 1: 5-Pillar Feature Coverage - Status: PASSED, Passed: 25, Failed: 0, Skipped: 0, Time: 32.32s
+
+------------------------------------------------------------------------------
+START: V3 Tier 2: Boundary & Corner Cases (v3_tier2_boundaries.ps1)
+------------------------------------------------------------------------------
+==========================================================
+ V3 TIER 2: BOUNDARY & CORNER CASES (25 TESTS)
+==========================================================
+
+=== [SUITE] R1 Boundaries: Idempotency, Degraded Storage, Halt & Vol Shock ===
+  [PASS] T2-R1-1: hour_index idempotency prevents duplicate BUY on repeat ticks
+  [PASS] T2-R1-2: Supabase HTTP 503 keeps /api/status 200 OK and local persistence healthy
+  [PASS] T2-R1-3: Missing/unmigrated DB safe read on /api/v3/signal & /api/status returns 200 without 500
+  [PASS] T2-R1-4: Kill switch HALT blocks worker from opening trades on UptrendBuy bars
+  [PASS] T2-R1-5: >4% 1H vol shock locks worker 24h with zero trades
+
+=== [SUITE] R2 Boundaries: Offline Mode, Non-Revert Failover, All-Down, Redaction & Dedup ===
+  [PASS] T2-R2-1: Empty ARB_RPC_PRIMARY and RPC_URL_PRIMARY preserves offline mode
+  [PASS] T2-R2-2: EVM execution reverted on eth_call does NOT fail over to fallback_1
+  [PASS] T2-R2-3: All 3 RPC endpoints 503 returns 200 degraded status without panic
+  [PASS] T2-R2-4: RPC path & query secrets redacted from /api/status, /api/v3/signal, and logs
+  [PASS] T2-R2-5: Duplicate RPC URLs across PRIMARY and FALLBACK_1 deduplicated cleanly
+
+=== [SUITE] R3 Boundaries: Chat ID Lock, KILL_SWITCH Env Lock, Unknown Cmd, Markdown Safety & Disabled Token ===
+  [PASS] T2-R3-1: Unauthorized chat_id /halt is strictly ignored (0 replies, 0 HALT writes)
+  [PASS] T2-R3-3: Unknown/malformed Telegram command returns graceful help reply without panic
+  [PASS] T2-R3-4: Special Markdown chars (_, *, `, [) do not trigger Telegram 400 parse failure
+  [PASS] T2-R3-2: /resume keeps halted=true when KILL_SWITCH=true in .env
+  [PASS] T2-R3-5: Empty TELEGRAM_BOT_TOKEN disables Telegram poller cleanly
+
+=== [SUITE] R4 Boundaries: Backtest Auth, <505 Warmup, Bars Clamping, Zero CDNs & Responsive Layout ===
+  [PASS] T2-R4-1: GET /api/v3/backtest enforces Bearer auth (401 without header or with ?token=)
+  [PASS] T2-R4-2: <505 candles returns warmupReady=false, trades=[], Buy&Hold baseline & explicit note
+  [PASS] T2-R4-3: ?bars=10, ?bars=9999, and ?bars=invalid return 200 safely clamped
+  [PASS] T2-R4-4: Zero external CDNs in built dashboard dist/, launcher ui.html, and local /vendor/ lwc exists
+  [PASS] T2-R4-5: Playwright desktop (1280px) & mobile (390px) zero overflow, 0 console errors & 0 external requests
+
+=== [SUITE] R5 & R6 Boundaries: Secret Masking, Zero .bat/.cmd, ZIP Hygiene & Fail-Closed Launcher ===
+  [PASS] T2-R5-1: PRIVATE_KEY permanently masked as password with zero reveal toggle
+  [PASS] T2-R5-2: SUPABASE_SERVICE_ROLE_KEY and TELEGRAM_BOT_TOKEN masked via bullet sentinel
+  [PASS] T2-R5-3: Strictly zero .bat or .cmd files in repo source, release/ATH-Bot/, and ZIP
+  [PASS] T2-R5-4: Release ZIP cleanliness (zero .env.bak.*, zero WebView2 cache, size < 15 MB)
+  [PASS] T2-R5-5: Default PAPER safety in .env.example & fail-closed address derivation contract
+
+V3 Tier 2 Complete: Total: 25, Passed: 25, Failed: 0, Skipped: 0
+
+END: V3 Tier 2: Boundary & Corner Cases - Status: PASSED, Passed: 25, Failed: 0, Skipped: 0, Time: 73.84s
+
+------------------------------------------------------------------------------
+START: V3 Tier 3: Cross-Feature Combinations (v3_tier3_cross.ps1)
+------------------------------------------------------------------------------
+==========================================================
+ V3 TIER 3: CROSS-FEATURE COMBINATIONS (6 TESTS)
+==========================================================
+
+=== [SUITE] Cross-Feature Combinations (CF-V3-1..6) ===
+  [PASS] CF-V3-1 (R1+R3): Worker BUY -> Telegram alert -> /halt blocks next bar -> /resume
+  [PASS] CF-V3-2 (R1+R2): Primary RPC fails (429) mid-run -> worker & /api/status continue via fallback_1
+  [PASS] CF-V3-3 (R1+R4): Worker persisted V3State reflected consistently in /api/v3/signal & /api/status
+  [PASS] CF-V3-4 (R2+R4): Playwright Dashboard Telemetry renders active RPC endpoint & ms without secret leak
+  [PASS] CF-V3-5 (R3+R4): Telegram /halt reflected immediately in Playwright Dashboard
+  [PASS] CF-V3-6 (R5+R4/R6): All 4 dist/ mirrors preserve Tier 1 security & network UI strings with single-hash assets
+
+V3 Tier 3 Complete: Total: 6, Passed: 6, Failed: 0, Skipped: 0
+
+END: V3 Tier 3: Cross-Feature Combinations - Status: PASSED, Passed: 6, Failed: 0, Skipped: 0, Time: 34.44s
+
+------------------------------------------------------------------------------
+START: V3 Tier 4: Real-World Scenarios (v3_tier4_scenarios.ps1)
+------------------------------------------------------------------------------
+==========================================================
+ V3 TIER 4: REAL-WORLD APPLICATION SCENARIOS (5 SCENARIOS)
+==========================================================
+
+=== [SUITE] Real-World Scenarios (SC-V3-1..5) ===
+  [PASS] SC-V3-1 (R1): 24/7 autonomous paper loop across BUY -> Trailing Wave -> SQLite, paper-summary.json & Supabase
+  [PASS] SC-V3-2 (R2): Multi-RPC chaos drill (Primary 429 -> Fallback_1 503 -> Fallback_2 200 -> Primary recovers)
+  [PASS] SC-V3-3 (R3): Remote operator incident loop (/v3 -> /pnl -> 2x Hard SL 72h breaker alert -> /halt -> /resume)
+  [PASS] SC-V3-4 (R4): Analyst Playwright session on release dist/ verifies EMA168/480, Backtest & responsive layout
+  [PASS] SC-V3-5 (R5/R6): Operator pre-flight check (Launcher Playwright, CI workflow & release packaging)
+
+V3 Tier 4 Complete: Total: 5, Passed: 5, Failed: 0, Skipped: 0
+
+END: V3 Tier 4: Real-World Scenarios - Status: PASSED, Passed: 5, Failed: 0, Skipped: 0, Time: 31.62s
+
+==============================================================================
+V3 E2E SUITE EXECUTION SUMMARY
+==============================================================================
+
+TierName                              Status Passed Failed Skipped DurationS
+--------                              ------ ------ ------ ------- ---------
+V3 Tier 1: 5-Pillar Feature Coverage  PASSED     25      0       0     32.32
+V3 Tier 2: Boundary & Corner Cases    PASSED     25      0       0     73.84
+V3 Tier 3: Cross-Feature Combinations PASSED      6      0       0     34.44
+V3 Tier 4: Real-World Scenarios       PASSED      5      0       0     31.62
+
+
+
+Overall Metrics: Total Passed: 61 | Total Failed: 0 | Total Skipped: 0 | Execution Time: 172.22s
+Completion Time UTC: 2026-12-02 16:55:53
+>>> VERDICT: V3 E2E TIERS PASSED <<<

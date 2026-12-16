@@ -1,0 +1,66 @@
+==========================================================
+ V4 TIER 2: BOUNDARY & CORNER CASES (55 TESTS | Mode=Live)
+==========================================================
+
+=== [SUITE] F1 Boundaries: Quant Features, Volatility & Regime ===
+  [PASS] T2-F1-1: < 505 candles returns warmupReady=false and safe HOLD without 500 or NaN
+  [FAIL] T2-F1-2: Unknown/invalid ?pair=INVALID-PAIR returns structured 400/422 without 500
+         Error: Assertion Failed: Expected $true but was $false. Invalid pair must return 400/422, got 200
+  [PASS] T2-F1-3: Zero-volume candle bars produce finite vRatio and yzVol (no NaN/Infinity)
+  [PASS] T2-F1-4: Extreme pVol505 > 0.78 or chop24 < 52 blocks RANGE_MR entry
+  [PASS] T2-F1-5: Offensive regime dwell < 4 bars resists flip-flop while defensive shock overrides in 1 bar
+
+=== [SUITE] F2 Boundaries: Continuous Sizing, Adaptive Stops & Strategy Gating ===
+  [PASS] T2-F2-1: Drawdown > 10% decays ddHeatMult smoothly WITHOUT resetting peakEquityUsd downward
+  [FAIL] T2-F2-2: hardSlBps clamps strictly within [220, 480] under ultra-low and ultra-high volatility
+         Error: Assertion Failed: Expected $true but was $false. hardSlBps (0) must clamp within [220,480]
+  [PASS] T2-F2-3: Expected edge below requiredTargetBps blocks entry (action != BUY)
+  [PASS] T2-F2-4: V4_KELLY_FRACTION boundary (0.0 vs > 1.0) handled cleanly via runtime config
+  [PASS] T2-F2-5: Duplicate/same-hour tick does not duplicate entry or mutate sizing state twice
+
+=== [SUITE] F3 Boundaries: Backtester & WFO Engine ===
+  [PASS] T2-F3-1: POST /api/v4/backtest with bars=99 and bars=17521 returns 400/422 cleanly without 500
+  [PASS] T2-F3-2: POST /api/v4/backtest with < 505 bars (bars=300) produces 0 trades and intact initial equity
+  [PASS] T2-F3-3: Concurrent POST /api/v4/wfo while RUNNING returns 409 { error: wfo_already_running, activeJobId }
+  [PASS] T2-F3-4: GET /api/v4/wfo/nonexistent-job-id returns 404 cleanly
+  [FAIL] T2-F3-5: Insufficient bars for WFO (< 2928) returns graceful 400/422 or FAILED job without crash
+         Error: Assertion Failed: Expected $true but was $false. Insufficient bars WFO must return 400/422, got 202
+
+=== [SUITE] F4 Boundaries: SQLite Schema v4 & Cloud Fault Tolerance ===
+  [PASS] T2-F4-1: candles_cache enforces 20,000 bar cap without unbounded growth
+  [PASS] T2-F4-2: idx_orders_active_per_pair enforces single active order per pair while allowing second pair
+  [PASS] T2-F4-3: Invalid JSON or out-of-range fields in POST /api/config/runtime return 400/422 without corrupting config
+  [PASS] T2-F4-4: Supabase 503 keeps local API 200 OK and state intact
+  [PASS] T2-F4-5: Fresh/empty data directory initializes cleanly without 500 on /api/v4/signal or /api/status
+
+=== [SUITE] F5 Boundaries: Worker, Order FSM & RecoveryGate ===
+  [PASS] T2-F5-1: Failed LIVE swap never sets active=true and records FAILED order FSM row
+  [PASS] T2-F5-2: RecoveryGate resolves stale BROADCAST/CONFIRMING/UNKNOWN order without duplicate order
+  [PASS] T2-F5-3: paper-summary caps cycle history cleanly at 100 rows across > 100 cycles
+  [PASS] T2-F5-4: HALT blocks worker from executing BUY or EXIT on qualifying signal bars
+  [PASS] T2-F5-5: POST /api/paper/reset is idempotent when called twice consecutively
+
+=== [SUITE] F6 Boundaries: Arbitrum RPC & Execution Hardening ===
+  [PASS] T2-F6-1: Empty Arbitrum RPC env keeps activeEndpoint=offline cleanly
+  [PASS] T2-F6-2: EVM execution reverted on eth_call does NOT fail over to fallback_1
+  [FAIL] T2-F6-3: All 3 Arbitrum RPC endpoints returning 503 keeps /api/status 200 OK degraded without panic
+         Error: Assertion Failed: Expected <True> but got <False>. degraded must be true
+  [FAIL] T2-F6-4: Duplicate RPC URLs across PRIMARY and FALLBACK_1 deduplicate cleanly
+         Error: Assertion Failed: Expected <2> but got <0>. Duplicate RPC URL must deduplicate to 2 endpoints
+  [FAIL] T2-F6-5: Non-zero amount_out_minimum invariant holds in /api/market and /api/orders
+         Error: Assertion Failed: Expected $true but was $false. amountOutMinimum must be > 0
+
+=== [SUITE] F7 Boundaries: Solana Mainnet Hardening ===
+  [PASS] T2-F7-1: Solana Base58 validation rejects 0/O/I/l chars, wrong length, and 0x EVM addresses
+  [FAIL] T2-F7-2: Solana lastValidBlockHeight expiry classifies expired tx as EXPIRED
+         Error: Assertion Failed: Expected $true but was $false. Order FSM must include EXPIRED state for lastValidBlockHeight expiry
+  [PASS] T2-F7-3: Solana RPC primary 429/503 fails over to fallback without eth_usd fallback
+  [FAIL] T2-F7-4: SOLANA_JITO_ENABLED=false skips Jito while true updates config & swap metadata
+         Error: Assertion Failed: Expected <True> but got <>. Swap metadata reflects jitoEnabled=true
+  [PASS] T2-F7-5: Unconfigured/offline Solana RPC reports gasReady=false (never fake Some(true))
+
+=== [SUITE] F8 Boundaries: Auth, Host Binding, Secret Redaction & Telegram Security ===
+  [PASS] T2-F8-1: Missing Authorization header and ?token= query param both return 401 on /api/** routes
+2026-12-16T11:44:24.063264Z  WARN Solana RPC chưa sẵn sàng — dashboard vẫn mở (fail-open) note=solana_unavailable: .env không khai SOLANA_RPC_PRIMARY / SOLANA_RPC_URL
+2026-12-16T11:44:24.064983Z  INFO api đã mở cổng — CHỈ loopback, token cho mọi route /api/** host="127.0.0.1" port=8787 mode="PAPER" engine_version="0.1.0" dist=C:\Users\Admin\Documents\local bot trade\release\ATH-Bot\dashboard/dist
+ATH_API_OK http://127.0.0.1:8787 mode=PAPER loopback_only=true

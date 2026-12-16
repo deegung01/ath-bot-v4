@@ -67,35 +67,37 @@ export function PricesSection({ market }: { readonly market: Poll<MarketPayload>
           />
 
           <h3>Giá TỪNG nguồn</h3>
-          <table>
-            <caption>giá riêng của từng nguồn + tuổi của chính mốc đó (mọi con số đều có thời điểm)</caption>
-            <thead>
-              <tr>
-                <th>nguồn</th>
-                <th className="n">giá</th>
-                <th className="n">tuổi (ms)</th>
-                <th>mốc đo (UTC)</th>
-              </tr>
-            </thead>
-            <tbody>
-              {prices.perSource.length === 0 ? (
+          <div className="vscroll">
+            <table>
+              <caption>giá riêng của từng nguồn + tuổi của chính mốc đó (mọi con số đều có thời điểm)</caption>
+              <thead>
                 <tr>
-                  <td colSpan={4} className="small">
-                    chưa nguồn nào trả giá trong lần đọc này (xem ghi chú bên dưới)
-                  </td>
+                  <th>nguồn</th>
+                  <th className="n">giá</th>
+                  <th className="n">tuổi (ms)</th>
+                  <th>mốc đo (UTC)</th>
                 </tr>
-              ) : (
-                prices.perSource.map((src) => (
-                  <tr key={src.source}>
-                    <td title={src.source}>{sourceLabel(src)}</td>
-                    <td className="n">{src.price.toFixed(6)}</td>
-                    <td className="n">{src.ageMs}</td>
-                    <td>{utc(src.tsMs, 'nguồn không kèm thời điểm').text}</td>
+              </thead>
+              <tbody>
+                {prices.perSource.length === 0 ? (
+                  <tr>
+                    <td colSpan={4} className="small">
+                      chưa nguồn nào trả giá trong lần đọc này (xem ghi chú bên dưới)
+                    </td>
                   </tr>
-                ))
-              )}
-            </tbody>
-          </table>
+                ) : (
+                  prices.perSource.map((src) => (
+                    <tr key={src.source}>
+                      <td title={src.source}>{sourceLabel(src)}</td>
+                      <td className="n">{src.price.toFixed(6)}</td>
+                      <td className="n">{src.ageMs}</td>
+                      <td>{utc(src.tsMs, 'nguồn không kèm thời điểm').text}</td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
 
           <Row k="lệch 2 nguồn (bps)" v={deviation.value} />
           <Row k="trần lệch 2 nguồn (capBps)" v={num(prices.capBps, { digits: 2, suffix: ' bps' })} />

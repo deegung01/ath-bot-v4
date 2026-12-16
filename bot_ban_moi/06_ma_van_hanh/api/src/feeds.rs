@@ -28,11 +28,9 @@ pub const KRAKEN_BASE: &str = "https://api.kraken.com";
 /// OKX trả tối đa **300** dòng mỗi lần gọi (đo ở oracle 2026-10-08: xin `limit=400` → nhận 300).
 pub const OKX_MAX_ROWS_PER_REQUEST: usize = 300;
 
-/// Số nến ĐÃ ĐÓNG tối thiểu mỗi khung (§100/§5148 — EMA200 warm-up). Ngưỡng để ĐƯỢC GIAO DỊCH.
-/// P9-4 chỉ HIỆN số nến đã có (`/api/candles`), chưa dùng ngưỡng này để chặn ⇒ khai `allow(dead_code)`
-/// thay vì xoá: đây là phần hợp đồng feed mà tầng chạy bot (P9-5) sẽ dùng.
+/// Số nến ĐÃ ĐÓNG tối thiểu mỗi khung (V3: 505 nến 1H để tính EMA480 + độ dốc 24h + nến hiện tại).
 #[allow(dead_code)]
-pub const MIN_HISTORY_BARS: usize = 400;
+pub const MIN_HISTORY_BARS: usize = 505;
 
 /// Một lần đọc ticker: `ts_ms` là **dấu thời gian của GIÁ** — OKX trả `ts` của SÀN (ms) ⇒ đó là tuổi
 /// quote THẬT (`bây giờ − ts_ms`); Kraken KHÔNG trả dấu thời gian ⇒ `ts_ms` = đồng hồ của MÁY NÀY lúc
@@ -64,6 +62,16 @@ pub fn timeframe_ms(tf: &str) -> Option<i64> {
         "4H" => Some(4 * 60 * 60_000),
         "1D" => Some(24 * 60 * 60_000),
         _ => None,
+    }
+}
+
+/// Chuẩn hoá tên cặp giao dịch: trả về `(canonical, okx_inst_id, kraken_pair)`.
+pub fn normalize_trading_pair(pair: &str) -> (&'static str, &'static str, &'static str) {
+    let norm = pair.trim().to_ascii_uppercase();
+    match norm.as_str() {
+        "BTC-USDT" | "BTCUSDT" | "XBT-USDT" | "XBTUSDT" => ("BTC-USDT", "BTC-USDT", "XBTUSDT"),
+        "SOL-USDT" | "SOLUSDT" => ("SOL-USDT", "SOL-USDT", "SOLUSDT"),
+        _ => ("ETH-USDT", "ETH-USDT", "ETHUSDT"),
     }
 }
 
@@ -270,6 +278,8 @@ pub struct ConsensusCandles {
 /// qua `spawn_blocking` (nơi blocking được phép), dựng-lười ở đây giữ đúng luật đó.
 pub struct Feeds {
     client: std::sync::OnceLock<Result<reqwest::blocking::Client, String>>,
+    okx_base_override: Option<String>,
+    kraken_base_override: Option<String>,
 }
 
 impl std::fmt::Debug for Feeds {
@@ -278,12 +288,58 @@ impl std::fmt::Debug for Feeds {
     }
 }
 
+fn resolve_feed_base(
+    override_val: Option<&str>,
+    env_key: &str,
+    default_base: &str,
+) -> String {
+    override_val
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::env::var(env_key)
+                .ok()
+                .map(|s| s.trim().trim_end_matches('/').to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| default_base.to_string())
+}
+
 impl Feeds {
     /// Dựng đối tượng `Feeds` (KHÔNG chạm mạng, KHÔNG dựng runtime — client dựng ở lần gọi đầu tiên).
+    #[allow(dead_code)]
     pub fn new() -> Result<Self, String> {
         Ok(Self {
             client: std::sync::OnceLock::new(),
+            okx_base_override: None,
+            kraken_base_override: None,
         })
+    }
+
+    /// Dựng `Feeds` từ map `.env` (ưu tiên `OKX_API_BASE` / `KRAKEN_API_BASE` trong `.env`, fallback `std::env`, mặc định URL sàn thật).
+    pub fn from_env_map(env: &std::collections::BTreeMap<String, String>) -> Result<Self, String> {
+        let pick = |k: &str| {
+            env.get(k)
+                .map(|s| s.trim().trim_end_matches('/').to_string())
+                .filter(|s| !s.is_empty())
+        };
+        Ok(Self {
+            client: std::sync::OnceLock::new(),
+            okx_base_override: pick("OKX_API_BASE"),
+            kraken_base_override: pick("KRAKEN_API_BASE"),
+        })
+    }
+
+    fn okx_base(&self) -> String {
+        resolve_feed_base(self.okx_base_override.as_deref(), "OKX_API_BASE", OKX_BASE)
+    }
+
+    fn kraken_base(&self) -> String {
+        resolve_feed_base(
+            self.kraken_base_override.as_deref(),
+            "KRAKEN_API_BASE",
+            KRAKEN_BASE,
+        )
     }
 
     /// Client dùng chung; lỗi dựng client được NHỚ lại và trả về nguyên văn cho mọi lần gọi sau.
@@ -317,7 +373,8 @@ impl Feeds {
 
     /// Mid-price OKX (spot `ETH-USDT`) từ bid/ask.
     pub fn okx_mid(&self, symbol: &str, now_ms: i64) -> Result<FeedTick, String> {
-        let url = format!("{OKX_BASE}/api/v5/market/ticker?instId={symbol}");
+        let base = self.okx_base();
+        let url = format!("{base}/api/v5/market/ticker?instId={symbol}");
         let body = self.get_json(&url)?;
         if body.get("code").and_then(Value::as_str) != Some("0") {
             return Err(format!(
@@ -351,7 +408,8 @@ impl Feeds {
 
     /// Mid-price Kraken (spot `ETHUSDT`) từ bid/ask.
     pub fn kraken_mid(&self, pair: &str, now_ms: i64) -> Result<FeedTick, String> {
-        let url = format!("{KRAKEN_BASE}/0/public/Ticker?pair={pair}");
+        let base = self.kraken_base();
+        let url = format!("{base}/0/public/Ticker?pair={pair}");
         let body = self.get_json(&url)?;
         let errors = body.get("error").and_then(Value::as_array);
         if let Some(errors) = errors {
@@ -388,18 +446,31 @@ impl Feeds {
     }
 
     /// Nến ĐÃ ĐÓNG từ OKX, phân trang (`/market/candles` rồi `/market/history-candles?after=`).
+    #[allow(dead_code)]
     pub fn okx_candles(&self, bar: &str, bars: usize) -> Result<Vec<Candle>, String> {
+        self.okx_candles_for_pair("ETH-USDT", bar, bars)
+    }
+
+    pub fn okx_candles_for_pair(
+        &self,
+        inst_id: &str,
+        bar: &str,
+        bars: usize,
+    ) -> Result<Vec<Candle>, String> {
+        let base = self.okx_base();
         let want = bars.max(1);
         let mut collected: Vec<Candle> = Vec::new();
         let mut path = format!(
-            "/api/v5/market/candles?instId=ETH-USDT&bar={bar}&limit={}",
+            "/api/v5/market/candles?instId={inst_id}&bar={bar}&limit={}",
             (want + 1).min(OKX_MAX_ROWS_PER_REQUEST)
         );
-        for _ in 0..4 {
+        let max_pages = ((want / 290) + 2).clamp(6, 70);
+        let mut prev_oldest: Option<i64> = None;
+        for _ in 0..max_pages {
             if collected.len() >= want {
                 break;
             }
-            let body = self.get_json(&format!("{OKX_BASE}{path}"))?;
+            let body = self.get_json(&format!("{base}{path}"))?;
             if body.get("code").and_then(Value::as_str) != Some("0") {
                 return Err("FEED_OKX_CANDLES_CODE".to_string());
             }
@@ -413,6 +484,10 @@ impl Feeds {
                 break;
             }
             let oldest = batch.first().map(|c| c.ts_ms).unwrap_or(0);
+            if prev_oldest == Some(oldest) {
+                break;
+            }
+            prev_oldest = Some(oldest);
             let mut merged = batch;
             merged.extend(collected);
             merged.sort_by_key(|c| c.ts_ms);
@@ -423,7 +498,7 @@ impl Feeds {
             }
             let remaining = want - collected.len() + 1;
             path = format!(
-                "/api/v5/market/history-candles?instId=ETH-USDT&bar={bar}&limit={}&after={oldest}",
+                "/api/v5/market/history-candles?instId={inst_id}&bar={bar}&limit={}&after={oldest}",
                 remaining.min(OKX_MAX_ROWS_PER_REQUEST)
             );
         }
@@ -435,8 +510,19 @@ impl Feeds {
     }
 
     /// Nến ĐÃ ĐÓNG từ Kraken (`/0/public/OHLC`, dòng cuối bị bỏ — nến đang chạy).
+    #[allow(dead_code)]
     pub fn kraken_candles(&self, interval: u32, bars: usize) -> Result<Vec<Candle>, String> {
-        let url = format!("{KRAKEN_BASE}/0/public/OHLC?pair=ETHUSDT&interval={interval}");
+        self.kraken_candles_for_pair("ETHUSDT", interval, bars)
+    }
+
+    pub fn kraken_candles_for_pair(
+        &self,
+        pair: &str,
+        interval: u32,
+        bars: usize,
+    ) -> Result<Vec<Candle>, String> {
+        let base = self.kraken_base();
+        let url = format!("{base}/0/public/OHLC?pair={pair}&interval={interval}");
         let body = self.get_json(&url)?;
         if let Some(errors) = body.get("error").and_then(Value::as_array) {
             if !errors.is_empty() {
@@ -556,17 +642,45 @@ impl Feeds {
         self.consensus_mid_from(okx, kraken, max_deviation_bps)
     }
 
+    /// Mid đồng thuận 2 nguồn cho cặp giao dịch chỉ định (`ETH-USDT`, `BTC-USDT`, `SOL-USDT`).
+    pub fn pair_consensus_mid(
+        &self,
+        pair: &str,
+        max_deviation_bps: f64,
+        now_ms: i64,
+    ) -> ConsensusMid {
+        let (_canonical, okx_inst, kraken_pair) = normalize_trading_pair(pair);
+        let okx = self.okx_mid(okx_inst, now_ms);
+        let kraken = self.kraken_mid(kraken_pair, now_ms);
+        self.consensus_mid_from(okx, kraken, max_deviation_bps)
+    }
+
     /// Nến đồng thuận 2 nguồn; lỗi khi CẢ HAI nguồn đều không trả nến (không có nguồn thì không bịa).
+    #[allow(dead_code)]
     pub fn consensus_candles(
         &self,
         tf: &str,
         bars: usize,
         max_deviation_bps: f64,
     ) -> Result<ConsensusCandles, String> {
+        self.consensus_candles_for_pair("ETH-USDT", tf, bars, max_deviation_bps)
+    }
+
+    /// Nến đồng thuận 2 nguồn cho cặp giao dịch chỉ định (`ETH-USDT`, `BTC-USDT`, `SOL-USDT`).
+    pub fn consensus_candles_for_pair(
+        &self,
+        pair: &str,
+        tf: &str,
+        bars: usize,
+        max_deviation_bps: f64,
+    ) -> Result<ConsensusCandles, String> {
+        let (_canonical, okx_inst, kraken_pair) = normalize_trading_pair(pair);
         let bar = okx_bar_of(tf).ok_or_else(|| format!("FEED_UNKNOWN_TF: {tf}"))?;
         let interval = kraken_interval_of(tf).ok_or_else(|| format!("FEED_UNKNOWN_TF: {tf}"))?;
-        let okx = self.okx_candles(bar, bars).unwrap_or_default();
-        let kraken = self.kraken_candles(interval, bars).unwrap_or_default();
+        let okx = self.okx_candles_for_pair(okx_inst, bar, bars).unwrap_or_default();
+        let kraken = self
+            .kraken_candles_for_pair(kraken_pair, interval, bars)
+            .unwrap_or_default();
         let mut sources: Vec<&'static str> = Vec::new();
         if !okx.is_empty() {
             sources.push("okx");
@@ -599,6 +713,136 @@ impl Feeds {
             sources,
             degraded: comparison.max_deviation_bps as f64 > max_deviation_bps,
             comparison: Some(comparison),
+        })
+    }
+
+    /// Nến đồng thuận có cache SQLite (`candles_cache`, tối đa 20,000 nến/cặp/tf).
+    /// - Warm hit (đủ `bars` và nến cuối còn tươi `< 2 * tf_ms`): trả ngay với 0 HTTP calls.
+    /// - Incremental catch-up (đủ `bars` nhưng cũ): chỉ tải phần nến mới bù vào cache.
+    /// - Cold / backfill: tải đủ `bars`, upsert vào SQLite (20k cap) và trả ra tail `bars`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn consensus_candles_cached(
+        &self,
+        db_path: &std::path::Path,
+        network: &str,
+        pair: &str,
+        tf: &str,
+        bars: usize,
+        max_deviation_bps: f64,
+        now_ms: i64,
+    ) -> Result<ConsensusCandles, String> {
+        let (canonical_pair, _, _) = normalize_trading_pair(pair);
+        let tf_ms = timeframe_ms(tf).ok_or_else(|| format!("FEED_UNKNOWN_TF: {tf}"))?;
+        let want = bars.clamp(1, engine::db::CANDLES_CACHE_MAX_BARS);
+        let cache_key = format!(
+            "{}:{}",
+            network.trim().to_ascii_lowercase(),
+            canonical_pair
+        );
+
+        if let Some(parent) = db_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        let conn = engine::db::open_file(db_path).map_err(|e| format!("DB_OPEN: {e}"))?;
+        engine::db::migrate(&conn).map_err(|e| format!("DB_MIGRATE: {e}"))?;
+
+        let cached_rows = engine::db::load_candles_cache(&conn, &cache_key, tf, want)
+            .map_err(|e| format!("DB_CANDLES_LOAD: {e}"))?;
+        let mut cached: Vec<Candle> = cached_rows
+            .into_iter()
+            .map(|r| Candle {
+                ts_ms: r.ts,
+                open: r.open,
+                high: r.high,
+                low: r.low,
+                close: r.close,
+                volume: r.volume,
+            })
+            .collect();
+
+        if let Some(last) = cached.last() {
+            let age_ms = now_ms.saturating_sub(last.ts_ms);
+            if cached.len() >= want && age_ms < 2 * tf_ms {
+                let keep = cached.len().saturating_sub(want);
+                return Ok(ConsensusCandles {
+                    candles: cached.split_off(keep),
+                    sources: vec!["sqlite_cache"],
+                    degraded: false,
+                    comparison: None,
+                });
+            }
+        }
+
+        let fetch_bars = if cached.len() >= want {
+            let last_ts = cached.last().map(|c| c.ts_ms).unwrap_or(0);
+            let missing = (now_ms.saturating_sub(last_ts) / tf_ms).max(1) as usize;
+            missing.saturating_add(2).min(want)
+        } else {
+            want
+        };
+
+        let fetched = match self.consensus_candles_for_pair(
+            canonical_pair,
+            tf,
+            fetch_bars,
+            max_deviation_bps,
+        ) {
+            Ok(res) => res,
+            Err(err) => {
+                if !cached.is_empty() {
+                    let keep = cached.len().saturating_sub(want);
+                    return Ok(ConsensusCandles {
+                        candles: cached.split_off(keep),
+                        sources: vec!["sqlite_cache_stale"],
+                        degraded: true,
+                        comparison: None,
+                    });
+                }
+                return Err(err);
+            }
+        };
+
+        let to_upsert: Vec<engine::db::CachedCandle> = fetched
+            .candles
+            .iter()
+            .filter(|c| {
+                c.open.is_finite()
+                    && c.high.is_finite()
+                    && c.low.is_finite()
+                    && c.close.is_finite()
+                    && c.volume.is_finite()
+                    && c.open > 0.0
+                    && c.high > 0.0
+                    && c.low > 0.0
+                    && c.close > 0.0
+                    && c.volume >= 0.0
+                    && c.low <= c.high
+            })
+            .map(|c| engine::db::CachedCandle {
+                ts: c.ts_ms,
+                open: c.open,
+                high: c.high,
+                low: c.low,
+                close: c.close,
+                volume: c.volume,
+            })
+            .collect();
+        if !to_upsert.is_empty() {
+            engine::db::upsert_candles_cache(&conn, &cache_key, tf, &to_upsert)
+                .map_err(|e| format!("DB_CANDLES_UPSERT: {e}"))?;
+        }
+
+        cached.extend(fetched.candles);
+        cached.sort_by_key(|c| c.ts_ms);
+        cached.dedup_by_key(|c| c.ts_ms);
+        let keep = cached.len().saturating_sub(want);
+        Ok(ConsensusCandles {
+            candles: cached.split_off(keep),
+            sources: fetched.sources,
+            degraded: fetched.degraded,
+            comparison: fetched.comparison,
         })
     }
 }
@@ -808,5 +1052,334 @@ mod tests {
             "phải có note nói rõ giá đến từ MỘT nguồn: {:?}",
             one_alive.notes
         );
+    }
+
+    #[test]
+    fn from_env_map_mock_okx_and_kraken_candles_pagination_and_consensus() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let okx_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let kraken_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let okx_addr = okx_listener.local_addr().unwrap();
+        let kraken_addr = kraken_listener.local_addr().unwrap();
+
+        let base_ts: i64 = 1_762_000_000_000;
+        let hour_ms: i64 = 3_600_000;
+        let total = 350usize;
+
+        let okx_handle = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = okx_listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let target = first_line.split_whitespace().nth(1).unwrap_or("/");
+
+                let body = if target.starts_with("/api/v5/market/ticker") {
+                    json!({
+                        "code": "0",
+                        "msg": "",
+                        "data": [{"instId": "ETH-USDT", "bidPx": "2499.5", "askPx": "2500.5", "ts": "1762000000000"}]
+                    })
+                    .to_string()
+                } else {
+                    let after_ts = target
+                        .split("after=")
+                        .nth(1)
+                        .and_then(|s| s.split('&').next())
+                        .and_then(|s| s.parse::<i64>().ok());
+                    let limit = target
+                        .split("limit=")
+                        .nth(1)
+                        .and_then(|s| s.split('&').next())
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(300)
+                        .min(300);
+
+                    let mut rows: Vec<Value> = (0..total)
+                        .map(|i| {
+                            let ts = base_ts + (i as i64) * hour_ms;
+                            let px = 2000.0 + i as f64;
+                            json!([
+                                ts.to_string(),
+                                format!("{px:.2}"),
+                                format!("{:.2}", px + 2.0),
+                                format!("{:.2}", px - 2.0),
+                                format!("{px:.2}"),
+                                "100.0",
+                                "0",
+                                "0",
+                                "1"
+                            ])
+                        })
+                        .filter(|r| {
+                            let ts = r[0].as_str().unwrap().parse::<i64>().unwrap();
+                            after_ts.is_none_or(|a| ts < a)
+                        })
+                        .collect();
+                    rows.reverse();
+                    rows.truncate(limit);
+                    json!({"code": "0", "msg": "", "data": rows}).to_string()
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let kraken_handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = kraken_listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let target = first_line.split_whitespace().nth(1).unwrap_or("/");
+
+                let body = if target.starts_with("/0/public/Ticker") {
+                    json!({
+                        "error": [],
+                        "result": {"ETHUSDT": {"b": ["2499.5", "1", "1.0"], "a": ["2500.5", "1", "1.0"]}}
+                    })
+                    .to_string()
+                } else {
+                    let mut rows: Vec<Value> = (0..total)
+                        .map(|i| {
+                            let sec = (base_ts + (i as i64) * hour_ms) / 1000;
+                            let px = 2000.0 + i as f64;
+                            json!([sec, px.to_string(), (px + 2.0).to_string(), (px - 2.0).to_string(), px.to_string(), "0", "100.0", 1])
+                        })
+                        .collect();
+                    // Append trailing open bar that parse_kraken_rows must drop
+                    rows.push(json!([
+                        (base_ts + (total as i64) * hour_ms) / 1000,
+                        "2350.0",
+                        "2355.0",
+                        "2345.0",
+                        "2351.0",
+                        "0",
+                        "5.0",
+                        0
+                    ]));
+                    json!({"error": [], "result": {"ETHUSDT": rows}}).to_string()
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("OKX_API_BASE".to_string(), format!("http://{okx_addr}"));
+        env.insert("KRAKEN_API_BASE".to_string(), format!("http://{kraken_addr}"));
+        let feeds = Feeds::from_env_map(&env).unwrap();
+
+        let mid = feeds.consensus_mid(100.0, base_ts + 5_000);
+        assert_eq!(mid.price, Some(2500.0));
+        assert!(!mid.degraded);
+        assert_eq!(mid.sources, vec!["okx", "kraken"]);
+
+        let consensus = feeds.consensus_candles("1H", 350, 100.0).unwrap();
+        assert_eq!(consensus.candles.len(), 350);
+        assert_eq!(consensus.sources, vec!["okx", "kraken"]);
+        assert!(!consensus.degraded);
+
+        okx_handle.join().unwrap();
+        kraken_handle.join().unwrap();
+    }
+
+    #[test]
+    fn okx_candles_paginates_past_1800_bars_and_sqlite_cache_warm_hit_incremental_20k_cap() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let hour_ms = 3_600_000_i64;
+        let base_ts = 1_700_000_000_000_i64;
+        let total_bars = 1_900usize;
+        let okx_hits = Arc::new(AtomicUsize::new(0));
+        let okx_hits_srv = Arc::clone(&okx_hits);
+        let kraken_hits = Arc::new(AtomicUsize::new(0));
+        let kraken_hits_srv = Arc::clone(&kraken_hits);
+
+        let okx_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let okx_addr = okx_listener.local_addr().unwrap();
+        let kraken_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let kraken_addr = kraken_listener.local_addr().unwrap();
+
+        let okx_handle = std::thread::spawn(move || {
+            loop {
+                let Ok((mut stream, _)) = okx_listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let target = first_line.split_whitespace().nth(1).unwrap_or("/");
+                if target == "/__stop" {
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+                    break;
+                }
+                okx_hits_srv.fetch_add(1, Ordering::SeqCst);
+
+                let after_ts = target
+                    .split("after=")
+                    .nth(1)
+                    .and_then(|s| s.split('&').next())
+                    .and_then(|s| s.parse::<i64>().ok());
+                let max_idx = match after_ts {
+                    Some(a) => ((a - base_ts) / hour_ms - 1).clamp(-1, (total_bars - 1) as i64),
+                    None => (total_bars - 1) as i64,
+                };
+                let mut rows = Vec::new();
+                if max_idx >= 0 {
+                    let count = 300.min((max_idx + 1) as usize);
+                    for j in 0..count {
+                        let idx = max_idx - j as i64;
+                        let ts = base_ts + idx * hour_ms;
+                        let px = 100.0 + (idx as f64) * 0.01;
+                        rows.push(okx_row(ts, px, "1"));
+                    }
+                }
+                let body = json!({"code": "0", "msg": "", "data": rows}).to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let kraken_handle = std::thread::spawn(move || {
+            loop {
+                let Ok((mut stream, _)) = kraken_listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let target = first_line.split_whitespace().nth(1).unwrap_or("/");
+                if target == "/__stop" {
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+                    break;
+                }
+                kraken_hits_srv.fetch_add(1, Ordering::SeqCst);
+                // Kraken returns an empty error / no candles so OKX multi-page path is cleanly tested
+                let body = json!({"error": ["EQuery:Unavailable"]}).to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("OKX_API_BASE".to_string(), format!("http://{okx_addr}"));
+        env.insert("KRAKEN_API_BASE".to_string(), format!("http://{kraken_addr}"));
+        let feeds = Feeds::from_env_map(&env).unwrap();
+
+        let dir = std::env::temp_dir().join(format!("ath-feeds-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("candles_test.db");
+
+        // 1) Cold load > 1800 bars (requires 7 OKX pages, lifted past old 6-page cap)
+        let last_bar_ts = base_ts + ((total_bars - 1) as i64) * hour_ms;
+        let cold = feeds
+            .consensus_candles_cached(
+                &db_path,
+                "solana",
+                "SOL-USDT",
+                "1H",
+                1_850,
+                100.0,
+                last_bar_ts + hour_ms,
+            )
+            .unwrap();
+        assert_eq!(cold.candles.len(), 1_850);
+        assert!(okx_hits.load(Ordering::SeqCst) >= 7, "must paginate >6 pages");
+        assert_eq!(cold.candles.last().unwrap().ts_ms, last_bar_ts);
+
+        // 2) Warm hit -> 0 HTTP calls
+        let hits_before_warm = okx_hits.load(Ordering::SeqCst) + kraken_hits.load(Ordering::SeqCst);
+        let warm = feeds
+            .consensus_candles_cached(
+                &db_path,
+                "solana",
+                "SOL-USDT",
+                "1H",
+                1_850,
+                100.0,
+                last_bar_ts + hour_ms,
+            )
+            .unwrap();
+        let hits_after_warm = okx_hits.load(Ordering::SeqCst) + kraken_hits.load(Ordering::SeqCst);
+        assert_eq!(hits_after_warm, hits_before_warm, "warm hit must do 0 HTTP calls");
+        assert_eq!(warm.sources, vec!["sqlite_cache"]);
+        assert_eq!(warm.candles.len(), 1_850);
+
+        // 3) Incremental catch-up when time advances by 5 hours -> only 1 OKX page
+        let hits_before_inc = okx_hits.load(Ordering::SeqCst);
+        let inc = feeds
+            .consensus_candles_cached(
+                &db_path,
+                "solana",
+                "SOL-USDT",
+                "1H",
+                1_850,
+                100.0,
+                last_bar_ts + 5 * hour_ms,
+            )
+            .unwrap();
+        let okx_delta = okx_hits.load(Ordering::SeqCst) - hits_before_inc;
+        assert_eq!(okx_delta, 1, "incremental catch-up must fetch only recent tail page");
+        assert_eq!(inc.candles.len(), 1_850);
+
+        // 4) 20,000-bar cap eviction in SQLite
+        let conn = engine::db::open_file(&db_path).unwrap();
+        let bulk: Vec<engine::db::CachedCandle> = (0..20_500usize)
+            .map(|i| engine::db::CachedCandle {
+                ts: base_ts + (i as i64) * hour_ms,
+                open: 100.0,
+                high: 101.0,
+                low: 99.0,
+                close: 100.5,
+                volume: 10.0,
+            })
+            .collect();
+        engine::db::upsert_candles_cache(&conn, "solana:SOL-USDT", "1H", &bulk).unwrap();
+        assert_eq!(
+            engine::db::count_candles_cache(&conn, "solana:SOL-USDT", "1H").unwrap(),
+            20_000
+        );
+
+        for addr in [okx_addr, kraken_addr] {
+            if let Ok(mut s) = std::net::TcpStream::connect(addr) {
+                let _ = s.write_all(b"GET /__stop HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            }
+        }
+        okx_handle.join().unwrap();
+        kraken_handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -134,7 +134,7 @@ export function Section({ id, title, subtitle, right, poll, what = 'khối này'
       {subtitle !== undefined ? <p className="sub">{subtitle}</p> : null}
       {poll !== undefined && !enabled ? (
         <p className="msg warn">
-          cần token — dán DASHBOARD_AUTH_TOKEN vào ô ở đầu trang rồi bấm “Áp dụng token”: mọi route /api/** sẽ trả 401 khi thiếu
+          cần token — dán DASHBOARD_AUTH_TOKEN vào ô ở đầu trang rồi bấm “Áp dụng”: mọi route /api/** sẽ trả 401 khi thiếu
           token, nên {what} chưa đọc được.
         </p>
       ) : null}
@@ -184,6 +184,8 @@ export interface BtnProps {
   readonly title?: string;
   readonly ariaLabel?: string;
   readonly pressed?: boolean;
+  readonly role?: 'tab';
+  readonly selected?: boolean;
   /** `normal` = trắng (mẫu `.btn2`) · `primary` = nền tối #14181F (mẫu `.btn`) · `danger` = trắng + chữ bad. */
   readonly kind?: 'normal' | 'primary' | 'danger';
   /** Nút PHỤ nhỏ cạnh nhãn (Đọc lại): cao 30px, `.tap` vẫn mở vùng bấm ≥44px. */
@@ -191,7 +193,7 @@ export interface BtnProps {
 }
 
 /** Nút: vùng bấm ≥44×44px nhờ lớp `.tap` (mở rộng vùng bấm, KHÔNG làm thô layout) + `aria-label`/`title`. */
-export function Btn({ children, onClick, disabled = false, title, ariaLabel, pressed, kind = 'normal', small = false }: BtnProps): ReactNode {
+export function Btn({ children, onClick, disabled = false, title, ariaLabel, pressed, role, selected, kind = 'normal', small = false }: BtnProps): ReactNode {
   const cls = [
     'tap',
     kind === 'danger' ? 'danger' : '',
@@ -201,12 +203,14 @@ export function Btn({ children, onClick, disabled = false, title, ariaLabel, pre
   return (
     <button
       type="button"
+      role={role}
       className={cls}
       onClick={onClick}
       disabled={disabled}
       title={title}
       aria-label={ariaLabel ?? (typeof children === 'string' ? children : title)}
-      aria-pressed={pressed === undefined ? undefined : pressed}
+      aria-pressed={role === 'tab' || pressed === undefined ? undefined : pressed}
+      aria-selected={role === 'tab' ? selected : undefined}
     >
       {children}
     </button>

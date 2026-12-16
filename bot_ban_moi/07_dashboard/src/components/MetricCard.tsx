@@ -29,22 +29,32 @@ export interface MetricCardProps {
   readonly state?: MetricState;
   /** Ghi chú thêm (vd lý do gas). Không thay thế `value.reason`. */
   readonly hint?: string | null;
+  /** Chế độ tối giản (Figma Overview KPI 3×2): chỉ nhãn + giá trị, lý do nằm ở title/aria-label. */
+  readonly compact?: boolean;
 }
 
-export function MetricCard({ label, value, state = 'normal', hint }: MetricCardProps): ReactNode {
+export function MetricCard({ label, value, state = 'normal', hint, compact = false }: MetricCardProps): ReactNode {
   const why = value.reason;
   return (
     <div
       className="metric"
       data-state={state}
-      title={value.title ?? why ?? undefined}
+      title={value.title ?? why ?? hint ?? undefined}
       role="group"
       aria-label={`${label}: ${value.text} — ${STATE_WORD[state]}${why === null ? '' : ` (lý do: ${why})`}`}
       data-testid="metric-card"
     >
-      <span className="metric-label">{label}</span>
+      <div className="flex items-center justify-between gap-1">
+        <span className="metric-label">{label}</span>
+        {state === 'critical' && (
+          <span
+            className="w-1.5 h-1.5 rounded-full bg-[var(--color-trading-red)]"
+            aria-hidden="true"
+          />
+        )}
+      </div>
       <span className="metric-value">{value.text}</span>
-      {why !== null ? <span className="metric-hint">{why}</span> : hint === null || hint === undefined ? null : <span className="metric-hint">{hint}</span>}
+      {!compact && (why !== null ? <span className="metric-hint">{why}</span> : hint === null || hint === undefined ? null : <span className="metric-hint">{hint}</span>)}
     </div>
   );
 }

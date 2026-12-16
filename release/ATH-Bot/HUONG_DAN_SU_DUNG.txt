@@ -1,94 +1,131 @@
 ================================================================================
-                    ATH BOT — HƯỚNG DẪN SỬ DỤNG VÀ VẬN HÀNH
-                Phiên bản Thương Mại Độc Lập (Windows x64) v1.0.0
+              ATH BOT v3 ALL-IN-ONE — HƯỚNG DẪN SỬ DỤNG & VẬN HÀNH
+                  Phiên bản Thương Mại Độc Lập (Windows x64)
 ================================================================================
 
-1. GIỚI THIỆU PHẦN MỀM
+1. GIỚI THIỆU ATH BOT v3 ALL-IN-ONE
 --------------------------------------------------------------------------------
-ATH Bot là giải pháp phần mềm giao dịch tự động chuyên nghiệp dành cho hệ điều hành
-Windows 64-bit. Phần mềm được thiết kế theo tiêu chuẩn thương mại cao cấp với:
-- Trình khởi chạy Native Win32 GUI mượt mà (ATH-Bot.exe), tích hợp sẵn biểu tượng đẹp mắt.
-- Nhân động cơ giao dịch hiệu năng cao Rust Core (ath_bot.exe) đa luồng, an toàn bộ nhớ.
-- Hỗ trợ đa chuỗi khối: Mạng Arbitrum One (ARB) và Solana (SOL) với mô hình phí chuyên biệt.
-- Tương tác Telegram 2 chiều độc lập cục bộ trên máy người dùng (Local Long-Polling).
-- Giao diện Dashboard Cyber Dark Glassmorphism hiện đại, hỗ trợ biểu đồ thời gian thực.
-- Cơ chế bảo mật khoá riêng vĩnh viễn (Permanent Mask) và tạo token ngẫu nhiên tức thì.
-- Cơ chế giám sát tiến trình Win32 Job Object loại bỏ 100% tiến trình chạy ngầm khi thoát.
-- Hoàn toàn KHÔNG sử dụng hay phụ thuộc vào bất kỳ file kịch bản .bat hay .cmd nào.
+ATH Bot v3 là giải pháp giao dịch tự động hoàn chỉnh trên Windows 64-bit, tối ưu
+nhẹ cho cấu hình phổ thông (kể cả Intel N6000 / 4GB RAM / 120GB SSD):
+- Trình khởi chạy Rust WebView2 Launcher (ATH-Bot.exe, `tao` + `wry` WebView2):
+  giao diện Carbon-Obsidian Pro hiện đại, quản lý tiến trình ngầm sạch sẽ,
+  tắt là dọn 100% tiến trình con, KHÔNG bật cửa sổ CMD đen.
+- Động cơ giao dịch Rust Core (ath_bot.exe): đa luồng, an toàn bộ nhớ, hỗ trợ
+  Arbitrum One (ARB) và Solana (SOL) với Multi-RPC Failover.
+- Chiến lược V3 Cash Shield + 3 Giáp (Warm-up 505 nến 1H):
+  + Đa cặp giao dịch (`V3_TRADING_PAIR`): Hỗ trợ `ETH-USDT`, `BTC-USDT`, `SOL-USDT`.
+  + Hồ sơ chiến lược (`V3_STRATEGY_PROFILE`):
+    * `HYBRID` (mặc định): Kết hợp đánh Trend theo xu hướng tăng và Range scalp
+      an toàn khi thị trường sideway, vẫn khóa Cash Shield 100% USDT khi downtrend sâu.
+    * `TREND_ONLY`: Chỉ vào lệnh khi xác nhận xu hướng tăng, khóa 100% USDT ở
+      các giai đoạn còn lại.
+    * `GRID` (Lưới Sideway): Mua khi giá hồi về vùng EMA7d (60% quy mô lệnh),
+      chốt lời cố định +2.2%, Hard SL -3.5%, tự ngắt khi thị trường sập sâu.
+  + Giáp 1 (Hard SL): Cắt lỗ cứng -3.5% (350 bps).
+  + Giáp 2 (Trailing Stop): Kích hoạt tại +4.0% (400 bps), bám đuôi -3.0% (300 bps).
+  + Giáp 3 (Circuit Breaker): Dừng khẩn cấp 72 giờ nếu dính 2 lệnh SL liên tiếp.
+  + Kiểm soát trượt giá <= 50 bps và giới hạn phí Gas tối đa $0.025 / giao dịch.
+- Tự thích nghi vốn (V3_CAPITAL_MODE=AUTO):
+  + Chế độ AUTO (mặc định, khuyên dùng): Tự động điều chỉnh quy mô lệnh theo
+    quy mô vốn thực tế của ví.
+  + Chế độ MANUAL: Cho phép tự cấu hình tỷ lệ vốn mỗi lệnh (V3_ORDER_SIZE_PCT
+    từ 0.05 đến 0.95) trong tab Cài đặt.
+- Tương tác Telegram 2 chiều (Local Long-Polling): nhận cảnh báo giao dịch
+  real-time và gửi lệnh kiểm tra trạng thái (/status) trực tiếp từ điện thoại.
+- 1-Click Cloud Free-Tier & Giám sát từ xa KHÔNG cần mở port:
+  Tích hợp đồng bộ Supabase + Render + Vercel + UptimeRobot giúp theo dõi
+  lịch sử, trạng thái bot từ xa an toàn mà máy cá nhân không cần mở port NAT.
+- Tuyệt đối KHÔNG sử dụng hay phụ thuộc vào bất kỳ tệp .bat hay .cmd nào.
 
-2. CẤU TRÚC GÓI PHÁT HÀNH
+2. CẤU TRÚC THƯ MỤC PHÁT HÀNH
 --------------------------------------------------------------------------------
-Sau khi giải nén gói phần mềm, bạn sẽ nhận được cấu trúc thư mục hoàn chỉnh gồm:
-
   ATH-Bot/
-  ├── ATH-Bot.exe              [Chính] Trình khởi chạy GUI có biểu tượng giao diện
-  ├── ath_bot.exe              [Nhân lõi] Động cơ giao dịch Rust & Máy chủ Web/API
-  ├── .env                     [Cấu hình] Tệp thiết lập thông số vận hành (mặc định PAPER)
-  ├── .env.example             [Cấu hình mẫu] Tệp mẫu tham chiếu các tham số hệ thống
-  ├── ath_bot.ico              [Biểu tượng] Icon độ phân giải cao phục vụ hiển thị
-  ├── allowlist.arbitrum.json  [Hợp đồng] Danh sách hợp đồng & Router Arbitrum chuẩn
-  ├── dashboard/               [Giao diện] Bộ tệp tĩnh Web Dashboard (React + Charts)
-  │   └── dist/
-  │       ├── index.html
-  │       ├── assets/
-  │       └── vendor/
-  ├── config/                  [Hệ thống] Thư mục cấu hình phụ trợ
-  │   └── allowlist.arbitrum.json
-  ├── data/                    [Dữ liệu] Thư mục lưu trữ nhật ký và cơ sở dữ liệu
-  │   └── logs/
-  ├── Tao_Shortcut_Desktop.vbs [Tiện ích] Nhấp đúp để tạo ngay lối tắt ra Desktop
-  ├── Tao_Shortcut_Desktop.ps1 [Tiện ích] Kịch bản tạo lối tắt bằng PowerShell
-  └── HUONG_DAN_SU_DUNG.txt    [Tài liệu] Hướng dẫn sử dụng chi tiết này
+  ├── ATH-Bot.exe               Trình khởi chạy Rust WebView2 Control Center
+  ├── ath_bot.exe               Động cơ giao dịch Rust & Máy chủ Web/API cục bộ
+  ├── .env                      Tệp cấu hình vận hành (mặc định MODE=PAPER)
+  ├── .env.example              Tệp cấu hình mẫu tham chiếu đầy đủ
+  ├── allowlist.arbitrum.json   Danh sách hợp đồng & Router Arbitrum hợp lệ
+  ├── ath_bot.ico               Biểu tượng ứng dụng
+  ├── dashboard/                Giao diện Web Dashboard (React + Charts)
+  ├── config/                   Thư mục cấu hình phụ trợ
+  ├── data/                     Cơ sở dữ liệu trạng thái & nhật ký vận hành
+  ├── logs/                     Nhật ký hệ thống chi tiết
+  ├── Tao_Shortcut_Desktop.vbs  Nhấp đúp để tạo lối tắt ATH Bot ra Desktop
+  ├── Tao_Shortcut_Desktop.ps1  Kịch bản PowerShell tạo lối tắt Desktop
+  └── HUONG_DAN_SU_DUNG.txt     Tài liệu hướng dẫn này
 
-3. HƯỚNG DẪN KHỞI CHẠY NHANH (3 BƯỚC ĐƠN GIẢN)
+3. KHỞI CHẠY NHANH (3 BƯỚC)
 --------------------------------------------------------------------------------
-Bước 1: Giải nén tệp zip "ATH-Bot-v1.0.0-windows-x64.zip" vào bất kỳ thư mục nào
-        trên máy tính của bạn (ví dụ: C:\ATH-Bot hoặc D:\Trading\ATH-Bot).
+Bước 1: Giải nén gói ATH-Bot vào thư mục cố định (ví dụ: D:\ATH-Bot).
+Bước 2: (Tuỳ chọn) Nhấp đúp `Tao_Shortcut_Desktop.vbs` để ghim lối tắt ra Desktop.
+Bước 3: Nhấp đúp `ATH-Bot.exe` để mở Control Center.
 
-Bước 2: (Tuỳ chọn) Nhấp đúp vào tệp "Tao_Shortcut_Desktop.vbs".
-        Phần mềm sẽ tự động tạo một biểu tượng "ATH Bot" tuyệt đẹp trên màn hình
-        Desktop để bạn mở nhanh trong các lần sau mà không cần tìm thư mục giải nén.
-
-Bước 3: Nhấp đúp vào "ATH-Bot.exe" (hoặc lối tắt trên Desktop).
-        Giao diện điều khiển ATH Bot sẽ xuất hiện ngay lập tức trong vòng chưa đầy
-        0.1 giây mà hoàn toàn KHÔNG bật bất kỳ cửa sổ console đen (cmd) nào!
-
-4. VẬN HÀNH TRÊN BẢNG ĐIỀU KHIỂN GUI
+4. VẬN HÀNH TRÊN CONTROL CENTER & WEB DASHBOARD
 --------------------------------------------------------------------------------
-Trên cửa sổ giao diện chính của ATH Bot:
-- Nút "Chạy bot" (Start Bot):
-  Nhấp nút này để kích hoạt động cơ giao dịch ngầm. Đèn trạng thái sẽ chuyển sang
-  màu XANH lá và khung nhật ký (log) phía dưới sẽ hiển thị tiến trình khởi động.
+Tab "Control Center":
+- Khởi động Bot / Dừng / Khởi động lại: Bật, tắt hoặc nạp lại cấu hình `.env`
+  cho động cơ `ath_bot.exe`.
+- Chép API Token: Nhấp 1 lần để sao chép `DASHBOARD_AUTH_TOKEN` vào clipboard,
+  sau đó dán trực tiếp vào màn hình đăng nhập Web Dashboard.
+- Mở Web Dashboard: Mở giao diện **Chart-First Cockpit 2026** trên trình duyệt tại
+  http://127.0.0.1:8787/:
+  + Live Scanner 3 cặp (`ETH-USDT`, `BTC-USDT`, `SOL-USDT`): Thanh quét trên cùng
+    tab Tổng quan hiển thị giá USD, % 24h và xu hướng (`UPTREND` / `SIDEWAY` /
+    `DOWNTREND`); nhấp thẻ để xem biểu đồ nến cặp đó hoặc bấm "Chạy cặp này"
+    để đồng bộ trực tiếp cho bot.
+  + Biểu đồ nến trung tâm: Đặt ở vị trí trung tâm cột chính, cập nhật thời
+    gian thực theo cặp đang chọn.
+  + 4 Preset 1-Click (`An toàn` / `Cân bằng` / `Tăng trưởng` / `Lưới Sideway (Grid)`):
+    Áp dụng nóng ngay hồ sơ chiến lược, chế độ vốn và ngưỡng SL/Trailing chỉ với 1 lần nhấp.
+  + Đặt lại vốn Paper: Ở chế độ `PAPER`, có nút "Đặt lại vốn" trên thanh tài sản
+    để reset số dư mô phỏng về mặc định bất cứ lúc nào.
+  + Kiểm tra sẵn sàng LIVE: Trong tab "Cloud & Thiết lập" có bảng Checklist tự động
+    kiểm tra ví, khoá riêng, RPC, xác nhận `CONFIRM_LIVE` và giới hạn an toàn trước khi bật LIVE.
+  + Nút "Tiếp tục (Resume)" trên Header (xác nhận 2 bước) khi bot đang ở trạng
+    thái tạm dừng khẩn cấp (HALT).
+  + Form Cấu hình Nóng (Live Hot-Config) trong tab "Cloud & Thiết lập" để đổi
+    trực tiếp Cặp giao dịch, Hồ sơ chiến lược (`HYBRID`/`TREND_ONLY`), Quản lý vốn
+    (`AUTO`/`MANUAL`), Hard SL, Trailing Stop ngay trên Web mà không cần mở .env.
+  + Nút "Xuất CSV" trong bảng Giao dịch để tải toàn bộ lịch sử lệnh ra tệp
+    `ath-bot-trades.csv` (chuẩn UTF-8 BOM mở trực tiếp trên Excel).
+- Nhật ký vận hành: Hiển thị log thời gian thực (tự cuộn, xoá màn hình).
 
-- Nút "Mở dashboard" (Open Dashboard):
-  Nhấp nút này để mở giao diện Web Dashboard Cyber Dark trên trình duyệt web mặc định.
-  Hệ thống phục vụ toàn bộ giao diện và dữ liệu qua cổng loopback bảo mật:
-  http://127.0.0.1:8787/
+Tab "Cài đặt":
+- Mạng & Chế độ: Chọn Arbitrum One hoặc Solana; mặc định `MODE=PAPER` và
+  `EXECUTION_MODE=PAPER` (mô phỏng an toàn). Để chạy `LIVE` (tiền thật), bắt buộc
+  nhập chính xác `CONFIRM_LIVE` vào ô Xác nhận LIVE.
+- Quản lý vốn: Chọn `AUTO` (tự thích nghi) hoặc `MANUAL` (nhập `V3_ORDER_SIZE_PCT`
+  trong khoảng 0.05..=0.95).
+- Ví & Khoá riêng: Nhập `PRIVATE_KEY` và bấm "Suy ra địa chỉ" để tự điền
+  `WALLET_ADDRESS` khớp khoá (cơ chế fail-closed từ chối lưu nếu lệch địa chỉ).
+  Khoá riêng được che vĩnh viễn (`••••••••`) sau khi lưu.
+- Multi-RPC Failover: Cấu hình `ARB_RPC_PRIMARY`, `ARB_RPC_FALLBACK_1`,
+  `ARB_RPC_FALLBACK_2` để tự động chuyển mạch khi node RPC nghẽn.
+- Telegram & Supabase Cloud: Nhập Token/Chat ID Telegram và Supabase URL/Key
+  (tuỳ chọn), sau đó bấm "Kiểm tra RPC & Telegram" để xác thực kết nối thực tế.
+- Lưu .env: Khi đang chạy bot mà bạn lưu cấu hình mới, hãy bấm "Khởi động lại"
+  ở Control Center để bot áp dụng thông số mới.
 
-- Nút "Dừng bot" (Stop Bot):
-  Nhấp nút này khi muốn tạm dừng hoặc kết thúc phiên giao dịch. Động cơ sẽ dừng êm
-  dịu và giải phóng toàn bộ tài nguyên hệ thống.
-
-- Nút "Cài đặt" (Settings):
-  Mở hộp thoại cấu hình:
-  + Chọn mạng giao dịch qua dropdown: Arbitrum One (ARB) hoặc Solana (SOL).
-  + Khoá riêng (Private Key) được bảo mật ẩn vĩnh viễn sau khi nhập.
-  + Nút "Tạo" token Dashboard sinh chuỗi ngẫu nhiên bảo mật 32 ký tự hex tức thì.
-  + Cấu hình Bot Telegram riêng (Token & Chat ID) để tương tác 2 chiều (/status).
-
-5. NGUYÊN TẮC BẢO MẬT & QUẢN TRỊ AN TOÀN
+5. GIÁM SÁT TỪ XA 1-CLICK CLOUD FREE-TIER (KHÔNG CẦN MỞ PORT)
 --------------------------------------------------------------------------------
-- Bất biến Loopback (127.0.0.1): Toàn bộ API và Dashboard CHỈ lắng nghe trên địa chỉ
-  nội bộ máy tính. Không có bất kỳ kết nối lạ nào từ mạng ngoài có thể can thiệp.
-- Chế độ Mặc định PAPER: Khi mới cài đặt, phần mềm mặc định chạy ở chế độ PAPER
-  (giao dịch mô phỏng an toàn tuyệt đối). Khách hàng có thể quan sát đồ thị, phân tích
-  lệnh và kiểm thử chiến lược mà không chịu rủi ro vốn.
-- Khóa khẩn cấp (Emergency Kill-Switch): Nút công tắc dừng khẩn cấp được bố trí sẵn
-  trên giao diện web để lập tức vô hiệu hóa mọi hành động giao dịch khi cần.
+Để theo dõi bot từ điện thoại/trình duyệt ngoài mạng LAN mà không cần mở port
+router (Port Forwarding):
+1. Supabase (Database Free-Tier): Tạo project miễn phí, lấy `SUPABASE_URL` và
+   `SUPABASE_SERVICE_ROLE_KEY` điền vào tab Cài đặt -> bot tự đẩy telemetry &
+   trạng thái lệnh lên Cloud an toàn.
+2. Render (API Relay Free-Tier): Triển khai dịch vụ relay đọc dữ liệu từ Supabase.
+3. Vercel (Web Dashboard Free-Tier): Triển khai giao diện dashboard kết nối tới
+   Render/Supabase để xem biểu đồ mọi lúc mọi nơi.
+4. UptimeRobot (Monitor Free-Tier): Ping endpoint `/health` định kỳ 5 phút để
+   giữ dịch vụ Cloud Free-Tier luôn thức và cảnh báo khi mất kết nối.
 
-6. HỖ TRỢ KỸ THUẬT
+6. NGUYÊN TẮC BẢO MẬT
 --------------------------------------------------------------------------------
-Mọi thắc mắc hoặc yêu cầu hỗ trợ kỹ thuật, vui lòng liên hệ:
-- Đội ngũ Phát triển: ATH Trading Systems
-- Bản quyền: © 2026 ATH Bot Project. All rights reserved.
+- Bất biến Loopback: Máy chủ API/Dashboard cục bộ CHỈ lắng nghe trên `127.0.0.1`,
+  `localhost` hoặc `::1`, không mở cổng ra mạng ngoài.
+- Che bí mật vĩnh viễn: `PRIVATE_KEY`, `TELEGRAM_BOT_TOKEN` và
+  `SUPABASE_SERVICE_ROLE_KEY` luôn được che sau khi lưu và không bao giờ xuất
+  hiện trong log hay giao diện.
+- Mặc định an toàn PAPER: Luôn kiểm thử chiến lược và kết nối ở chế độ `PAPER`
+  trước khi cân nhắc chuyển sang `LIVE`.
 ================================================================================

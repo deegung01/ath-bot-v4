@@ -17,15 +17,22 @@
 #![recursion_limit = "256"]
 
 mod app;
+mod execution;
 mod feeds;
 mod halt;
 mod host;
 mod ledger;
+mod license;
 mod market;
 mod offline;
 mod status;
 mod store;
+mod supabase;
 mod telegram;
+mod v3_live;
+mod v3_worker;
+mod v4_live;
+mod v4_worker;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -35,8 +42,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use app::{router, ApiCache, AppState};
 use engine::chain::allowlist::BroadcastAllowlist;
-use engine::chain::bootstrap::{connect, EvmPorts};
 use engine::chain::types::ChainReader;
+use engine::chain::{resolve_rpc_endpoints, FailoverChainReader, DEFAULT_RECOVERY_COOLDOWN};
 use engine::config::{self, RuntimeConfig};
 
 /// Biến môi trường trỏ tới file cấu hình — cho phép gate/launcher chạy với bản `.env` khác mà KHÔNG sửa
@@ -78,18 +85,33 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let explicit_env = std::env::var("ATH_ENV_FILE")
         .or_else(|_| std::env::var(ENV_FILE_VAR))
         .ok();
+    let cloud_mode = std::env::var("CLOUD_MODE")
+        .map(|v| v.trim().eq_ignore_ascii_case("true") || v.trim() == "1")
+        .unwrap_or(false);
     let env_path = pick_env_path(explicit_env.as_deref(), &exe_dir, &cwd);
-    let text = std::fs::read_to_string(&env_path).map_err(|error| {
-        format!(
-            "không đọc được file cấu hình '{}': {error}",
-            env_path.display()
-        )
-    })?;
+    let text = if cloud_mode && !env_path.exists() {
+        std::env::vars()
+            .filter(|(k, v)| !k.contains('=') && !v.contains('\n') && !v.contains('\r'))
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        std::fs::read_to_string(&env_path).map_err(|error| {
+            format!(
+                "không đọc được file cấu hình '{}': {error}",
+                env_path.display()
+            )
+        })?
+    };
     let config: RuntimeConfig = config::load_from_env_text(&text)?;
     let env = Arc::new(config::parse_env(&text));
 
     // Thư mục chứa `.env` = mốc giải đường dẫn tương đối trong `.env` (`DATA_DIR=./data` ⇒ `<base>/data`).
-    let base_dir = parent_or_dot(&env_path);
+    let base_dir = if cloud_mode && !env_path.exists() {
+        cwd.clone()
+    } else {
+        parent_or_dot(&env_path)
+    };
 
     if config.private_key_present {
         tracing::warn!(
@@ -98,15 +120,23 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    // Cấu hình đã kiểm ⇒ `bind_addr()` chắc chắn là loopback (127.0.0.1 hoặc [::1]).
-    let bind_addr = config.dashboard.bind_addr();
+    // Local mặc định: bind CHỈ loopback; Cloud Edition (CLOUD_MODE=true trên Render): bind 0.0.0.0:$PORT.
+    let bind_addr = if cloud_mode {
+        let port = std::env::var("PORT")
+            .ok()
+            .and_then(|p| p.trim().parse::<u16>().ok())
+            .unwrap_or(10_000);
+        format!("0.0.0.0:{port}")
+    } else {
+        config.dashboard.bind_addr()
+    };
     let listener = tokio::net::TcpListener::bind(&bind_addr)
         .await
         .map_err(|error| format!("không bind được {bind_addr} (loopback): {error}"))?;
 
     // --- Cổng ĐỌC chain: nối + verify trong MỘT `spawn_blocking` (Alloy tự `block_on`) --------------
-    let (reader, chain_note) = match chain_reader(&config, &env, &base_dir).await {
-        Ok(reader) => (reader, None),
+    let (reader, failover, chain_note) = match chain_reader(&config, &env, &base_dir).await {
+        Ok((reader, failover)) => (reader, Some(failover), None),
         Err(note) => {
             tracing::warn!(note = %note, "cổng ĐỌC chain KHÔNG dùng được — dashboard vẫn mở, số suy từ chain sẽ là null + lý do");
             (
@@ -114,13 +144,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     "offline",
                     note.clone(),
                 )) as Arc<dyn ChainReader + Send + Sync>,
+                None,
                 Some(note),
             )
         }
     };
 
-    let feeds =
-        Arc::new(crate::feeds::Feeds::new().map_err(|error| format!("client feed: {error}"))?);
+    let feeds = Arc::new(
+        crate::feeds::Feeds::from_env_map(&env).map_err(|error| format!("client feed: {error}"))?,
+    );
 
     // Thư mục tệp tĩnh của dashboard (P9-7): gói phát hành mang `dashboard/dist` NGAY CẠNH `.exe` ⇒ ưu tiên
     // theo thứ tự "cạnh .exe" → "bố cục dev (<repo>/dashboard/dist)" → "theo cwd". Nhờ vậy bản copy sang máy
@@ -136,12 +168,38 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let initial_telegram_status = Arc::new(tokio::sync::RwLock::new(telegram::TelegramBotStatus::default()));
+    let initial_license = license::resolve_initial_license(&env, cloud_mode);
+    let data_dir_early = match env
+        .get("DATA_DIR")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) if Path::new(raw).is_absolute() => PathBuf::from(raw),
+        Some(raw) => base_dir.join(raw),
+        None => base_dir.join("data"),
+    };
+    let initial_runtime_v3 =
+        crate::app::V3RuntimeOverrides::load_with_sqlite(&env, &data_dir_early.join("argx.db"));
+
+    let arb_al_path = crate::market::allowlist_path(&env, &base_dir);
+    let arbitrum_allowlist = engine::chain::allowlist::load_arbitrum_allowlist_file(&arb_al_path)
+        .ok()
+        .map(Arc::new);
+    let sol_al_path = solana_allowlist_path(&env, &base_dir);
+    let solana_allowlist = engine::chain::allowlist::load_solana_allowlist_file(&sol_al_path)
+        .ok()
+        .map(Arc::new);
+    let (solana_client, solana_note) = solana_client_init(&env).await;
+    if let Some(ref sn) = solana_note {
+        tracing::warn!(note = %sn, "Solana RPC chưa sẵn sàng — dashboard vẫn mở (fail-open)");
+    }
 
     let mut state = AppState {
         token: config.dashboard.token().to_string(),
         config,
         env,
         reader,
+        failover,
         feeds,
         base_dir: Arc::new(base_dir),
         dist_dir: Arc::new(dist_dir),
@@ -154,10 +212,22 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         chain_note,
         cache: Arc::new(ApiCache::new()),
         telegram_status: initial_telegram_status,
+        cloud_mode,
+        license: Arc::new(tokio::sync::RwLock::new(initial_license)),
+        runtime_v3: Arc::new(tokio::sync::RwLock::new(initial_runtime_v3.clone())),
+        arbitrum_allowlist,
+        solana_allowlist,
+        solana_client,
+        solana_note,
+        arbitrum_nonce_lane: Arc::new(std::sync::Mutex::new(None)),
+        wfo_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        wfo_job: Arc::new(tokio::sync::RwLock::new(None)),
+        worker_wakeup: Arc::new(tokio::sync::Notify::new()),
     };
 
     let active_telegram_status = crate::telegram::init_telegram_bot(&state);
     state.telegram_status = active_telegram_status;
+    crate::v4_worker::spawn_strategy_worker(state.clone());
 
     tracing::info!(
         host = state.config.dashboard.host(),
@@ -184,46 +254,189 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 /// Trả `Err(note)` (chuỗi ĐỌC ĐƯỢC, không chứa URL/khoá) khi: allowlist hỏng, thiếu `RPC_URL_PRIMARY`,
 /// kết nối/verify lỗi, hoặc quá [`VERIFY_TIMEOUT_S`].
 async fn chain_reader(
-    config: &RuntimeConfig,
+    _config: &RuntimeConfig,
     env: &std::collections::BTreeMap<String, String>,
     base_dir: &Path,
-) -> Result<Arc<dyn ChainReader + Send + Sync>, String> {
+) -> Result<(Arc<dyn ChainReader + Send + Sync>, Arc<FailoverChainReader>), String> {
     let allowlist_path = crate::market::allowlist_path(env, base_dir);
     let allowlist = load_allowlist(&allowlist_path)?;
+    if allowlist.chain_id != engine::chain::types::CHAIN_ID_ARBITRUM {
+        return Err(format!(
+            "chain_unavailable: allowlist chainId={} != {}",
+            allowlist.chain_id,
+            engine::chain::types::CHAIN_ID_ARBITRUM
+        ));
+    }
 
-    let primary = env
-        .get("RPC_URL_PRIMARY")
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .ok_or_else(|| "chain_unavailable: .env không khai RPC_URL_PRIMARY".to_string())?
-        .to_string();
-    let fallback = env
-        .get("RPC_URL_FALLBACK")
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .map(str::to_string);
+    let mut effective_env = env.clone();
+    for key in [
+        "ARB_RPC_PRIMARY",
+        "RPC_URL_PRIMARY",
+        "ARB_RPC_FALLBACK_1",
+        "RPC_URL_FALLBACK",
+        "ARB_RPC_FALLBACK_2",
+        "RPC_RECOVERY_COOLDOWN_MS",
+    ] {
+        let missing_or_empty = effective_env
+            .get(key)
+            .map(|v| v.trim().is_empty())
+            .unwrap_or(true);
+        if missing_or_empty {
+            if let Ok(val) = std::env::var(key) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    effective_env.insert(key.to_string(), trimmed.to_string());
+                }
+            }
+        }
+    }
 
-    let cfg = config.clone();
+    let endpoints = resolve_rpc_endpoints(&effective_env);
+    if endpoints.is_empty() {
+        return Err("chain_unavailable: .env không khai ARB_RPC_PRIMARY / RPC_URL_PRIMARY".to_string());
+    }
+
+    let cooldown_ms = effective_env
+        .get("RPC_RECOVERY_COOLDOWN_MS")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|ms| ms.max(100))
+        .unwrap_or(DEFAULT_RECOVERY_COOLDOWN.as_millis() as u64);
+
+    let chain_id = allowlist.chain_id;
     let work = tokio::task::spawn_blocking(
-        move || -> Result<Arc<dyn ChainReader + Send + Sync>, String> {
-            let ports: EvmPorts = connect(&cfg, &primary, fallback.as_deref(), allowlist)
-                .map_err(|error| format!("chain_connect_failed: {error}"))?;
-            ports
+        move || -> Result<(Arc<dyn ChainReader + Send + Sync>, Arc<FailoverChainReader>), String> {
+            let failover = Arc::new(
+                FailoverChainReader::new(endpoints, chain_id, Duration::from_millis(cooldown_ms))
+                    .map_err(|error| format!("chain_connect_failed: {}", error.message))?,
+            );
+            failover
                 .verify_startup()
-                .map_err(|error| format!("chain_verify_failed: {error}"))?;
-            Ok(ports.reader())
+                .map_err(|error| format!("chain_verify_failed: {}", error.message))?;
+            let reader: Arc<dyn ChainReader + Send + Sync> = failover.clone();
+            Ok((reader, failover))
         },
     );
 
     match tokio::time::timeout(Duration::from_secs(VERIFY_TIMEOUT_S), work).await {
-        Ok(Ok(Ok(reader))) => Ok(reader),
+        Ok(Ok(Ok(pair))) => Ok(pair),
         Ok(Ok(Err(note))) => Err(note),
         Ok(Err(join)) => Err(format!("chain_unavailable: spawn_blocking lỗi ({join})")),
         Err(_) => Err(format!(
             "chain_unavailable: verify_startup quá {VERIFY_TIMEOUT_S}s (RPC không trả lời) — dashboard chạy ở chế độ không có chain"
         )),
+    }
+}
+
+pub fn solana_allowlist_path(
+    env: &std::collections::BTreeMap<String, String>,
+    base: &Path,
+) -> PathBuf {
+    match env
+        .get("SOLANA_ALLOWLIST_PATH")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        Some(raw) => {
+            let p = Path::new(raw);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                base.join(p)
+            }
+        }
+        None => {
+            let primary = base.join("config").join("allowlist.solana.json");
+            if primary.exists() {
+                return primary;
+            }
+            let flat = base.join("allowlist.solana.json");
+            if flat.exists() {
+                return flat;
+            }
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    let beside = dir.join("allowlist.solana.json");
+                    if beside.exists() {
+                        return beside;
+                    }
+                    let cfg_beside = dir.join("config").join("allowlist.solana.json");
+                    if cfg_beside.exists() {
+                        return cfg_beside;
+                    }
+                }
+            }
+            primary
+        }
+    }
+}
+
+async fn solana_client_init(
+    env: &std::collections::BTreeMap<String, String>,
+) -> (
+    Option<
+        Arc<
+            engine::chain::solana::SolanaChainClient<
+                engine::chain::solana::HttpSolanaTransport,
+            >,
+        >,
+    >,
+    Option<String>,
+) {
+    let mut effective_env = env.clone();
+    for key in [
+        "SOLANA_RPC_PRIMARY",
+        "SOLANA_RPC_FALLBACK_1",
+        "SOLANA_RPC_FALLBACK_2",
+        "SOLANA_RPC_URL",
+    ] {
+        let missing = effective_env
+            .get(key)
+            .map(|v| v.trim().is_empty())
+            .unwrap_or(true);
+        if missing {
+            if let Ok(val) = std::env::var(key) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    effective_env.insert(key.to_string(), trimmed.to_string());
+                }
+            }
+        }
+    }
+
+    let endpoints = engine::chain::solana::resolve_solana_rpc_endpoints(&effective_env);
+    if endpoints.is_empty() {
+        return (
+            None,
+            Some("solana_unavailable: .env không khai SOLANA_RPC_PRIMARY / SOLANA_RPC_URL".to_string()),
+        );
+    }
+
+    let work = tokio::task::spawn_blocking(move || {
+        let transport = engine::chain::solana::HttpSolanaTransport::new()
+            .map_err(|e| format!("solana_transport_error: {}", e.message))?;
+        let client = Arc::new(
+            engine::chain::solana::SolanaChainClient::new(
+                endpoints,
+                transport,
+            )
+            .map_err(|e| format!("solana_client_error: {e}"))?,
+        );
+        let note = match client.get_slot() {
+            Ok(_) => None,
+            Err(e) => Some(format!("solana_rpc_unverified: {e}")),
+        };
+        Ok::<_, String>((client, note))
+    });
+
+    match tokio::time::timeout(Duration::from_secs(VERIFY_TIMEOUT_S), work).await {
+        Ok(Ok(Ok((client, note)))) => (Some(client), note),
+        Ok(Ok(Err(err))) => (None, Some(err)),
+        Ok(Err(join)) => (None, Some(format!("solana_spawn_blocking_error: {join}"))),
+        Err(_) => (
+            None,
+            Some(format!("solana_unavailable: verify getSlot quá {VERIFY_TIMEOUT_S}s")),
+        ),
     }
 }
 
@@ -476,5 +689,192 @@ mod tests_p9_7 {
         let env_path = exe.join(RELEASE_ENV_FILE);
         assert_eq!(parent_or_dot(&env_path), exe);
         assert_eq!(parent_or_dot(Path::new(".env")), PathBuf::from("."));
+    }
+
+    #[tokio::test]
+    async fn chain_reader_empty_rpc_preserves_offline_and_failover_recovers_without_secret_leak() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = scratch("chain-failover");
+        let allowlist_path = dir.join("allowlist.arbitrum.json");
+        std::fs::write(
+            &allowlist_path,
+            r#"{"chainId":42161,"routersV3":{"swapRouter02":"0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45"}}"#,
+        )
+        .unwrap();
+
+        let mut base_env = std::collections::BTreeMap::new();
+        base_env.insert(
+            "ALLOWLIST_PATH".to_string(),
+            allowlist_path.display().to_string(),
+        );
+        let cfg = config::load_from_env_text(
+            "MODE=PAPER\r\nDASHBOARD_HOST=127.0.0.1\r\nDASHBOARD_PORT=8787\r\nDASHBOARD_AUTH_TOKEN=tok\r\n",
+        )
+        .unwrap();
+
+        // 1) Empty RPC endpoints -> Err (main falls back to OfflineChainReader)
+        let Err(offline_err) = chain_reader(&cfg, &base_env, &dir).await else {
+            panic!("expected Err for empty RPC endpoints");
+        };
+        assert!(offline_err.contains("chain_unavailable"), "{offline_err}");
+
+        // 2) Mock RPC primary + fallback_1 with secret query/path
+        let p_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let f_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let p_addr = p_listener.local_addr().unwrap();
+        let f_addr = f_listener.local_addr().unwrap();
+        let primary_429 = Arc::new(AtomicBool::new(false));
+        let p_flag = Arc::clone(&primary_429);
+
+        let spawn_rpc = |listener: TcpListener, flag: Option<Arc<AtomicBool>>| {
+            std::thread::spawn(move || loop {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.contains("/__stop") {
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+                    break;
+                }
+                let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                if flag.as_ref().is_some_and(|f| f.load(Ordering::Acquire)) {
+                    let err_body = r#"{"error":"rate limited"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_body}",
+                        err_body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    continue;
+                }
+                let req_json: serde_json::Value = serde_json::from_str(body_str).unwrap_or_default();
+                let id = req_json.get("id").cloned().unwrap_or(serde_json::json!(1));
+                let method = req_json["method"].as_str().unwrap_or("");
+                let result = match method {
+                    "eth_chainId" => "0xa4b1",
+                    "eth_gasPrice" => "0x5f5e100",
+                    _ => "0x0",
+                };
+                let ok_body = serde_json::json!({"jsonrpc":"2.0","id":id,"result":result}).to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok_body}",
+                    ok_body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            })
+        };
+
+        let p_handle = spawn_rpc(p_listener, Some(p_flag));
+        let f_handle = spawn_rpc(f_listener, None);
+
+        let mut rpc_env = base_env.clone();
+        rpc_env.insert(
+            "ARB_RPC_PRIMARY".to_string(),
+            format!("http://{p_addr}/v2/SECRET_P_KEY?apikey=HIDE_ME"),
+        );
+        rpc_env.insert(
+            "ARB_RPC_FALLBACK_1".to_string(),
+            format!("http://{f_addr}/v2/SECRET_F_KEY?token=HIDE_FB"),
+        );
+        rpc_env.insert("RPC_RECOVERY_COOLDOWN_MS".to_string(), "150".to_string());
+
+        let (reader, failover) = chain_reader(&cfg, &rpc_env, &dir).await.unwrap();
+        assert_eq!(failover.telemetry().active_endpoint, "primary");
+
+        // Trigger HTTP 429 on primary -> mid-flight failover to fallback_1
+        primary_429.store(true, Ordering::Release);
+        let r_clone = Arc::clone(&reader);
+        tokio::task::spawn_blocking(move || r_clone.get_gas_price().unwrap())
+            .await
+            .unwrap();
+        let tel_fb = failover.telemetry();
+        assert_eq!(tel_fb.active_endpoint, "fallback_1");
+        let tel_json = serde_json::to_string(&tel_fb).unwrap();
+        for secret in ["SECRET_P_KEY", "HIDE_ME", "SECRET_F_KEY", "HIDE_FB"] {
+            assert!(!tel_json.contains(secret), "secret leaked: {secret}");
+        }
+
+        // Restore primary and wait past 150ms cooldown -> recovers to primary
+        primary_429.store(false, Ordering::Release);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let r_clone2 = Arc::clone(&reader);
+        tokio::task::spawn_blocking(move || r_clone2.get_gas_price().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(failover.telemetry().active_endpoint, "primary");
+
+        // Drop AlloyChainReader's inner Tokio runtime on a blocking thread, not inside async context.
+        tokio::task::spawn_blocking(move || drop((reader, failover)))
+            .await
+            .unwrap();
+
+        for addr in [p_addr, f_addr] {
+            if let Ok(mut s) = std::net::TcpStream::connect(addr) {
+                let _ = s.write_all(b"GET /__stop HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            }
+        }
+        let _ = p_handle.join();
+        let _ = f_handle.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn solana_startup_init_verifies_get_slot_and_fails_open_when_offline() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            loop {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.contains("/__stop") {
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+                    break;
+                }
+                let ok_body = serde_json::json!({"jsonrpc":"2.0","id":1,"result":310000001u64}).to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok_body}",
+                    ok_body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let mut env = std::collections::BTreeMap::new();
+        env.insert(
+            "SOLANA_RPC_PRIMARY".to_string(),
+            format!("http://{addr}/?api-key=SOL_SECRET_KEY"),
+        );
+        let (client, note) = solana_client_init(&env).await;
+        assert!(client.is_some(), "solana client must initialize");
+        assert!(note.is_none(), "healthy getSlot must produce no error note: {note:?}");
+
+        if let Ok(mut s) = std::net::TcpStream::connect(addr) {
+            let _ = s.write_all(b"GET /__stop HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        }
+        let _ = handle.join();
+
+        // Missing RPC fails open with note and None client
+        let empty_env = std::collections::BTreeMap::new();
+        let (c2, n2) = solana_client_init(&empty_env).await;
+        assert!(c2.is_none());
+        assert!(n2.unwrap().contains("solana_unavailable"));
     }
 }

@@ -16,9 +16,14 @@ alloy = { workspace = true, features = ["essentials", "k256"] }
 tokio = { workspace = true, features = ["rt"] }
 serde.workspace = true
 serde_json.workspace = true
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls"] }
+ed25519-dalek = { version = "2.1", default-features = false, features = ["std", "fast"] }
+bs58 = "0.5"
+base64 = "0.23"
+sha2 = "0.10"
+zeroize = "1.9"
 
 [dev-dependencies]
 # CHỈ dùng trong TEST: ghim sha256 của fixture vàng (§E4). Không có phép ghim này thì "khớp fixture" chỉ
 # là khớp với một file ai cũng sửa được ⇒ sửa gold là test xanh im lặng (đúng lớp lỗi đã xảy ra với một
 # hằng số chép tay ở lượt làm dở trước). Đây là dev-dep nên KHÔNG vào binary phát hành.
-sha2 = "0.10"

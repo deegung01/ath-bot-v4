@@ -1,0 +1,108 @@
+==============================================================================
+ATH BOT V4 E2E VERIFICATION LOG
+Execution Date UTC: 2026-12-03 07:06:23
+Options: Mode=Mock Tier=1 Scope=auto SkipPlaywright=False SkipBinaryCheck=False
+==============================================================================
+
+------------------------------------------------------------------------------
+START: V4 Tier 1: Feature Coverage (v4_tier1_features.ps1)
+------------------------------------------------------------------------------
+==========================================================
+ V4 TIER 1: FEATURE COVERAGE (55 TESTS | Mode=Mock)
+==========================================================
+
+=== [SUITE] F1: V4 Quant Features, Volatility & Bayesian Regime Filter ===
+  [PASS] T1-F1-1: GET /api/v4/signal?pair=ETH-USDT returns 200 with strategyVersion=V4 and all 16 indicators
+  [PASS] T1-F1-2: regimeProbs exposes all 4 V4 states with non-negative probabilities summing to 1.0 +- 0.001
+  [PASS] T1-F1-3: Uptrend series converges regime to TREND_UP with dwellBars >= 1 and ema168 > ema480
+  [PASS] T1-F1-4: Range-bound high-chop series (chop24 >= 52, pVol505 <= 0.78) classifies RANGE_MR
+  [PASS] T1-F1-5: Volatility shock transitions defensively to VOL_EXPANSION or BEAR_SHIELD within 1 bar
+
+=== [SUITE] F2: V4 Continuous Sizing, Adaptive Stops & Strategy Gating ===
+  [PASS] T1-F2-1: sizing returns continuous volTargetMult, kellyMult, ddHeatMult, finalSizePct, requiredTargetBps > 0
+  [PASS] T1-F2-2: levels.hardSlBps adapts inside [220, 480] bps without 350.0 cliff and hardSlPrice < close
+  [PASS] T1-F2-3: Active rally updates levels.chandelierStopPrice monotonically upward below price
+  [PASS] T1-F2-4: VOL_EXPANSION and BEAR_SHIELD enforce strict Cash Shield (action != BUY)
+  [PASS] T1-F2-5: Incremental signal sizing/levels match backtest parity (zero lookahead contract)
+
+=== [SUITE] F3: Realistic Backtester, Rolling Purged WFO & DSR Engine ===
+  [PASS] T1-F3-1: POST /api/v4/backtest (bars=1500) returns metrics, equityCurve, regimeAttribution, trades with feesPaidUsd > 0
+  [PASS] T1-F3-2: POST /api/v4/backtest supports 1Y (8760 bars) and 2Y (17520 bars) lifting V3 1500-bar cap
+  [PASS] T1-F3-3: POST /api/v4/wfo returns 202 { jobId, status: RUNNING }
+  [PASS] T1-F3-4: Polling GET /api/v4/wfo/{jobId} completes with DSR >= 0.95, OOS/IS Sharpe >= 0.60, profitableFoldsPct >= 70, maxFoldDdPct <= 8.0
+  [PASS] T1-F3-5: equityCurve points include ts, v4EquityUsd, buyHoldEquityUsd, drawdownPct and regimeAttribution maps regimes
+
+=== [SUITE] F4: SQLite Schema v4, Multi-Pair Isolation & Cloud Schema ===
+  [PASS] T1-F4-1: SQLite DB reports PRAGMA user_version = 4 and V4 pragmas (WAL, journal_size_limit, cache_size)
+  [PASS] T1-F4-2: Schema v4 tables exist (pair_states, orders, candles_cache, runtime_config, wfo_runs) + idx_orders_active_per_pair
+  [PASS] T1-F4-3: /api/v4/portfolio tracks independent state per (network, pair) without id=1 collision
+  [PASS] T1-F4-4: POST /api/config/runtime persists overrides across target restart
+  [PASS] T1-F4-5: Cloud schema and Supabase V4 telemetry tables (pair_states, orders, wfo_runs, runtime_config)
+
+=== [SUITE] F5: Unified Worker, Order 12-State FSM & RecoveryGate ===
+  [PASS] T1-F5-1: Worker executes PAPER BUY via ExecutionAdapter with broadcasts=0 and creates Order FSM row
+  [PASS] T1-F5-2: Worker executes EXIT via ExecutionAdapter with net PnL, fee, gas & CONFIRMED FSM row
+  [PASS] T1-F5-3: GET /api/orders returns 12-state FSM schema rows with non-zero minAmountOut
+  [PASS] T1-F5-4: Worker writes HEARTBEAT_FILE atomically and maintains multi-row paper-summary
+  [PASS] T1-F5-5: POST /api/paper/reset resets active paper state, ledger & summary to initial capital
+
+=== [SUITE] F6: Arbitrum One (42161) Execution Hardening & Multi-RPC Failover ===
+  [PASS] T1-F6-1: Arbitrum allowlist defines chainId=42161, swapRouter02, quoterV2, permit2 and required tokens
+  [PASS] T1-F6-2: ARB_RPC_PRIMARY -> FALLBACK_1 -> FALLBACK_2 exposes activeEndpoint=primary and latencyMs >= 0
+  [PASS] T1-F6-3: Mid-flight HTTP 429 on primary switches to fallback_1 and 503 switches to fallback_2
+  [PASS] T1-F6-4: /api/market exposes Arbitrum L1+L2 gas estimate, multi-tier quote candidates & non-zero amountOutMinimum
+  [PASS] T1-F6-5: /api/ledger emits valid https://arbiscan.io/tx/... explorer links for Arbitrum transactions
+
+=== [SUITE] F7: Solana Mainnet Hardening, Allowlist & Stub Elimination ===
+  [PASS] T1-F7-1: Solana allowlist contract defines USDT, USDC, WSOL, Jupiter v6, Jito tips & rent reserves
+  [PASS] T1-F7-2: Backend starts cleanly under NETWORK=Solana without EVM chain_unavailable error
+  [PASS] T1-F7-3: /api/market?network=Solana reports real SOL spot price distinct from ETH price (no eth_usd fallback)
+  [PASS] T1-F7-4: /api/status under Solana reports real balance-derived gasReady boolean and Solana RPC health
+  [PASS] T1-F7-5: /api/ledger under Solana emits valid https://solscan.io/tx/... links and Base58 addresses
+
+=== [SUITE] F8: Axum V4 REST API, Loopback Auth, Kill Switch & 2-Way Telegram ===
+  [PASS] T1-F8-1: GET /health (unauthenticated) returns 200 { ok: true, local: true, uptimeMs, strategyVersion }
+  [PASS] T1-F8-2: Protected endpoints succeed with Authorization: Bearer <token>
+  [PASS] T1-F8-3: POST /api/halt sets halted=true and POST /api/resume (and DELETE /api/halt) clears it
+  [PASS] T1-F8-4: Telegram /v4 and /pnl commands reply with V4 regime/equity/PnL metrics
+  [PASS] T1-F8-5: Telegram /halt and /resume toggle halt state and emit push alerts on trade execution
+
+=== [SUITE] F9: Native Windows Launcher V4 Supervision & Settings ===
+  [PASS] T1-F9-1: launcher/src/ui.html preserves all 47 original DOM IDs
+  [PASS] T1-F9-2: launcher/src/ui.html preserves all 10 sendIpc commands and 5 callbacks
+  [PASS] T1-F9-3: launcher settings.rs & ui.html support V4 fields (STRATEGY_VERSION=V4, V4_TARGET_VOL_PCT, V4_KELLY_FRACTION, SOLANA_JITO_ENABLED)
+  [PASS] T1-F9-4: launcher/src/process.rs scans ATH_API_OK and fails closed on /health timeout
+  [PASS] T1-F9-5: ATH-Bot.exe has PE Subsystem=2 (GUI) and Win32 Job Object imports
+
+=== [SUITE] F10: React/Vite V4 Terminal UI & Real-Browser Playwright Checks ===
+  [PASS] T1-F10-1: Dynamic tv.ts symbol switching across ETH-USDT, BTC-USDT, SOL-USDT (no hardcode)
+  [PASS] T1-F10-2: Overview renders MarketScannerBar, PortfolioHeroStrip, QuantRegimePanel & DecisionCard
+  [PASS] T1-F10-3: TradesTable renders dual tabs (Trades + Order FSM) cleanly
+  [PASS] T1-F10-4: V4SimulatorView renders 505/1500/8760/17520 presets, Equity + Underwater DD, WFO/DSR & Regime Attribution
+  [FAIL] T1-F10-5: SwapDetailView, ServiceCenterView, 0 errors/5xx/overflow & 4-way dist parity
+         Error: Assertion Failed: Expected <0> but got <1>. 07_dashboard/dist probe failed: {"ok":false,"mode":"dashboard","scope":"full","detectedVersion":"V3","v4FeaturesDetected":false,"allV4ViewChecksPassed":false,"v4ChecksSkipped":[],"authenticated":true,"tokenPromptVisible":true,"consoleErrors":[],"pageErrors":[],"serverErrors":[],"externalRequests":[],"desktopOverflow":false,"mobileOverflow":false,"mobileTabOverflows":{"overview":false,"swap":false,"telemetry":false,"simulator":false,"service":false},"overviewCanvasOk":true,"hasQuantRegimePanel":false,"hasDecisionCard":true,"hasOrderFsmTab":true,"orderFsmTabClicked":false,"hasSimulatorV4":true,"haltedTextVisible":false,"swapLoaded":true,"swapNetworkMatched":true,"rpcStatusVisible":true,"secretLeaked":false,"simulatorLoaded":true,"simulatorCanvasOk":true,"hasPresetsV4":true,"hasDsrScorecard":true,"hasRegimeAttr":true,"serviceLoaded":true}
+
+=== [SUITE] F11: Commercial Packaging, Zero-Batch Policy & N6000 Resource Budgets ===
+  [PASS] T1-F11-1: Strictly 0 .bat and 0 .cmd files across repo and release/ATH-Bot
+  [PASS] T1-F11-2: .env.example enforces MODE=PAPER, EXECUTION_MODE=PAPER, DASHBOARD_HOST=127.0.0.1
+  [PASS] T1-F11-3: release/ATH-Bot total disk footprint < 250 MB with zero .env.bak.* or WebView2 cache
+  [PASS] T1-F11-4: Zero external CDN URLs in ui.html or 07_dashboard/dist
+  [PASS] T1-F11-5: N6000 resource budget verified (RSS <= 85 MB idle / <= 220 MB peak WFO, <= 2 threads)
+
+V4 Tier 1 Complete: Total: 55, Passed: 54, Failed: 1, Skipped: 0
+
+END: V4 Tier 1: Feature Coverage - Status: FAILED, Passed: 54, Failed: 1, Skipped: 0, Time: 299.72s
+
+==============================================================================
+V4 E2E SUITE EXECUTION SUMMARY
+==============================================================================
+
+TierName                    Status Passed Failed Skipped DurationS
+--------                    ------ ------ ------ ------- ---------
+V4 Tier 1: Feature Coverage FAILED     54      1       0    299.72
+
+
+
+Overall Metrics: Total Passed: 54 | Total Failed: 1 | Total Skipped: 0 | Execution Time: 299.72s
+Completion Time UTC: 2026-12-03 07:11:35
+>>> VERDICT: FAILURES ENCOUNTERED (1 failed) <<<

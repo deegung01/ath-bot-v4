@@ -15,7 +15,9 @@
 
 pub mod allowlist;
 pub mod alloy_reader;
+pub mod arbitrum_exec;
 pub mod bootstrap;
+pub mod failover;
 pub mod gas_l1;
 pub mod mock;
 pub mod nonce;
@@ -25,5 +27,10 @@ pub mod types;
 pub mod wallet;
 pub mod writer;
 
+pub use failover::{
+    is_retryable_rpc_error, resolve_rpc_endpoints, rpc_host_only, sanitize_rpc_error,
+    FailoverChainReader, FailoverSlot, FailoverTelemetry, RpcEndpointConfig,
+    RpcEndpointTelemetry, DEFAULT_RECOVERY_COOLDOWN,
+};
 pub use types::{Address, BlockTag, ChainReader, StartupError, TokenSpec, TxReceipt, U256};
 

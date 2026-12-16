@@ -39,6 +39,203 @@ use crate::feeds::Feeds;
 pub const UNAUTHORIZED_DETAIL: &str =
     "thiếu/sai token: gửi header `Authorization: Bearer <DASHBOARD_AUTH_TOKEN>` (token KHÔNG bao giờ nằm trong URL)";
 
+/// Tham số V3/V4 có thể cập nhật nóng (runtime hot-config) qua `POST /api/config/runtime`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct V3RuntimeOverrides {
+    pub strategy_version: String,
+    pub network: String,
+    pub trading_pair: String,
+    pub strategy_profile: engine::v3_engine::StrategyProfile,
+    pub strategy_profile_label: String,
+    pub capital_mode: engine::v3_engine::CapitalMode,
+    pub order_size_pct: f64,
+    pub hard_sl_bps: f64,
+    pub trail_activate_bps: f64,
+    pub trail_distance_bps: f64,
+    pub max_gas_usd: f64,
+    pub target_vol_pct: f64,
+    pub kelly_fraction: f64,
+    pub solana_jito_enabled: bool,
+}
+
+impl V3RuntimeOverrides {
+    pub fn from_env_map(env: &BTreeMap<String, String>) -> Self {
+        let cfg = engine::v3_engine::V3Config::from_env(env);
+        let strategy_version = env
+            .get("STRATEGY_VERSION")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                if s.eq_ignore_ascii_case("V3") {
+                    "V3".to_string()
+                } else {
+                    "V4".to_string()
+                }
+            })
+            .unwrap_or_else(|| "V4".to_string());
+        let net = engine::config::Network::parse(
+            env.get("NETWORK").map(String::as_str),
+            env.get("CHAIN_ID").map(String::as_str),
+        );
+        let default_pair = if net.is_solana() {
+            "SOL-USDT"
+        } else {
+            "ETH-USDT"
+        };
+        let pair_raw = env
+            .get("TRADING_PAIR")
+            .or_else(|| env.get("V3_TRADING_PAIR"))
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_pair);
+        let (canonical_pair, _, _) = crate::feeds::normalize_trading_pair(pair_raw);
+        let strategy_profile = env
+            .get("STRATEGY_PROFILE")
+            .or_else(|| env.get("V3_STRATEGY_PROFILE"))
+            .and_then(|s| engine::v3_engine::StrategyProfile::from_str(s))
+            .unwrap_or(cfg.strategy_profile);
+        let profile_label = strategy_profile.as_str().to_string();
+        let target_vol_pct = env
+            .get("V4_TARGET_VOL_PCT")
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or(18.0)
+            .clamp(5.0, 60.0);
+        let kelly_fraction = env
+            .get("V4_KELLY_FRACTION")
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.35)
+            .clamp(0.05, 1.0);
+        let solana_jito_enabled = env
+            .get("SOLANA_JITO_ENABLED")
+            .map(|s| s.trim().eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        Self {
+            strategy_version,
+            network: net.as_str().to_string(),
+            trading_pair: canonical_pair.to_string(),
+            strategy_profile,
+            strategy_profile_label: profile_label,
+            capital_mode: cfg.capital_mode,
+            order_size_pct: cfg.order_size_pct.clamp(0.05, 0.95),
+            hard_sl_bps: cfg.hard_sl_bps.clamp(100.0, 1500.0),
+            trail_activate_bps: cfg.trail_activate_bps.clamp(100.0, 2000.0),
+            trail_distance_bps: cfg.trail_distance_bps.clamp(100.0, 1500.0),
+            max_gas_usd: cfg.max_gas_usd_per_tx.clamp(0.005, 1.0),
+            target_vol_pct,
+            kelly_fraction,
+            solana_jito_enabled,
+        }
+    }
+
+    pub fn network_enum(&self) -> engine::config::Network {
+        engine::config::Network::parse(Some(self.network.as_str()), None)
+    }
+
+    pub fn normalized_strategy_version(&self) -> &'static str {
+        if self.strategy_version.trim().eq_ignore_ascii_case("V3") {
+            "V3"
+        } else {
+            "V4"
+        }
+    }
+
+    /// Nạp từ `.env` rồi ghi đè từ bảng SQLite `runtime_config` (ưu tiên SQLite > .env > mặc định V4).
+    pub fn load_with_sqlite(env: &BTreeMap<String, String>, db_path: &std::path::Path) -> Self {
+        let mut base = Self::from_env_map(env);
+        if !db_path.is_file() {
+            return base;
+        }
+        let Ok(conn) = engine::db::open_file(db_path) else {
+            return base;
+        };
+        let _ = engine::db::migrate(&conn);
+        if let Ok(Some(row)) = engine::db::get_runtime_config(&conn, "runtime_overrides") {
+            if let Ok(saved) = serde_json::from_str::<Self>(&row.value_json) {
+                base = saved;
+            }
+        }
+        // Also allow granular individual keys if present
+        if let Ok(Some(row)) = engine::db::get_runtime_config(&conn, "strategy_version") {
+            if let Ok(v) = serde_json::from_str::<String>(&row.value_json) {
+                base.strategy_version = if v.trim().eq_ignore_ascii_case("V3") {
+                    "V3".to_string()
+                } else {
+                    "V4".to_string()
+                };
+            }
+        }
+        if let Ok(Some(row)) = engine::db::get_runtime_config(&conn, "network") {
+            if let Ok(v) = serde_json::from_str::<String>(&row.value_json) {
+                base.network = engine::config::Network::parse(Some(&v), None)
+                    .as_str()
+                    .to_string();
+            }
+        }
+        if let Ok(Some(row)) = engine::db::get_runtime_config(&conn, "trading_pair") {
+            if let Ok(v) = serde_json::from_str::<String>(&row.value_json) {
+                let (canonical, _, _) = crate::feeds::normalize_trading_pair(&v);
+                base.trading_pair = canonical.to_string();
+            }
+        }
+        base
+    }
+
+    pub fn persist_to_sqlite(
+        &self,
+        db_path: &std::path::Path,
+        now_ms: i64,
+    ) -> Result<(), String> {
+        if let Some(parent) = db_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("DB_DIR_CREATE: {e}"))?;
+            }
+        }
+        let conn = engine::db::open_file(db_path).map_err(|e| format!("DB_OPEN: {e}"))?;
+        engine::db::migrate(&conn).map_err(|e| format!("DB_MIGRATE: {e}"))?;
+        let full_json =
+            serde_json::to_string(self).map_err(|e| format!("JSON_SERIALIZE: {e}"))?;
+        engine::db::set_runtime_config(&conn, "runtime_overrides", &full_json, now_ms)
+            .map_err(|e| format!("DB_RUNTIME_CONFIG: {e}"))?;
+        let ver_json = serde_json::to_string(self.normalized_strategy_version())
+            .map_err(|e| format!("JSON_SERIALIZE: {e}"))?;
+        let net_json = serde_json::to_string(self.network_enum().as_str())
+            .map_err(|e| format!("JSON_SERIALIZE: {e}"))?;
+        let pair_json = serde_json::to_string(&self.trading_pair)
+            .map_err(|e| format!("JSON_SERIALIZE: {e}"))?;
+        let _ = engine::db::set_runtime_config(&conn, "strategy_version", &ver_json, now_ms);
+        let _ = engine::db::set_runtime_config(&conn, "network", &net_json, now_ms);
+        let _ = engine::db::set_runtime_config(&conn, "trading_pair", &pair_json, now_ms);
+        Ok(())
+    }
+
+    pub fn apply_to_v3_config(&self, cfg: &mut engine::v3_engine::V3Config) {
+        cfg.strategy_profile = self.strategy_profile;
+        cfg.capital_mode = self.capital_mode;
+        cfg.order_size_pct = self.order_size_pct.clamp(0.05, 0.95);
+        cfg.hard_sl_bps = self.hard_sl_bps.clamp(100.0, 1500.0);
+        cfg.trail_activate_bps = self.trail_activate_bps.clamp(100.0, 2000.0);
+        cfg.trail_distance_bps = self.trail_distance_bps.clamp(100.0, 1500.0);
+        cfg.max_gas_usd_per_tx = self.max_gas_usd.clamp(0.005, 1.0);
+    }
+}
+
+/// Trạng thái WFO job đang chạy hoặc mới hoàn thành gần nhất trong bộ nhớ tiến trình.
+pub struct ActiveWfoJob {
+    pub job_id: String,
+    pub pair: String,
+    pub status: String,
+    pub progress_pct: Arc<std::sync::atomic::AtomicUsize>,
+    pub started_ms: i64,
+    pub updated_ms: i64,
+    pub result: Option<Value>,
+    pub error: Option<String>,
+}
+
 /// Trạng thái chia sẻ của API.
 #[derive(Clone)]
 pub struct AppState {
@@ -53,6 +250,8 @@ pub struct AppState {
     pub env: Arc<BTreeMap<String, String>>,
     /// Cổng đọc chain (Alloy, CHỈ-ĐỌC) — hoặc mock khi không nối được RPC (xem `main`).
     pub reader: Arc<dyn ChainReader + Send + Sync>,
+    /// Multi-RPC failover reader (nếu cấu hình ít nhất 1 RPC endpoint).
+    pub failover: Option<Arc<engine::chain::FailoverChainReader>>,
     /// Client feed công khai OKX + Kraken.
     pub feeds: Arc<Feeds>,
     /// Thư mục chứa file `.env` (`argx/`) — mốc để giải đường dẫn TƯƠNG ĐỐI trong `.env`.
@@ -69,6 +268,30 @@ pub struct AppState {
     pub cache: Arc<ApiCache>,
     /// Trạng thái Telegram bot 2 chiều cục bộ (R3).
     pub telegram_status: crate::telegram::SharedTelegramStatus,
+    /// Chế độ triển khai (`CLOUD_MODE=true` trên Render/Cloud vs `false` trên Local Desktop).
+    pub cloud_mode: bool,
+    /// Trạng thái bản quyền thương mại hiện tại.
+    pub license: Arc<tokio::sync::RwLock<crate::license::LicenseInfo>>,
+    /// Cấu hình V3/V4 có thể cập nhật nóng qua `GET`/`POST /api/config/runtime`.
+    pub runtime_v3: Arc<tokio::sync::RwLock<V3RuntimeOverrides>>,
+    /// Allowlist Arbitrum One đã nạp (nếu có).
+    pub arbitrum_allowlist: Option<Arc<engine::chain::allowlist::ArbitrumAllowlistConfig>>,
+    /// Allowlist Solana Mainnet đã nạp (nếu có).
+    pub solana_allowlist: Option<Arc<engine::chain::allowlist::SolanaAllowlist>>,
+    /// Client Solana RPC (tạo khi có endpoint hợp lệ; giữ `None` nếu lỗi cấu hình).
+    pub solana_client: Option<
+        Arc<engine::chain::solana::SolanaChainClient<engine::chain::solana::HttpSolanaTransport>>,
+    >,
+    /// Ghi chú lỗi/trạng thái khởi tạo Solana RPC (không chứa bí mật).
+    pub solana_note: Option<String>,
+    /// Làn nonce Arbitrum dùng chung cho LIVE worker.
+    pub arbitrum_nonce_lane: Arc<std::sync::Mutex<Option<engine::chain::nonce::NonceLane>>>,
+    /// Cờ khoá đơn luồng WFO (1 job tại một thời điểm — N6000 4GB RAM guard).
+    pub wfo_active: Arc<std::sync::atomic::AtomicBool>,
+    /// Trạng thái WFO job hiện tại.
+    pub wfo_job: Arc<tokio::sync::RwLock<Option<ActiveWfoJob>>>,
+    /// Đánh thức worker nền ngay khi `/api/config/runtime` đổi cấu hình.
+    pub worker_wakeup: Arc<tokio::sync::Notify>,
 }
 
 /// Một slot cache: (thời điểm nạp, khoá (vd `tf/bars`), payload JSON). `tokio::sync::Mutex` để giữ
@@ -76,12 +299,15 @@ pub struct AppState {
 /// chờ rồi ăn cache — chống stampede mà không spawn thread nào).
 pub type CacheSlot = tokio::sync::Mutex<Option<(Instant, String, Value)>>;
 
-/// Ba slot cache của API (mỗi endpoint một slot — khoá riêng, không tranh chấp chéo).
+/// Các slot cache của API (mỗi endpoint một slot — khoá riêng, không tranh chấp chéo).
 #[derive(Debug)]
 pub struct ApiCache {
     pub market: CacheSlot,
     pub status: CacheSlot,
     pub candles: CacheSlot,
+    pub scanner: CacheSlot,
+    pub v3_signal: CacheSlot,
+    pub v4_signal: CacheSlot,
 }
 
 impl ApiCache {
@@ -90,6 +316,9 @@ impl ApiCache {
             market: CacheSlot::default(),
             status: CacheSlot::default(),
             candles: CacheSlot::default(),
+            scanner: CacheSlot::default(),
+            v3_signal: CacheSlot::default(),
+            v4_signal: CacheSlot::default(),
         }
     }
 }
@@ -219,6 +448,14 @@ impl AppState {
         self.data_dir().join("paper-summary.json")
     }
 
+    /// File heartbeat (`HEARTBEAT_FILE`, mặc định `<DATA_DIR>/heartbeat.json`).
+    pub fn heartbeat_file(&self) -> PathBuf {
+        match self.env_str("HEARTBEAT_FILE") {
+            Some(raw) => resolve_dir(Some(raw), &self.base_dir, "data/heartbeat.json"),
+            None => self.data_dir().join("heartbeat.json"),
+        }
+    }
+
     /// Đường dẫn file HALT của `.env`, giải theo thư mục chứa `.env` — **cùng luật của lõi**
     /// (`engine::kill_switch::resolve_halt_file`, port `load.ts:384`), KHÔNG có bản sao thứ hai ở API.
     pub fn halt_file(&self) -> PathBuf {
@@ -262,6 +499,7 @@ pub fn router(state: AppState) -> Router {
         .route("/health", get(crate::status::health_handler))
         .route("/api/status", get(crate::status::status_handler))
         .route("/api/market", get(crate::market::market_handler))
+        .route("/api/market/scanner", get(crate::v3_live::market_scanner_handler))
         .route("/api/candles", get(crate::market::candles_handler))
         .route("/api/ledger", get(crate::ledger::ledger_handler))
         .route("/api/trades", get(crate::ledger::trades_handler))
@@ -269,6 +507,27 @@ pub fn router(state: AppState) -> Router {
         .route("/api/decisions", get(crate::ledger::decisions_handler))
         .route("/api/alerts", get(crate::ledger::alerts_handler))
         .route("/api/telegram/status", get(crate::telegram::telegram_status_handler))
+        .route("/api/v3/signal", get(crate::v3_live::v3_signal_handler))
+        .route("/api/v3/backtest", get(crate::v3_live::v3_backtest_handler))
+        .route("/api/v4/signal", get(crate::v4_live::v4_signal_handler))
+        .route("/api/v4/portfolio", get(crate::v4_live::v4_portfolio_handler))
+        .route("/api/v4/backtest", post(crate::v4_live::v4_backtest_handler))
+        .route("/api/v4/wfo", post(crate::v4_live::v4_wfo_start_handler))
+        .route("/api/v4/wfo/{job_id}", get(crate::v4_live::v4_wfo_status_handler))
+        .route("/api/orders", get(crate::v4_live::orders_handler))
+        .route("/api/license/status", get(crate::license::license_status_handler))
+        .route("/api/license/activate", post(crate::license::license_activate_handler))
+        .route("/api/service/info", get(crate::license::service_info_handler))
+        .route("/api/support/diagnostics", get(crate::license::support_diagnostics_handler))
+        .route("/api/fleet/instances", get(crate::license::fleet_instances_handler))
+        .route("/api/config/summary", get(crate::license::config_summary_handler))
+        .route(
+            "/api/config/runtime",
+            get(crate::license::config_runtime_get_handler)
+                .post(crate::license::config_runtime_handler),
+        )
+        .route("/api/execution/readiness", get(crate::v3_live::execution_readiness_handler))
+        .route("/api/paper/reset", post(crate::v3_live::paper_reset_handler))
         // Công tắc dừng: `/api/halt` = GHI file HALT (POST) và XOÁ nó (DELETE); `/api/resume` = XOÁ.
         // `/halt` + `/resume` là alias ĐÚNG TÊN spec (§L12 "POST /halt") — cùng handler, cùng luật token.
         .route(
@@ -282,8 +541,44 @@ pub fn router(state: AppState) -> Router {
             let service = static_service.clone();
             async move { static_or_404(service, request).await }
         })
+        .layer(axum::middleware::from_fn(cloud_cors_middleware))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+async fn cloud_cors_middleware(
+    request: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let origin = std::env::var("CORS_ALLOWED_ORIGIN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let Some(allowed_origin) = origin else {
+        return next.run(request).await;
+    };
+
+    let is_preflight = request.method() == axum::http::Method::OPTIONS;
+    let mut response = if is_preflight {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        next.run(request).await
+    };
+
+    let headers = response.headers_mut();
+    if let Ok(val) = axum::http::HeaderValue::from_str(&allowed_origin) {
+        headers.insert(axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, val);
+    }
+    headers.insert(
+        axum::http::header::ACCESS_CONTROL_ALLOW_HEADERS,
+        axum::http::HeaderValue::from_static("Authorization, Content-Type"),
+    );
+    headers.insert(
+        axum::http::header::ACCESS_CONTROL_ALLOW_METHODS,
+        axum::http::HeaderValue::from_static("GET, POST, DELETE, OPTIONS"),
+    );
+    response
 }
 
 /// Phục vụ tệp tĩnh nếu có; còn lại trả **404 JSON** `{error, detail}` (route sai phải nói rõ, không im).
@@ -296,7 +591,7 @@ async fn static_or_404(service: ServeDir, request: Request) -> Response {
             Json(json!({
                 "error": "not_found",
                 "detail": format!(
-                    "không có route/tệp `{path}` — API: /health, /api/{{status,market,candles,ledger,trades,cycles,decisions,alerts}}, \
+                    "không có route/tệp `{path}` — API: /health, /api/{{status,market,candles,ledger,trades,cycles,decisions,alerts,orders,telegram/status,v3/signal,v3/backtest,v4/signal,v4/portfolio,v4/backtest,v4/wfo,config/runtime}}, \
                      POST/DELETE /api/halt, POST /api/resume, POST /halt, POST /resume"
                 )
             })),
@@ -443,8 +738,14 @@ WATCHDOG_ENABLED=true\r\n";
     /// `Feeds` dựng được trong ngữ cảnh async vì client HTTP của nó là **lười** (xem `feeds.rs`): chỉ
     /// dựng khi thật sự gọi mạng, mà mọi lời gọi mạng đều đi qua `spawn_blocking`.
     pub fn test_state() -> AppState {
-        let config = load_from_env_text(ENV_TEXT).expect("cấu hình test phải hợp lệ");
-        let env = Arc::new(engine::config::parse_env(ENV_TEXT));
+        state_with_env(ENV_TEXT)
+    }
+
+    pub fn state_with_env(env_text: &str) -> AppState {
+        let config = load_from_env_text(env_text).expect("cấu hình test phải hợp lệ");
+        let env = Arc::new(engine::config::parse_env(env_text));
+        let license = crate::license::resolve_initial_license(&env, false);
+        let runtime_v3 = V3RuntimeOverrides::from_env_map(&env);
         AppState {
             token: config.dashboard.token().to_string(),
             config,
@@ -453,6 +754,7 @@ WATCHDOG_ENABLED=true\r\n";
                 "mock-test",
                 "chain: mock trong test",
             )),
+            failover: None,
             feeds: Arc::new(Feeds::new().expect("client feed")),
             base_dir: Arc::new(PathBuf::from(concat!(
                 env!("CARGO_MANIFEST_DIR"),
@@ -464,6 +766,17 @@ WATCHDOG_ENABLED=true\r\n";
             chain_note: Some("chain: mock trong test".to_string()),
             cache: Arc::new(ApiCache::new()),
             telegram_status: Arc::new(tokio::sync::RwLock::new(crate::telegram::TelegramBotStatus::default())),
+            cloud_mode: false,
+            license: Arc::new(tokio::sync::RwLock::new(license)),
+            runtime_v3: Arc::new(tokio::sync::RwLock::new(runtime_v3)),
+            arbitrum_allowlist: None,
+            solana_allowlist: None,
+            solana_client: None,
+            solana_note: Some("solana: mock trong test".to_string()),
+            arbitrum_nonce_lane: Arc::new(std::sync::Mutex::new(None)),
+            wfo_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            wfo_job: Arc::new(tokio::sync::RwLock::new(None)),
+            worker_wakeup: Arc::new(tokio::sync::Notify::new()),
         }
     }
 }

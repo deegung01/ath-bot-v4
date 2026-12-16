@@ -20,13 +20,19 @@
 import { useEffect, useState, type ReactNode } from 'react';
 
 import { Header, type DashboardTab } from './Header';
-import { describeFailure } from './api';
+import { describeFailure, getApiBase } from './api';
 import { CANDLE_BARS } from './chart/tv';
 import { DecisionCard } from './components/DecisionCard';
 import { EventLogTicker } from './components/EventLogTicker';
+import { MarketScannerBar, type SupportedTradingPair } from './components/MarketScannerBar';
+import { PortfolioHeroStrip } from './components/PortfolioHeroStrip';
+import { QuantRegimePanel } from './components/QuantRegimePanel';
+import { QuickPresetsCard } from './components/QuickPresetsCard';
 import { StatusPanel } from './components/StatusPanel';
+import { TelegramWidget } from './components/TelegramWidget';
 import { TradesTable } from './components/TradesTable';
 import { TradingViewWrapper } from './components/TradingViewWrapper';
+import { Btn, Pill } from './components/ui';
 import {
   ALERTS_POLL_MS,
   CANDLES_POLL_MS,
@@ -47,8 +53,24 @@ import { PricesSection } from './sections/PricesSection';
 import { StatusSection } from './sections/StatusSection';
 import { SwapSection } from './sections/SwapSection';
 import { VolumeSection } from './sections/VolumeSection';
-import type { AlertsPayload, CandlesPayload, DashboardStatus, HealthPayload, LedgerPayload, MarketPayload } from './types';
+import type {
+  AlertsPayload,
+  CandlesPayload,
+  ConfigSummaryPayload,
+  DashboardStatus,
+  ExecutionReadinessPayload,
+  HealthPayload,
+  LedgerPayload,
+  LicenseStatusPayload,
+  MarketPayload,
+  MarketScannerPayload,
+  OrdersPayload,
+  V4PortfolioPayload,
+  V4SignalPayload
+} from './types';
+import { ServiceCenterView } from './views/ServiceCenterView';
 import { SwapDetailView } from './views/SwapDetailView';
+import { V4SimulatorView } from './views/V4SimulatorView';
 
 /** Số dòng sổ lệnh xin mỗi lần đọc (brief §1: `/api/ledger?limit=50`). */
 const LEDGER_LIMIT = 50;
@@ -71,11 +93,14 @@ export default function App(): ReactNode {
   const [draft, setDraft] = useState('');
   const [token, setToken] = useState('');
   const [selectedNetwork, setSelectedNetwork] = useState<string | null>(null);
+  const [chartPair, setChartPair] = useState<SupportedTradingPair>('ETH-USDT');
   const [tf, setTf] = useState('1H');
   const [range, setRange] = useState('today');
   const [activeTab, setActiveTab] = useState<DashboardTab>('overview');
-  const nowMs = useClockMs(1000);
+  const nowMs = useClockMs(5000);
   const visible = useVisibility();
+  const isOverview = activeTab === 'overview';
+  const needsLiveMarket = isOverview || activeTab === 'telemetry';
 
   // Bắt sự kiện đổi hash (#swap, #status, #chart...) để tự chuyển tab tương ứng mà không mất link neo
   useEffect(() => {
@@ -98,10 +123,46 @@ export default function App(): ReactNode {
 
   const health = usePoll<HealthPayload>('/health', HEALTH_POLL_MS, token, { publicAccess: true });
   const status = usePoll<DashboardStatus>('/api/status', STATUS_POLL_MS, token);
-  const market = usePoll<MarketPayload>('/api/market', MARKET_POLL_MS, token);
-  const ledger = usePoll<LedgerPayload>(`/api/ledger?range=${encodeURIComponent(range)}&limit=${LEDGER_LIMIT}`, LEDGER_POLL_MS, token);
-  const candles = usePoll<CandlesPayload>(`/api/candles?tf=${encodeURIComponent(tf)}&bars=${CANDLE_BARS}`, CANDLES_POLL_MS, token);
-  const alerts = usePoll<AlertsPayload>('/api/alerts', ALERTS_POLL_MS, token);
+  const market = usePoll<MarketPayload>(
+    needsLiveMarket || activeTab === 'swap' ? '/api/market' : null,
+    MARKET_POLL_MS,
+    token
+  );
+  const ledger = usePoll<LedgerPayload>(
+    needsLiveMarket || activeTab === 'swap'
+      ? `/api/ledger?range=${encodeURIComponent(range)}&limit=${LEDGER_LIMIT}`
+      : null,
+    LEDGER_POLL_MS,
+    token
+  );
+  const candles = usePoll<CandlesPayload>(
+    needsLiveMarket
+      ? `/api/candles?tf=${encodeURIComponent(tf)}&bars=${CANDLE_BARS}&pair=${encodeURIComponent(chartPair)}`
+      : null,
+    CANDLES_POLL_MS,
+    token
+  );
+  const alerts = usePoll<AlertsPayload>(needsLiveMarket ? '/api/alerts' : null, ALERTS_POLL_MS, token);
+  const v4Signal = usePoll<V4SignalPayload>(
+    needsLiveMarket || activeTab === 'swap' ? `/api/v4/signal?pair=${encodeURIComponent(chartPair)}` : null,
+    MARKET_POLL_MS,
+    token
+  );
+  const v4Portfolio = usePoll<V4PortfolioPayload>(isOverview ? '/api/v4/portfolio' : null, STATUS_POLL_MS, token);
+  const orders = usePoll<OrdersPayload>(isOverview ? `/api/orders?limit=${LEDGER_LIMIT}` : null, LEDGER_POLL_MS, token);
+  const license = usePoll<LicenseStatusPayload>(
+    isOverview || activeTab === 'service' ? '/api/license/status' : null,
+    ALERTS_POLL_MS,
+    token
+  );
+  const scanner = usePoll<MarketScannerPayload>(isOverview ? '/api/market/scanner' : null, ALERTS_POLL_MS, token);
+  const configSummary = usePoll<ConfigSummaryPayload>(
+    isOverview || activeTab === 'swap' ? '/api/config/summary' : null,
+    ALERTS_POLL_MS,
+    token
+  );
+  const readiness = usePoll<ExecutionReadinessPayload>(isOverview ? '/api/execution/readiness' : null, ALERTS_POLL_MS, token);
+  const activePair = configSummary.data?.tradingPair ?? scanner.data?.activePair ?? 'ETH-USDT';
 
   const unauthorized = status.error !== null && status.error.status === 401 ? describeFailure(status.error) : null;
 
@@ -110,11 +171,13 @@ export default function App(): ReactNode {
     health.refresh();
     status.refresh();
     market.refresh();
+    v4Portfolio.refresh();
   };
-  /** Nút "Đọc lại" của thẻ quyết định: chỉ hai nguồn nuôi thẻ quyết định. */
+  /** Nút "Đọc lại" của thẻ quyết định: làm mới status, market và v4Signal. */
   const refreshDecision = (): void => {
     status.refresh();
     market.refresh();
+    v4Signal.refresh();
   };
 
   return (
@@ -140,10 +203,19 @@ export default function App(): ReactNode {
         activeTab={activeTab}
         onTabChange={(tab) => {
           setActiveTab(tab);
+          if (tab === 'swap') {
+            market.refresh();
+          }
           window.scrollTo({ top: 0, behavior: 'smooth' });
         }}
         network={selectedNetwork ?? status.data?.network ?? market.data?.swap?.network}
-        onSelectNetwork={setSelectedNetwork}
+        onSelectNetwork={(net) => {
+          setSelectedNetwork(net);
+          status.refresh();
+          market.refresh();
+          v4Signal.refresh();
+          v4Portfolio.refresh();
+        }}
         gasGwei={status.data?.gasGwei}
         priorityFeeMicroLamports={status.data?.priorityFeeMicroLamports ?? market.data?.swap?.priorityFeeMicroLamports}
         computeUnits={status.data?.computeUnits ?? market.data?.swap?.computeUnits}
@@ -152,22 +224,79 @@ export default function App(): ReactNode {
         explorer={ledger.data?.explorer}
         tokenIn={market.data?.pool?.pair?.tokenIn}
         tokenOut={market.data?.pool?.pair?.tokenOut}
-        walletAddress={status.data?.wallet?.address}
-        nowMs={nowMs}
+        mode={status.data?.mode}
+        strategyVersion={v4Signal.data?.strategyVersion ?? status.data?.strategyVersion ?? 'V4'}
+        halted={status.data?.halted}
+        licenseTier={license.data?.planTier}
+        deploymentMode={license.data?.deploymentMode ?? (v4Signal.data?.cloudMode ? 'CLOUD' : 'LOCAL')}
       />
       <main className="main">
-        {/* TAB 1: TỔNG QUAN — Lưới 3 cột chuẩn 260px | 1fr | 340px theo mau_thiet_ke/tongquan.html */}
+        {/* TAB 1: TỔNG QUAN — Chart-First Cockpit V4 (Live Scanner + 1fr Chart-First | 360px Presets & Status) */}
         {activeTab === 'overview' && (
-          <div className="flex flex-col gap-xl">
-            <div className="grid3">
-              <aside className="col" aria-label="Cột trạng thái: MODE, GAS, RISK, EQUITY, TIER">
-                <StatusPanel status={status} alerts={alerts} health={health} market={market} nowMs={nowMs} onRefresh={refreshStatus} />
-              </aside>
+          <>
+            <MarketScannerBar
+              token={token}
+              scanner={scanner}
+              v4Portfolio={v4Portfolio}
+              selectedPair={chartPair}
+              activePair={activePair}
+              onSelectPair={setChartPair}
+              onActivated={(pair) => {
+                setChartPair(pair);
+                scanner.refresh();
+                configSummary.refresh();
+                status.refresh();
+                v4Signal.refresh();
+                v4Portfolio.refresh();
+                candles.refresh();
+              }}
+            />
+            <PortfolioHeroStrip
+              token={token}
+              status={status}
+              ledger={ledger}
+              v4Portfolio={v4Portfolio}
+              v4Signal={v4Signal}
+              configSummary={configSummary.data}
+              readiness={readiness.data}
+              activePair={activePair}
+              onReset={() => {
+                status.refresh();
+                ledger.refresh();
+                v4Signal.refresh();
+                v4Portfolio.refresh();
+              }}
+            />
+            <div className="grid2-overview">
+              <div className="col" aria-label="Biểu đồ nến trung tâm, quyết định và bộ lọc định lượng V4">
+                <section className="card flex flex-col gap-3 min-w-0" aria-label="Biểu đồ nến">
+                  <div className="flex items-center justify-between gap-2 flex-wrap min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap min-w-0">
+                      <h2 className="lbl m-0">
+                        {chartPair.replace('-', ' / ')} · {tf}
+                      </h2>
+                      <Pill tone={activePair === chartPair ? 'ok' : 'default'}>
+                        {activePair === chartPair ? 'Cặp đang chạy' : 'Xem trước'}
+                      </Pill>
+                    </div>
+                    <Pill title="Chiến lược V4 · Online Bayesian Regime + EMA 168 / 480">V4 · EMA 168 / 480</Pill>
+                  </div>
+                  <TradingViewWrapper
+                    compact
+                    pair={chartPair}
+                    candles={candles}
+                    tf={tf}
+                    onTfChange={setTf}
+                    height={360}
+                    v4Signal={v4Signal.data}
+                  />
+                </section>
 
-              <div className="col" aria-label="Cột quyết định, KPI và biểu đồ nến">
                 <DecisionCard
                   status={status}
                   market={market}
+                  v4Signal={v4Signal}
+                  activePair={activePair}
                   nowMs={nowMs}
                   onRefresh={refreshDecision}
                   onViewSwapDetail={() => {
@@ -176,50 +305,43 @@ export default function App(): ReactNode {
                   }}
                 />
 
-                <section className="card flex flex-col gap-md min-w-0" aria-label="Biểu đồ nến">
-                  <div className="flex items-center gap-md flex-wrap min-w-0">
-                    <h2 className="lbl m-0">Biểu đồ nến</h2>
-                    <span className="grow" />
-                    <a
-                      href="#chart"
-                      onClick={(e) => {
-                        e.preventDefault();
-                        setActiveTab('telemetry');
-                        setTimeout(() => {
-                          const el = document.getElementById('chart');
-                          el?.scrollIntoView({ behavior: 'smooth' });
-                        }, 50);
-                      }}
-                    >
-                      chi tiết §3 (đối chiếu 2 nguồn) ↓
-                    </a>
-                  </div>
-                  <TradingViewWrapper candles={candles} tf={tf} onTfChange={setTf} height={280} />
-                </section>
+                <QuantRegimePanel v4Signal={v4Signal} onRefresh={() => v4Signal.refresh()} />
               </div>
 
-              <aside className="col" aria-label="Cột giao dịch: bảng lọc, tổng PnL, cảnh báo nguồn">
-                <TradesTable poll={ledger} range={range} onRangeChange={setRange} nowMs={nowMs} />
+              <aside className="col" aria-label="Cấu hình nhanh, tài khoản và sổ lệnh giao dịch">
+                <QuickPresetsCard
+                  token={token}
+                  configSummary={configSummary.data}
+                  onApplied={() => {
+                    configSummary.refresh();
+                    status.refresh();
+                    v4Signal.refresh();
+                  }}
+                />
+                <StatusPanel
+                  status={status}
+                  alerts={alerts}
+                  health={health}
+                  market={market}
+                  v4Signal={v4Signal}
+                  v4Portfolio={v4Portfolio}
+                  nowMs={nowMs}
+                  onRefresh={refreshStatus}
+                />
+                <TradesTable poll={ledger} orders={orders} range={range} onRangeChange={setRange} nowMs={nowMs} />
               </aside>
             </div>
-
-            {/* Nhật ký luồng sự kiện thời gian thực (Event Log Ticker) */}
-            <EventLogTicker
-              token={token}
-              ledger={ledger}
-              status={status}
-              alerts={alerts}
-              nowMs={nowMs}
-            />
-          </div>
+          </>
         )}
 
-        {/* TAB 2: CHI TIẾT SWAP — Lưới 2 cột 1.5fr : 1fr theo mau_thiet_ke/chi_tiet_swap.html */}
+        {/* TAB 2: CHI TIẾT SWAP — Lưới 2 cột 1.5fr : 1fr */}
         {activeTab === 'swap' && (
           <SwapDetailView
             market={market}
             explorerBase={ledger.data?.explorer ?? null}
             network={selectedNetwork ?? status.data?.network ?? market.data?.swap?.network}
+            v4Signal={v4Signal.data}
+            configSummary={configSummary.data}
             nowMs={nowMs}
             onBack={() => {
               setActiveTab('overview');
@@ -228,32 +350,41 @@ export default function App(): ReactNode {
           />
         )}
 
-        {/* TAB 3: KỸ THUẬT / TELEMETRY — Giữ nguyên 100% 11 khối neo id và dữ liệu chẩn đoán host */}
+        {/* TAB 3: KỸ THUẬT / TELEMETRY — Giữ nguyên 100% 11 khối neo id và Event Log Ticker */}
         {activeTab === 'telemetry' && (
           <>
             <div className="flex items-center justify-between gap-md flex-wrap mb-sm min-w-0">
-              <h2 className="appendix-title m-0 p-0 border-0">
-                Kỹ thuật / Telemetry — spec 10 mục · chỉ báo §166 + host · ghi chú nguồn
-              </h2>
-              <button
-                type="button"
-                className="btn btn2 btn-sm"
+              <div className="flex items-center gap-3 flex-wrap">
+                <h2 className="appendix-title m-0 p-0 border-0">
+                  Chẩn đoán Hệ thống &amp; Telemetry (Chi tiết kỹ thuật)
+                </h2>
+                <TelegramWidget token={token} nowMs={nowMs} />
+              </div>
+              <Btn
+                small
                 onClick={() => {
                   setActiveTab('overview');
                   window.scrollTo({ top: 0, behavior: 'smooth' });
                 }}
               >
                 ← Quay lại Tổng quan
-              </button>
+              </Btn>
             </div>
+            <EventLogTicker
+              token={token}
+              ledger={ledger}
+              status={status}
+              alerts={alerts}
+              nowMs={nowMs}
+            />
             <div className="dash">
               <StatusSection poll={status} nowMs={nowMs} />
-              <LatencySection market={market} nowMs={nowMs} />
+              <LatencySection market={market} status={status} nowMs={nowMs} />
               <PoolSection market={market} explorerBase={ledger.data?.explorer ?? null} />
               <PricesSection market={market} />
               <VolumeSection market={market} />
               <LiquiditySection market={market} />
-              <ChartSection candles={candles} tf={tf} onTfChange={setTf} />
+              <ChartSection candles={candles} tf={tf} onTfChange={setTf} pair={chartPair} v4Signal={v4Signal} />
               <SwapSection market={market} />
               <LedgerSection poll={ledger} range={range} onRangeChange={setRange} nowMs={nowMs} />
               <AlertsSection alerts={alerts} status={status} />
@@ -262,9 +393,41 @@ export default function App(): ReactNode {
           </>
         )}
 
+        {/* TAB 4: MÔ PHỎNG V4 (BACKTEST, PURGED WFO & WHAT-IF SIMULATOR) */}
+        {activeTab === 'simulator' && (
+          <V4SimulatorView
+            token={token}
+            onBack={() => {
+              setActiveTab('overview');
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
+          />
+        )}
+
+        {/* TAB 5: DỊCH VỤ & BẢN QUYỀN THƯƠNG MẠI (CLOUD + LOCAL) */}
+        {activeTab === 'service' && (
+          <ServiceCenterView
+            token={token}
+            license={license}
+            onRefreshAll={() => {
+              health.refresh();
+              status.refresh();
+              market.refresh();
+              license.refresh();
+              configSummary.refresh();
+              scanner.refresh();
+              v4Signal.refresh();
+              v4Portfolio.refresh();
+            }}
+            onBack={() => {
+              setActiveTab('overview');
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
+          />
+        )}
+
         <footer className="rules">
-          luật cứng: dashboard chỉ nói chuyện với 127.0.0.1 · token không vào URL (đi qua header `Authorization`) · chỉ đọc, không ký, không
-          phát · mọi con số kèm nguồn + thời điểm; giá trị thiếu hiện “—” kèm lý do.
+          Nguyên tắc an toàn: Kết nối {getApiBase() === '' ? 'loopback 127.0.0.1' : getApiBase()} · Token chỉ lưu trong bộ nhớ phiên (Authorization header) · Quyền chỉ đọc · Mọi số liệu kèm nguồn và mốc thời gian thực.
         </footer>
       </main>
     </div>

@@ -495,6 +495,385 @@ pub fn recover_on_startup(p: &RecoveryPorts<'_>) -> rusqlite::Result<RecoveryRes
     })
 }
 
+// ───────────────────────────── V4 12-STATE ORDER FSM & RECOVERY ─────────────────────────────
+
+/// 12-state Order FSM (R3 / §2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum OrderState {
+    Created,
+    Quoted,
+    Approved,
+    Signed,
+    Broadcast,
+    Confirming,
+    Confirmed,
+    Failed,
+    Expired,
+    Cancelled,
+    Unknown,
+    Reconciled,
+}
+
+impl OrderState {
+    pub const ALL: [OrderState; 12] = [
+        OrderState::Created,
+        OrderState::Quoted,
+        OrderState::Approved,
+        OrderState::Signed,
+        OrderState::Broadcast,
+        OrderState::Confirming,
+        OrderState::Confirmed,
+        OrderState::Failed,
+        OrderState::Expired,
+        OrderState::Cancelled,
+        OrderState::Unknown,
+        OrderState::Reconciled,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            OrderState::Created => "CREATED",
+            OrderState::Quoted => "QUOTED",
+            OrderState::Approved => "APPROVED",
+            OrderState::Signed => "SIGNED",
+            OrderState::Broadcast => "BROADCAST",
+            OrderState::Confirming => "CONFIRMING",
+            OrderState::Confirmed => "CONFIRMED",
+            OrderState::Failed => "FAILED",
+            OrderState::Expired => "EXPIRED",
+            OrderState::Cancelled => "CANCELLED",
+            OrderState::Unknown => "UNKNOWN",
+            OrderState::Reconciled => "RECONCILED",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "CREATED" => Some(OrderState::Created),
+            "QUOTED" => Some(OrderState::Quoted),
+            "APPROVED" => Some(OrderState::Approved),
+            "SIGNED" => Some(OrderState::Signed),
+            "BROADCAST" => Some(OrderState::Broadcast),
+            "CONFIRMING" => Some(OrderState::Confirming),
+            "CONFIRMED" => Some(OrderState::Confirmed),
+            "FAILED" => Some(OrderState::Failed),
+            "EXPIRED" => Some(OrderState::Expired),
+            "CANCELLED" => Some(OrderState::Cancelled),
+            "UNKNOWN" => Some(OrderState::Unknown),
+            "RECONCILED" => Some(OrderState::Reconciled),
+            _ => None,
+        }
+    }
+
+    /// True for the exact 7 states protected by `idx_orders_active_per_pair`.
+    pub const fn is_active(self) -> bool {
+        matches!(
+            self,
+            OrderState::Created
+                | OrderState::Quoted
+                | OrderState::Approved
+                | OrderState::Signed
+                | OrderState::Broadcast
+                | OrderState::Confirming
+                | OrderState::Unknown
+        )
+    }
+
+    /// True when no further state transitions are permitted.
+    pub const fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            OrderState::Failed
+                | OrderState::Expired
+                | OrderState::Cancelled
+                | OrderState::Reconciled
+        )
+    }
+
+    /// True when startup recovery must inspect chain state before allowing new entries.
+    pub const fn requires_startup_recovery(self) -> bool {
+        matches!(
+            self,
+            OrderState::Signed
+                | OrderState::Broadcast
+                | OrderState::Confirming
+                | OrderState::Unknown
+        )
+    }
+
+    /// Validates whether `self -> next` is a legal FSM edge.
+    pub const fn can_transition_to(self, next: OrderState) -> bool {
+        matches!(
+            (self, next),
+            (
+                OrderState::Created,
+                OrderState::Quoted | OrderState::Cancelled | OrderState::Failed
+            ) | (
+                OrderState::Quoted,
+                OrderState::Approved | OrderState::Cancelled | OrderState::Expired | OrderState::Failed
+            ) | (
+                OrderState::Approved,
+                OrderState::Signed | OrderState::Cancelled | OrderState::Expired | OrderState::Failed
+            ) | (
+                OrderState::Signed,
+                OrderState::Broadcast
+                    | OrderState::Confirming
+                    | OrderState::Confirmed
+                    | OrderState::Unknown
+                    | OrderState::Expired
+                    | OrderState::Cancelled
+                    | OrderState::Failed
+            ) | (
+                OrderState::Broadcast,
+                OrderState::Confirming
+                    | OrderState::Confirmed
+                    | OrderState::Failed
+                    | OrderState::Expired
+                    | OrderState::Unknown
+            ) | (
+                OrderState::Confirming,
+                OrderState::Confirmed | OrderState::Failed | OrderState::Expired | OrderState::Unknown
+            ) | (
+                OrderState::Unknown,
+                OrderState::Confirming
+                    | OrderState::Confirmed
+                    | OrderState::Failed
+                    | OrderState::Expired
+                    | OrderState::Reconciled
+            ) | (OrderState::Confirmed, OrderState::Reconciled)
+        )
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum OrderFsmError {
+    #[error("order not found: {0}")]
+    NotFound(String),
+    #[error("unknown stored order status: {0}")]
+    UnknownStoredStatus(String),
+    #[error("illegal order state transition: {from:?} -> {to:?}")]
+    InvalidTransition { from: OrderState, to: OrderState },
+    #[error("concurrent order modification on {id}")]
+    ConcurrentModification { id: String },
+    #[error("sqlite storage error: {0}")]
+    Storage(#[from] rusqlite::Error),
+}
+
+/// Validates FSM transition and applies optimistic CAS update in SQLite.
+pub fn transition_order(
+    conn: &Connection,
+    order_id: &str,
+    to: OrderState,
+    patch: &db::OrderPatch,
+    now_ms: i64,
+) -> Result<OrderState, OrderFsmError> {
+    let row = db::get_order(conn, order_id)?
+        .ok_or_else(|| OrderFsmError::NotFound(order_id.to_string()))?;
+    let from = OrderState::parse(&row.status)
+        .ok_or_else(|| OrderFsmError::UnknownStoredStatus(row.status.clone()))?;
+    if !from.can_transition_to(to) {
+        return Err(OrderFsmError::InvalidTransition { from, to });
+    }
+    let updated = db::update_order_status_cas(
+        conn,
+        order_id,
+        from.as_str(),
+        to.as_str(),
+        patch,
+        now_ms,
+    )?;
+    if !updated {
+        return Err(OrderFsmError::ConcurrentModification {
+            id: order_id.to_string(),
+        });
+    }
+    Ok(to)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OrderChainStatus {
+    Confirmed {
+        amount_out: Option<String>,
+        tx_hash: Option<String>,
+    },
+    Reverted {
+        error_code: Option<String>,
+        error_message: Option<String>,
+    },
+    Expired {
+        reason: String,
+    },
+    StillPending,
+    Unknown {
+        reason: String,
+    },
+}
+
+pub trait OrderChainReader {
+    fn inspect_order(&self, order: &db::OrderRow) -> OrderChainStatus;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrderRecoveryItem {
+    pub order_id: String,
+    pub client_order_id: String,
+    pub network: String,
+    pub pair: String,
+    pub from: OrderState,
+    pub to: OrderState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrderRecoveryReport {
+    pub checked: usize,
+    pub resolved: usize,
+    pub transitions: Vec<OrderRecoveryItem>,
+    pub unresolved_order_ids: Vec<String>,
+    pub breaker: BreakerState,
+    pub entry_allowed: bool,
+}
+
+/// Reconciles `SIGNED`, `BROADCAST`, `CONFIRMING`, `UNKNOWN` orders on startup.
+/// Never blind-retries; trips `BreakerCode::UnknownTxState` on uncertain outcomes.
+pub fn recover_orders_on_startup(
+    conn: &Connection,
+    reader: &dyn OrderChainReader,
+    now_ms: i64,
+    idle_breaker: BreakerState,
+) -> Result<OrderRecoveryReport, OrderFsmError> {
+    let orders = db::list_recoverable_orders(conn)?;
+    let mut transitions = Vec::new();
+    let mut unresolved_order_ids = Vec::new();
+    let mut resolved = 0usize;
+    let mut breaker = idle_breaker;
+
+    for order in &orders {
+        let from = OrderState::parse(&order.status)
+            .ok_or_else(|| OrderFsmError::UnknownStoredStatus(order.status.clone()))?;
+        let outcome = reader.inspect_order(order);
+        match outcome {
+            OrderChainStatus::Confirmed { amount_out, tx_hash } => {
+                let target = OrderState::Confirmed;
+                if from != target {
+                    let patch = db::OrderPatch {
+                        amount_out,
+                        tx_hash,
+                        clear_error: true,
+                        ..Default::default()
+                    };
+                    transition_order(conn, &order.id, target, &patch, now_ms)?;
+                    transitions.push(OrderRecoveryItem {
+                        order_id: order.id.clone(),
+                        client_order_id: order.client_order_id.clone(),
+                        network: order.network.clone(),
+                        pair: order.pair.clone(),
+                        from,
+                        to: target,
+                    });
+                }
+                resolved += 1;
+            }
+            OrderChainStatus::Reverted {
+                error_code,
+                error_message,
+            } => {
+                let target = OrderState::Failed;
+                let patch = db::OrderPatch {
+                    error_code: Some(error_code.unwrap_or_else(|| "TX_REVERTED".to_string())),
+                    error_message: Some(
+                        error_message
+                            .unwrap_or_else(|| "transaction reverted on-chain".to_string()),
+                    ),
+                    ..Default::default()
+                };
+                transition_order(conn, &order.id, target, &patch, now_ms)?;
+                transitions.push(OrderRecoveryItem {
+                    order_id: order.id.clone(),
+                    client_order_id: order.client_order_id.clone(),
+                    network: order.network.clone(),
+                    pair: order.pair.clone(),
+                    from,
+                    to: target,
+                });
+                resolved += 1;
+            }
+            OrderChainStatus::Expired { reason } => {
+                let target = OrderState::Expired;
+                let patch = db::OrderPatch {
+                    error_code: Some("TX_EXPIRED".to_string()),
+                    error_message: Some(reason),
+                    ..Default::default()
+                };
+                transition_order(conn, &order.id, target, &patch, now_ms)?;
+                transitions.push(OrderRecoveryItem {
+                    order_id: order.id.clone(),
+                    client_order_id: order.client_order_id.clone(),
+                    network: order.network.clone(),
+                    pair: order.pair.clone(),
+                    from,
+                    to: target,
+                });
+                resolved += 1;
+            }
+            OrderChainStatus::StillPending => {
+                let target = OrderState::Confirming;
+                if from != target {
+                    let patch = db::OrderPatch {
+                        clear_error: from == OrderState::Unknown,
+                        ..Default::default()
+                    };
+                    transition_order(conn, &order.id, target, &patch, now_ms)?;
+                    transitions.push(OrderRecoveryItem {
+                        order_id: order.id.clone(),
+                        client_order_id: order.client_order_id.clone(),
+                        network: order.network.clone(),
+                        pair: order.pair.clone(),
+                        from,
+                        to: target,
+                    });
+                }
+                unresolved_order_ids.push(order.id.clone());
+            }
+            OrderChainStatus::Unknown { reason } => {
+                let target = OrderState::Unknown;
+                if from != target {
+                    let patch = db::OrderPatch {
+                        error_code: Some("UNKNOWN_TX_STATE".to_string()),
+                        error_message: Some(reason.clone()),
+                        ..Default::default()
+                    };
+                    transition_order(conn, &order.id, target, &patch, now_ms)?;
+                    transitions.push(OrderRecoveryItem {
+                        order_id: order.id.clone(),
+                        client_order_id: order.client_order_id.clone(),
+                        network: order.network.clone(),
+                        pair: order.pair.clone(),
+                        from,
+                        to: target,
+                    });
+                }
+                unresolved_order_ids.push(order.id.clone());
+                breaker = trip(
+                    BreakerCode::UnknownTxState,
+                    format!("order {} ({}) unknown: {reason}", order.id, order.pair),
+                    now_ms,
+                );
+            }
+        }
+    }
+
+    let entry_allowed = unresolved_order_ids.is_empty() && !breaker.active;
+    Ok(OrderRecoveryReport {
+        checked: orders.len(),
+        resolved,
+        transitions,
+        unresolved_order_ids,
+        breaker,
+        entry_allowed,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -882,5 +1261,310 @@ mod tests {
         // Chưa từng ghi ⇒ cũng `None` (không có gì để đọc, KHÔNG phải "đã sạch").
         let fresh = db();
         assert_eq!(load_recovery_gate(&fresh).unwrap(), None);
+    }
+
+    #[test]
+    fn order_state_fsm_transition_matrix() {
+        let mut active_count = 0usize;
+        for state in OrderState::ALL {
+            assert_eq!(OrderState::parse(state.as_str()), Some(state));
+            if state.is_active() {
+                active_count += 1;
+            }
+            // Self-transitions must never be legal.
+            assert!(!state.can_transition_to(state), "self transition {state:?}");
+            // Terminal states reject every outgoing edge.
+            if state.is_terminal() {
+                for next in OrderState::ALL {
+                    assert!(
+                        !state.can_transition_to(next),
+                        "terminal state {state:?} must reject transition to {next:?}"
+                    );
+                }
+            }
+        }
+        assert_eq!(active_count, 7);
+        assert!(OrderState::Created.can_transition_to(OrderState::Quoted));
+        assert!(!OrderState::Created.can_transition_to(OrderState::Broadcast));
+        assert!(OrderState::Signed.can_transition_to(OrderState::Expired));
+        assert!(OrderState::Signed.can_transition_to(OrderState::Confirmed));
+        assert!(OrderState::Unknown.can_transition_to(OrderState::Confirming));
+        assert!(OrderState::Confirmed.can_transition_to(OrderState::Reconciled));
+    }
+
+    struct MockOrderChainReader {
+        outcomes: BTreeMap<String, OrderChainStatus>,
+    }
+
+    impl OrderChainReader for MockOrderChainReader {
+        fn inspect_order(&self, order: &db::OrderRow) -> OrderChainStatus {
+            self.outcomes
+                .get(&order.id)
+                .cloned()
+                .unwrap_or(OrderChainStatus::Unknown {
+                    reason: "missing mock entry".to_string(),
+                })
+        }
+    }
+
+    fn insert_test_order(
+        conn: &Connection,
+        id: &str,
+        network: &str,
+        pair: &str,
+        status: &str,
+        created_ms: i64,
+    ) {
+        db::insert_order(
+            conn,
+            &db::OrderRow {
+                id: id.to_string(),
+                client_order_id: format!("cid-{id}"),
+                network: network.to_string(),
+                pair: pair.to_string(),
+                side: "BUY".to_string(),
+                status: status.to_string(),
+                amount_in: "1000".to_string(),
+                min_amount_out: "900".to_string(),
+                amount_out: None,
+                tx_hash: Some(format!("tx-{id}")),
+                fee_tier: None,
+                nonce: None,
+                last_valid_block_height: Some(120),
+                error_code: None,
+                error_message: None,
+                created_ms,
+                updated_ms: created_ms,
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn recover_orders_on_startup_handles_signed_broadcast_confirming_unknown() {
+        let conn = db();
+        insert_test_order(&conn, "ord-signed-exp", "solana", "SOL-USDT", "SIGNED", 10);
+        insert_test_order(&conn, "ord-bcast-ok", "arbitrum", "ETH-USDT", "BROADCAST", 20);
+        insert_test_order(&conn, "ord-conf-pend", "arbitrum", "BTC-USDT", "CONFIRMING", 30);
+        insert_test_order(&conn, "ord-unk-rev", "solana", "USDC-USDT", "UNKNOWN", 40);
+
+        let mut outcomes = BTreeMap::new();
+        outcomes.insert(
+            "ord-signed-exp".to_string(),
+            OrderChainStatus::Expired {
+                reason: "blockheight exceeded".to_string(),
+            },
+        );
+        outcomes.insert(
+            "ord-bcast-ok".to_string(),
+            OrderChainStatus::Confirmed {
+                amount_out: Some("950".to_string()),
+                tx_hash: None,
+            },
+        );
+        outcomes.insert("ord-conf-pend".to_string(), OrderChainStatus::StillPending);
+        outcomes.insert(
+            "ord-unk-rev".to_string(),
+            OrderChainStatus::Reverted {
+                error_code: None,
+                error_message: Some("onchain revert".to_string()),
+            },
+        );
+
+        let reader = MockOrderChainReader { outcomes };
+        let report = recover_orders_on_startup(&conn, &reader, NOW, BREAKER_IDLE).unwrap();
+        assert_eq!(report.checked, 4);
+        assert_eq!(report.resolved, 3);
+        assert_eq!(report.unresolved_order_ids, vec!["ord-conf-pend".to_string()]);
+        assert!(!report.breaker.active);
+        assert!(!report.entry_allowed);
+
+        assert_eq!(
+            db::get_order(&conn, "ord-signed-exp").unwrap().unwrap().status,
+            "EXPIRED"
+        );
+        let bcast = db::get_order(&conn, "ord-bcast-ok").unwrap().unwrap();
+        assert_eq!(bcast.status, "CONFIRMED");
+        assert_eq!(bcast.amount_out.as_deref(), Some("950"));
+        assert_eq!(
+            db::get_order(&conn, "ord-unk-rev").unwrap().unwrap().status,
+            "FAILED"
+        );
+
+        // Now resolve UNKNOWN outcome on a fresh order and confirm breaker trips.
+        insert_test_order(&conn, "ord-signed-unk", "solana", "SOL-USDT", "SIGNED", 50);
+        let mut outcomes2 = BTreeMap::new();
+        outcomes2.insert("ord-conf-pend".to_string(), OrderChainStatus::Confirmed {
+            amount_out: Some("910".to_string()),
+            tx_hash: None,
+        });
+        outcomes2.insert(
+            "ord-signed-unk".to_string(),
+            OrderChainStatus::Unknown {
+                reason: "rpc unavailable".to_string(),
+            },
+        );
+        let report2 = recover_orders_on_startup(
+            &conn,
+            &MockOrderChainReader { outcomes: outcomes2 },
+            NOW + 1000,
+            BREAKER_IDLE,
+        )
+        .unwrap();
+        assert!(report2.breaker.active);
+        assert_eq!(report2.breaker.code, Some(BreakerCode::UnknownTxState));
+        assert!(!report2.entry_allowed);
+        assert_eq!(
+            db::get_order(&conn, "ord-signed-unk").unwrap().unwrap().status,
+            "UNKNOWN"
+        );
+    }
+
+    #[test]
+    fn recover_orders_on_startup_handles_signed_to_confirmed_and_unknown_to_confirming_clearing_errors() {
+        let conn = db();
+        insert_test_order(&conn, "ord-signed-ok", "solana", "SOL-USDT", "SIGNED", 10);
+        db::insert_order(
+            &conn,
+            &db::OrderRow {
+                id: "ord-unk-pend".to_string(),
+                client_order_id: "cid-unk-pend".to_string(),
+                network: "arbitrum".to_string(),
+                pair: "ETH-USDT".to_string(),
+                side: "BUY".to_string(),
+                status: "UNKNOWN".to_string(),
+                amount_in: "1000".to_string(),
+                min_amount_out: "900".to_string(),
+                amount_out: None,
+                tx_hash: Some("0xpend".to_string()),
+                fee_tier: None,
+                nonce: None,
+                last_valid_block_height: None,
+                error_code: Some("UNKNOWN_TX_STATE".to_string()),
+                error_message: Some("prior rpc outage".to_string()),
+                created_ms: 20,
+                updated_ms: 20,
+            },
+        )
+        .unwrap();
+        db::insert_order(
+            &conn,
+            &db::OrderRow {
+                id: "ord-unk-ok".to_string(),
+                client_order_id: "cid-unk-ok".to_string(),
+                network: "arbitrum".to_string(),
+                pair: "BTC-USDT".to_string(),
+                side: "BUY".to_string(),
+                status: "UNKNOWN".to_string(),
+                amount_in: "1000".to_string(),
+                min_amount_out: "900".to_string(),
+                amount_out: None,
+                tx_hash: Some("0xok".to_string()),
+                fee_tier: None,
+                nonce: None,
+                last_valid_block_height: None,
+                error_code: Some("UNKNOWN_TX_STATE".to_string()),
+                error_message: Some("prior rpc timeout".to_string()),
+                created_ms: 30,
+                updated_ms: 30,
+            },
+        )
+        .unwrap();
+
+        let mut outcomes = BTreeMap::new();
+        outcomes.insert(
+            "ord-signed-ok".to_string(),
+            OrderChainStatus::Confirmed {
+                amount_out: Some("995".to_string()),
+                tx_hash: Some("sig-signed-ok".to_string()),
+            },
+        );
+        outcomes.insert("ord-unk-pend".to_string(), OrderChainStatus::StillPending);
+        outcomes.insert(
+            "ord-unk-ok".to_string(),
+            OrderChainStatus::Confirmed {
+                amount_out: Some("980".to_string()),
+                tx_hash: Some("0xok".to_string()),
+            },
+        );
+
+        let report = recover_orders_on_startup(
+            &conn,
+            &MockOrderChainReader { outcomes },
+            NOW + 2000,
+            BREAKER_IDLE,
+        )
+        .unwrap();
+        assert_eq!(report.checked, 3);
+        assert_eq!(report.resolved, 2);
+        assert_eq!(report.unresolved_order_ids, vec!["ord-unk-pend".to_string()]);
+        assert!(!report.breaker.active);
+        assert!(!report.entry_allowed);
+
+        let signed_ok = db::get_order(&conn, "ord-signed-ok").unwrap().unwrap();
+        assert_eq!(signed_ok.status, "CONFIRMED");
+        assert_eq!(signed_ok.amount_out.as_deref(), Some("995"));
+        assert_eq!(signed_ok.tx_hash.as_deref(), Some("sig-signed-ok"));
+
+        let unk_pend = db::get_order(&conn, "ord-unk-pend").unwrap().unwrap();
+        assert_eq!(unk_pend.status, "CONFIRMING");
+        assert_eq!(unk_pend.error_code, None);
+        assert_eq!(unk_pend.error_message, None);
+
+        let unk_ok = db::get_order(&conn, "ord-unk-ok").unwrap().unwrap();
+        assert_eq!(unk_ok.status, "CONFIRMED");
+        assert_eq!(unk_ok.amount_out.as_deref(), Some("980"));
+        assert_eq!(unk_ok.error_code, None);
+        assert_eq!(unk_ok.error_message, None);
+
+        // UNKNOWN -> Reverted with error_message: None must overwrite stale UNKNOWN_TX_STATE error_message.
+        db::insert_order(
+            &conn,
+            &db::OrderRow {
+                id: "ord-unk-rev-none".to_string(),
+                client_order_id: "cid-unk-rev-none".to_string(),
+                network: "solana".to_string(),
+                pair: "SOL-USDT".to_string(),
+                side: "BUY".to_string(),
+                status: "UNKNOWN".to_string(),
+                amount_in: "500".to_string(),
+                min_amount_out: "450".to_string(),
+                amount_out: None,
+                tx_hash: Some("sig-unk-rev".to_string()),
+                fee_tier: None,
+                nonce: None,
+                last_valid_block_height: None,
+                error_code: Some("UNKNOWN_TX_STATE".to_string()),
+                error_message: Some("stale rpc timeout message".to_string()),
+                created_ms: 40,
+                updated_ms: 40,
+            },
+        )
+        .unwrap();
+        let mut outcomes_rev = BTreeMap::new();
+        outcomes_rev.insert(
+            "ord-unk-rev-none".to_string(),
+            OrderChainStatus::Reverted {
+                error_code: None,
+                error_message: None,
+            },
+        );
+        let report_rev = recover_orders_on_startup(
+            &conn,
+            &MockOrderChainReader {
+                outcomes: outcomes_rev,
+            },
+            NOW + 3000,
+            BREAKER_IDLE,
+        )
+        .unwrap();
+        assert_eq!(report_rev.resolved, 1);
+        let unk_rev = db::get_order(&conn, "ord-unk-rev-none").unwrap().unwrap();
+        assert_eq!(unk_rev.status, "FAILED");
+        assert_eq!(unk_rev.error_code.as_deref(), Some("TX_REVERTED"));
+        assert_eq!(
+            unk_rev.error_message.as_deref(),
+            Some("transaction reverted on-chain")
+        );
     }
 }

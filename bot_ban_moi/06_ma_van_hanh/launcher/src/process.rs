@@ -7,8 +7,8 @@
 //! - Clean termination without orphans
 
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader};
-use std::net::{SocketAddr, TcpStream};
+use std::io::{BufRead, BufReader, ErrorKind};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
@@ -17,6 +17,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use serde_json::Value;
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::JobObjects::{
@@ -90,6 +92,11 @@ impl ProcessManager {
             }
         }
 
+        // Clean up any leftover child/job handle from a prior Error state before restart
+        if self.child.is_some() || self.job_handle != 0 {
+            self.terminate_child_and_job();
+        }
+
         // Anti-double-launch: check if port is already occupied
         if is_port_in_use(port) {
             return Err(format!(
@@ -143,16 +150,21 @@ impl ProcessManager {
         self.ready.store(false, Ordering::SeqCst);
         *self.status.lock().unwrap() = ProcessStatus::Starting;
 
-        // Spawn background reader thread for stdout
+        let target_addr = Arc::new(Mutex::new(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port,
+        )));
+
+        // Spawn background reader thread for stdout (discovers loopback bind address, never bypasses /health)
         let logs_stdout = Arc::clone(&self.logs);
         let seq_stdout = Arc::clone(&self.log_seq);
-        let ready_stdout = Arc::clone(&self.ready);
+        let addr_stdout = Arc::clone(&target_addr);
         if let Some(out) = stdout {
             thread::spawn(move || {
                 let reader = BufReader::new(out);
                 for line in reader.lines().map_while(Result::ok) {
-                    if line.contains("ARGX_API_OK") || line.contains("listening on") || line.contains("API server ready") {
-                        ready_stdout.store(true, Ordering::SeqCst);
+                    if let Some(addr) = parse_readiness_line(&line) {
+                        *addr_stdout.lock().unwrap() = addr;
                     }
                     push_log(&logs_stdout, &seq_stdout, line);
                 }
@@ -171,47 +183,28 @@ impl ProcessManager {
             });
         }
 
-        // Spawn readiness polling thread (HTTP GET /health)
+        // Spawn fail-closed readiness polling thread (HTTP GET /health)
         let status_clone = Arc::clone(&self.status);
         let ready_clone = Arc::clone(&self.ready);
         let logs_poll = Arc::clone(&self.logs);
         let seq_poll = Arc::clone(&self.log_seq);
         thread::spawn(move || {
-            let start = Instant::now();
-            let mut detected = false;
-
-            while start.elapsed() < Duration::from_secs(15) {
-                if ready_clone.load(Ordering::SeqCst) || probe_health(port) {
-                    ready_clone.store(true, Ordering::SeqCst);
-                    let mut st = status_clone.lock().unwrap();
-                    if let ProcessStatus::Starting = *st {
-                        *st = ProcessStatus::Running { pid, port };
-                    }
-                    detected = true;
-                    push_log(
-                        &logs_poll,
-                        &seq_poll,
-                        format!("[Vỏ] Backend đã sẵn sàng tại http://127.0.0.1:{}/", port),
-                    );
-                    break;
-                }
-                thread::sleep(Duration::from_millis(250));
-            }
-
-            if !detected {
-                let mut st = status_clone.lock().unwrap();
-                if let ProcessStatus::Starting = *st {
-                    *st = ProcessStatus::Running { pid, port }; // backend running even if health timeout
-                }
-            }
+            supervise_startup(
+                status_clone,
+                ready_clone,
+                target_addr,
+                logs_poll,
+                seq_poll,
+                pid,
+                Duration::from_secs(15),
+                Duration::from_millis(250),
+            );
         });
 
         Ok(())
     }
 
-    pub fn stop(&mut self) -> Result<(), String> {
-        self.add_log("[Vỏ] Đang yêu cầu dừng tiến trình backend...");
-
+    fn terminate_child_and_job(&mut self) {
         if let Some(ref mut child) = self.child {
             let _ = child.kill();
             let _ = child.wait();
@@ -227,12 +220,18 @@ impl ProcessManager {
         }
 
         self.ready.store(false, Ordering::SeqCst);
+    }
+
+    pub fn stop(&mut self) -> Result<(), String> {
+        self.add_log("[Vỏ] Đang yêu cầu dừng tiến trình backend...");
+        self.terminate_child_and_job();
         *self.status.lock().unwrap() = ProcessStatus::Stopped;
         self.add_log("[Vỏ] Tiến trình backend đã dừng hẳn");
         Ok(())
     }
 
     pub fn poll_exit(&mut self) {
+        let mut cleanup_hung_error = false;
         if let Some(ref mut child) = self.child {
             match child.try_wait() {
                 Ok(Some(status)) => {
@@ -244,13 +243,32 @@ impl ProcessManager {
                         self.job_handle = 0;
                     }
                     self.ready.store(false, Ordering::SeqCst);
-                    *self.status.lock().unwrap() = ProcessStatus::Stopped;
+                    let mut st = self.status.lock().unwrap();
+                    match *st {
+                        ProcessStatus::Starting => {
+                            *st = ProcessStatus::Error(format!(
+                                "Tiến trình backend thoát sớm khi khởi động (mã {})",
+                                code
+                            ));
+                        }
+                        ProcessStatus::Running { .. } => {
+                            *st = ProcessStatus::Stopped;
+                        }
+                        ProcessStatus::Stopped | ProcessStatus::Error(_) => {}
+                    }
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    if matches!(*self.status.lock().unwrap(), ProcessStatus::Error(_)) {
+                        cleanup_hung_error = true;
+                    }
+                }
                 Err(e) => {
                     self.add_log(&format!("[Vỏ] Lỗi kiểm tra tiến trình: {}", e));
                 }
             }
+        }
+        if cleanup_hung_error {
+            self.terminate_child_and_job();
         }
     }
 }
@@ -290,9 +308,85 @@ fn is_port_in_use(port: u16) -> bool {
     TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok()
 }
 
-pub fn probe_health(port: u16) -> bool {
+const MAX_HEALTH_RESPONSE_BYTES: usize = 8192;
+
+pub(crate) fn parse_readiness_line(line: &str) -> Option<SocketAddr> {
+    let after = line
+        .find("ATH_API_OK ")
+        .map(|idx| &line[idx + "ATH_API_OK ".len()..])
+        .or_else(|| {
+            line.find("ARGX_API_OK ")
+                .map(|idx| &line[idx + "ARGX_API_OK ".len()..])
+        })?;
+
+    let token = after.split_whitespace().next()?;
+    let host_port = token.strip_prefix("http://")?.trim_end_matches('/');
+    let normalized = if let Some(port_part) = host_port.strip_prefix("localhost:") {
+        format!("127.0.0.1:{}", port_part)
+    } else {
+        host_port.to_string()
+    };
+
+    let addr: SocketAddr = normalized.parse().ok()?;
+    if addr.ip().is_loopback() {
+        Some(addr)
+    } else {
+        None
+    }
+}
+
+fn parse_content_length(headers: &str) -> Result<Option<usize>, ()> {
+    for line in headers.lines().skip(1) {
+        if let Some((name, val)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                let len: usize = val.trim().parse().map_err(|_| ())?;
+                return Ok(Some(len));
+            }
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn is_healthy_http_response(raw: &[u8]) -> bool {
+    let sep = match raw.windows(4).position(|w| w == b"\r\n\r\n") {
+        Some(idx) => idx,
+        None => return false,
+    };
+
+    let headers = match std::str::from_utf8(&raw[..sep]) {
+        Ok(h) => h,
+        Err(_) => return false,
+    };
+
+    let status_line = match headers.lines().next() {
+        Some(l) => l.trim_end_matches('\r'),
+        None => return false,
+    };
+
+    if !status_line.starts_with("HTTP/1.") || status_line.split_whitespace().nth(1) != Some("200") {
+        return false;
+    }
+
+    let body = &raw[sep + 4..];
+    let payload = match parse_content_length(headers) {
+        Ok(Some(len)) => {
+            if len > MAX_HEALTH_RESPONSE_BYTES || body.len() < len {
+                return false;
+            }
+            &body[..len]
+        }
+        Ok(None) => body,
+        Err(()) => return false,
+    };
+
+    match serde_json::from_slice::<Value>(payload) {
+        Ok(val) => val.get("ok").and_then(|v| v.as_bool()) == Some(true),
+        Err(_) => false,
+    }
+}
+
+pub(crate) fn probe_health_addr(addr: SocketAddr) -> bool {
     use std::io::{Read, Write};
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let mut stream = match TcpStream::connect_timeout(&addr, Duration::from_millis(300)) {
         Ok(s) => s,
         Err(_) => return false,
@@ -301,17 +395,117 @@ pub fn probe_health(port: u16) -> bool {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
 
-    let req = format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n", port);
+    let req = format!(
+        "GET /health HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+        addr
+    );
     if stream.write_all(req.as_bytes()).is_err() {
         return false;
     }
 
-    let mut buf = [0u8; 256];
-    if let Ok(n) = stream.read(&mut buf) {
-        let resp = String::from_utf8_lossy(&buf[..n]);
-        return resp.contains("200 OK") || resp.contains("\"ok\":true");
+    let mut buf = Vec::with_capacity(512);
+    let mut chunk = [0u8; 512];
+    loop {
+        if buf.len() >= MAX_HEALTH_RESPONSE_BYTES {
+            break;
+        }
+        let max_read = std::cmp::min(chunk.len(), MAX_HEALTH_RESPONSE_BYTES - buf.len());
+        match stream.read(&mut chunk[..max_read]) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(sep) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    if let Ok(headers) = std::str::from_utf8(&buf[..sep]) {
+                        match parse_content_length(headers) {
+                            Ok(Some(len)) => {
+                                if len > MAX_HEALTH_RESPONSE_BYTES {
+                                    return false;
+                                }
+                                if buf.len() - (sep + 4) >= len {
+                                    break;
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(()) => return false,
+                        }
+                    }
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
     }
-    false
+
+    is_healthy_http_response(&buf)
+}
+
+#[allow(dead_code)]
+pub fn probe_health(port: u16) -> bool {
+    probe_health_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port))
+}
+
+pub(crate) fn supervise_startup(
+    status: Arc<Mutex<ProcessStatus>>,
+    ready: Arc<AtomicBool>,
+    target_addr: Arc<Mutex<SocketAddr>>,
+    logs: Arc<Mutex<VecDeque<String>>>,
+    log_seq: Arc<AtomicU64>,
+    pid: u32,
+    timeout: Duration,
+    poll_interval: Duration,
+) {
+    let start = Instant::now();
+
+    while start.elapsed() < timeout {
+        if !matches!(*status.lock().unwrap(), ProcessStatus::Starting) {
+            return;
+        }
+
+        let addr = *target_addr.lock().unwrap();
+        if probe_health_addr(addr) {
+            ready.store(true, Ordering::SeqCst);
+            let mut transitioned = false;
+            {
+                let mut st = status.lock().unwrap();
+                if matches!(*st, ProcessStatus::Starting) {
+                    *st = ProcessStatus::Running {
+                        pid,
+                        port: addr.port(),
+                    };
+                    transitioned = true;
+                }
+            }
+            if transitioned {
+                push_log(
+                    &logs,
+                    &log_seq,
+                    format!("[Vỏ] Backend đã sẵn sàng tại http://{}/", addr),
+                );
+            }
+            return;
+        }
+
+        thread::sleep(poll_interval);
+    }
+
+    let mut timed_out = false;
+    {
+        let mut st = status.lock().unwrap();
+        if matches!(*st, ProcessStatus::Starting) {
+            *st = ProcessStatus::Error(format!(
+                "Backend không phản hồi /health (timeout {}s)",
+                timeout.as_secs().max(1)
+            ));
+            timed_out = true;
+        }
+    }
+    if timed_out {
+        push_log(
+            &logs,
+            &log_seq,
+            "[LỖI] Backend không phản hồi /health — dừng khởi động (fail-closed)".to_string(),
+        );
+    }
 }
 
 fn push_log(logs: &Arc<Mutex<VecDeque<String>>>, seq: &Arc<AtomicU64>, msg: String) {
@@ -321,4 +515,198 @@ fn push_log(logs: &Arc<Mutex<VecDeque<String>>>, seq: &Arc<AtomicU64>, msg: Stri
     }
     lock.push_back(msg);
     seq.fetch_add(1, Ordering::Release);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{Ipv6Addr, TcpListener};
+
+    #[test]
+    fn test_parse_readiness_line_ath_argx_ipv6_and_reject_non_loopback() {
+        assert_eq!(
+            parse_readiness_line("ATH_API_OK http://127.0.0.1:8787 mode=PAPER loopback_only=true"),
+            Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8787))
+        );
+        assert_eq!(
+            parse_readiness_line("ATH_API_OK http://[::1]:9001 mode=PAPER"),
+            Some(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 9001))
+        );
+        assert_eq!(
+            parse_readiness_line("ATH_API_OK http://localhost:8787"),
+            Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8787))
+        );
+        assert_eq!(
+            parse_readiness_line("ARGX_API_OK http://127.0.0.1:8788"),
+            Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8788))
+        );
+        assert_eq!(parse_readiness_line("ATH_API_OK http://0.0.0.0:8787"), None);
+        assert_eq!(parse_readiness_line("ATH_API_OK https://127.0.0.1:8787"), None);
+        assert_eq!(parse_readiness_line("random log line"), None);
+    }
+
+    #[test]
+    fn test_is_healthy_http_response_strict_status_and_json() {
+        assert!(is_healthy_http_response(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"ok\":true,\"local\":true,\"uptimeMs\":5}"
+        ));
+        assert!(is_healthy_http_response(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n{\"ok\": true}"
+        ));
+        assert!(!is_healthy_http_response(
+            b"HTTP/1.1 500 Internal Server Error\r\n\r\n{\"ok\":true}"
+        ));
+        assert!(!is_healthy_http_response(
+            b"HTTP/1.1 200 OK\r\n\r\n{\"ok\":false}"
+        ));
+        assert!(!is_healthy_http_response(
+            b"HTTP/1.1 200 OK\r\n\r\nnot-json"
+        ));
+        assert!(!is_healthy_http_response(b"HTTP/1.1 200 OK {\"ok\":true}"));
+    }
+
+    #[test]
+    fn test_probe_health_addr_handles_fragmented_large_200_500_and_timeout() {
+        // 1. Fragmented >256-byte response returning HTTP 200 {"ok":true}
+        let listener_ok = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr_ok = listener_ok.local_addr().unwrap();
+        let handle_ok = thread::spawn(move || {
+            let (mut stream, _) = listener_ok.accept().unwrap();
+            let mut req_buf = [0u8; 256];
+            let _ = stream.read(&mut req_buf);
+            let padding = "x".repeat(300);
+            let body = "{\"ok\":true,\"uptimeMs\":1}";
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nX-Pad: {}\r\nContent-Length: {}\r\n\r\n",
+                padding,
+                body.len()
+            );
+            stream.write_all(headers.as_bytes()).unwrap();
+            stream.flush().unwrap();
+            thread::sleep(Duration::from_millis(20));
+            stream.write_all(body.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        });
+        assert!(probe_health_addr(addr_ok));
+        handle_ok.join().unwrap();
+
+        // 2. HTTP 500 with {"ok":true} must fail
+        let listener_500 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr_500 = listener_500.local_addr().unwrap();
+        let handle_500 = thread::spawn(move || {
+            let (mut stream, _) = listener_500.accept().unwrap();
+            let mut req_buf = [0u8; 256];
+            let _ = stream.read(&mut req_buf);
+            let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 11\r\n\r\n{\"ok\":true}";
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+        assert!(!probe_health_addr(addr_500));
+        handle_500.join().unwrap();
+
+        // 3. Closed port must fail
+        let dead_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+        assert!(!probe_health_addr(dead_addr));
+    }
+
+    #[test]
+    fn test_supervise_startup_fail_closed_on_timeout_and_500_even_if_stdout_ready() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop_flag);
+        let srv = thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            while !stop_srv.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut req_buf = [0u8; 256];
+                        let _ = stream.read(&mut req_buf);
+                        let resp =
+                            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 11\r\n\r\n{\"ok\":true}";
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let status = Arc::new(Mutex::new(ProcessStatus::Starting));
+        let ready = Arc::new(AtomicBool::new(false));
+        let target_addr = Arc::new(Mutex::new(addr));
+        let logs = Arc::new(Mutex::new(VecDeque::new()));
+        let log_seq = Arc::new(AtomicU64::new(0));
+
+        // Simulate stdout readiness arriving without healthy /health
+        assert_eq!(
+            parse_readiness_line(&format!("ATH_API_OK http://{} mode=PAPER", addr)),
+            Some(addr)
+        );
+
+        supervise_startup(
+            Arc::clone(&status),
+            Arc::clone(&ready),
+            target_addr,
+            Arc::clone(&logs),
+            log_seq,
+            4242,
+            Duration::from_millis(160),
+            Duration::from_millis(40),
+        );
+
+        stop_flag.store(true, Ordering::SeqCst);
+        srv.join().unwrap();
+
+        assert!(!ready.load(Ordering::SeqCst));
+        let final_status = status.lock().unwrap().clone();
+        assert!(matches!(final_status, ProcessStatus::Error(_)));
+        let log_lines: Vec<String> = logs.lock().unwrap().iter().cloned().collect();
+        assert!(log_lines.iter().any(|l| l.contains("[LỖI]")));
+    }
+
+    #[test]
+    fn test_supervise_startup_transitions_to_running_on_200_ok_true() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 256];
+            let _ = stream.read(&mut req_buf);
+            let resp = "HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\":true}";
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let status = Arc::new(Mutex::new(ProcessStatus::Starting));
+        let ready = Arc::new(AtomicBool::new(false));
+        let target_addr = Arc::new(Mutex::new(addr));
+        let logs = Arc::new(Mutex::new(VecDeque::new()));
+        let log_seq = Arc::new(AtomicU64::new(0));
+
+        supervise_startup(
+            Arc::clone(&status),
+            Arc::clone(&ready),
+            target_addr,
+            Arc::clone(&logs),
+            log_seq,
+            7777,
+            Duration::from_secs(1),
+            Duration::from_millis(30),
+        );
+
+        srv.join().unwrap();
+
+        assert!(ready.load(Ordering::SeqCst));
+        assert_eq!(
+            *status.lock().unwrap(),
+            ProcessStatus::Running {
+                pid: 7777,
+                port: addr.port()
+            }
+        );
+    }
 }

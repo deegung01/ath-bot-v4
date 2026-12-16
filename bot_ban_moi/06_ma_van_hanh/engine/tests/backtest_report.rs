@@ -63,6 +63,7 @@ const REPORT_PATH: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../build/p9/backtest_report.md"
 );
+#[allow(dead_code)]
 const REPORT_PATH_LEGACY: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../build/p9/backtest_report.md"

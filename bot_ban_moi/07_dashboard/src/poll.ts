@@ -165,19 +165,25 @@ export function usePoll<T>(
   token: string,
   options: { readonly publicAccess?: boolean } = {}
 ): Poll<T> {
-  const enabled = path !== null && (options.publicAccess === true || token !== '');
+  const hasAuth = options.publicAccess === true || token !== '';
+  const enabled = path !== null && hasAuth;
   const [state, setState] = useState<PollState<T>>({ data: null, atMs: null, error: null, loading: false });
   const refreshRef = useRef<() => void>(() => undefined);
 
   useEffect(() => {
-    if (path === null || !enabled) {
+    if (!hasAuth) {
       refreshRef.current = () => undefined;
       setState({ data: null, atMs: null, error: null, loading: false });
       return () => undefined;
     }
+    if (path === null) {
+      refreshRef.current = () => undefined;
+      setState((s) => (s.loading ? { ...s, loading: false } : s));
+      return () => undefined;
+    }
     let alive = true;
     const run = async (signal: AbortSignal): Promise<void> => {
-      setState((s) => (s.loading ? s : { ...s, loading: true }));
+      setState((s) => (s.loading || s.data !== null ? s : { ...s, loading: true }));
       try {
         const data = await getJson<T>(path, { token, signal });
         if (!alive) return;

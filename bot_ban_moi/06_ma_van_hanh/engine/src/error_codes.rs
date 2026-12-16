@@ -44,6 +44,11 @@ pub const RETRYABLE_EXIT_CODES: &[&str] = &[
     // Khác hẳn `NOT_AN_EOA` (tất định: ví CÓ code thì mãi có code). Đây là "chưa ĐỌC được thế giới",
     // không phải "thế giới sai" — và bản TS cũng để lỗi đọc ví ném ra ngoài.
     "WALLET_READ_ERROR",
+    // ─── M2 (Arbitrum / Solana hardening) ───
+    "TX_EXPIRED",
+    "JUPITER_QUOTE_ERROR",
+    "SOLANA_RPC_ERROR",
+    "JITO_BUNDLE_ERROR",
 ];
 
 /// Mã lỗi **CẤM retry** — nơi khai TƯỜNG MINH mọi mã mà một lần thử có thể trả về mà KHÔNG được thử lại:
@@ -137,9 +142,13 @@ pub const NEVER_RETRY_CODES: &[&str] = &[
     "PRIVATE_KEY_NOT_EMPTY_WHEN_NOT_LIVE",
     // Không verify được chainId ở startup (§153/§3) — người vận hành phải sửa RPC/cấu hình.
     "CHAIN_NOT_VERIFIED",
+    // Không có endpoint RPC nào được cấu hình cho FailoverChainReader — lỗi cấu hình khởi động.
+    "NO_RPC_ENDPOINTS",
     // §79 "NO BLIND RETRY": đã CỐ phát cho lệnh này rồi mà còn định phát lần hai ⇒ "có thể đã ghi ra chain"
     // (cùng họ với `BROADCAST_UNCERTAIN`) ⇒ cấm retry + RUNG CHUÔNG cho người đối chiếu chain.
     "BROADCAST_ALREADY_ATTEMPTED",
+    // ─── M2 (Arbitrum / Solana hardening) ───
+    "ZERO_AMOUNT_OUT_MIN",
 ];
 
 /// Dừng sớm vì mã NÀY thì **phải rung chuông**: chúng nghĩa là *"có thể đã ghi ra chain"*, *"thế giới không
@@ -182,6 +191,8 @@ pub const ALERT_ON_STOP_CODES: &[&str] = &[
     // P9-3: định phát lần HAI cho cùng một lệnh ⇒ tx có thể đã ra chain, hai tx cho một lệnh là thảm hoạ
     // kế toán ⇒ người phải đối chiếu chain trước khi cho bot chạy tiếp.
     "BROADCAST_ALREADY_ATTEMPTED",
+    // ─── M2 (Arbitrum / Solana hardening) ───
+    "ZERO_AMOUNT_OUT_MIN",
 ];
 
 /// Lớp phân loại của một mã §108.
@@ -437,9 +448,70 @@ pub const NON_ERROR_LITERALS: &[(&str, &str)] = &[
     ("CHAIN_ID", "khoá biến môi trường chain id (R4)"),
     ("PRIVATE_KEY", "khoá biến môi trường §169 (chỉ ĐỌC để kiểm tra rỗng — giá trị không bao giờ ra khỏi config)"),
     ("RPC_URL_PRIMARY", "khoá biến môi trường §169"),
+    ("RPC_URL_FALLBACK", "khoá biến môi trường RPC dự phòng"),
+    ("ARB_RPC_PRIMARY", "khoá biến môi trường RPC chính Arbitrum (V3)"),
+    ("ARB_RPC_FALLBACK_1", "khoá biến môi trường RPC dự phòng 1 Arbitrum (V3)"),
+    ("ARB_RPC_FALLBACK_2", "khoá biến môi trường RPC dự phòng 2 Arbitrum (V3)"),
     ("DASHBOARD_HOST", "khoá biến môi trường §169"),
     ("DASHBOARD_PORT", "khoá biến môi trường §169"),
     ("DASHBOARD_AUTH_TOKEN", "khoá biến môi trường §169"),
+    // ── V3 ENGINE (`v3_engine.rs` & `db.rs`): khoá cấu hình, nhãn quyết định, tên sự kiện V3 ──
+    ("V3_ORDER_SIZE_PCT", "khoá biến môi trường cấu hình V3 (tỷ lệ vốn mỗi lệnh)"),
+    ("V3_HARD_SL_BPS", "khoá biến môi trường cấu hình V3 (hard stop-loss bps)"),
+    ("V3_TRAIL_ACTIVATE_BPS", "khoá biến môi trường cấu hình V3 (ngưỡng kích hoạt trailing stop)"),
+    ("V3_TRAIL_DISTANCE_BPS", "khoá biến môi trường cấu hình V3 (khoảng cách trailing stop)"),
+    ("MAX_SLIPPAGE_BPS", "khoá biến môi trường cấu hình V3 (trần trượt giá <= 50 bps)"),
+    ("CIRCUIT_BREAKER_SL_STREAK", "khoá biến môi trường cấu hình V3 (số SL liên tiếp kích hoạt breaker)"),
+    ("CIRCUIT_BREAKER_LOCK_H", "khoá biến môi trường cấu hình V3 (số giờ khoá breaker)"),
+    ("V3_SL_COOLDOWN_H", "khoá biến môi trường cấu hình V3 (cooldown sau SL)"),
+    ("V3_TP_COOLDOWN_H", "khoá biến môi trường cấu hình V3 (cooldown sau TP)"),
+    ("VOL_SHOCK_MAX_1H_PCT", "khoá biến môi trường cấu hình V3 (ngưỡng biến động 1H)"),
+    ("MAX_GAS_USD_PER_TX", "khoá biến môi trường cấu hình V3 (trần gas L2 mỗi tx)"),
+    ("HARD_STOP_LOSS", "lý do thoát vị thế của chiến lược V3 (`ExitReason::HardStopLoss`)"),
+    ("TRAILING_STOP", "lý do thoát vị thế của chiến lược V3 (`ExitReason::TrailingStop`)"),
+    ("TAKE_PROFIT", "lý do chốt lời vị thế của chiến lược V3 (`ExitReason::TakeProfit`)"),
+    ("MACRO_TREND_BREAK", "lý do thoát vị thế của chiến lược V3 (`ExitReason::MacroTrendBreak`)"),
+    ("COOLDOWN_ACTIVE", "lý do đứng ngoài của chiến lược V3 (đang trong thời gian cooldown)"),
+    ("GAS_SPIKE_GUARD", "lý do đứng ngoài của chiến lược V3 (gas L2 vượt ngưỡng)"),
+    ("VOLATILITY_STORM_SHIELD", "lý do đứng ngoài của chiến lược V3 (ATR14 vượt ngưỡng bão biến động)"),
+    ("MACRO_CASH_SHIELD_USDT", "lý do đứng ngoài của chiến lược V3 (Cash Shield giữ USDT)"),
+    ("BEAR_IMPULSE_BLOCKED", "lý do đứng ngoài của chiến lược V3 (-DI áp đảo +DI)"),
+    ("WAIT_PULLBACK_GREEN", "lý do đứng ngoài của chiến lược V3 (chờ nến xanh pullback chạm EMA168)"),
+    ("EQUITY_TOO_LOW", "lý do đứng ngoài của chiến lược V3 (vốn khả dụng quá nhỏ)"),
+    ("V3_BUY", "tên sự kiện V3 ghi vào bảng `events` khi mở vị thế"),
+    ("V3_EXIT", "tên sự kiện V3 ghi vào bảng `events` khi đóng vị thế"),
+    ("WAIT_GRID_LEVEL", "lý do đứng ngoài của chiến lược V3 Grid (chờ giá chạm mức lưới)"),
+    ("HYBRID", "tên hồ sơ chiến lược V3 (StrategyProfile::Hybrid)"),
+    ("TREND_ONLY", "tên hồ sơ chiến lược V3 (StrategyProfile::TrendOnly)"),
+    ("GRID", "tên hồ sơ chiến lược V3 (StrategyProfile::Grid)"),
+    ("SPOT_GRID", "alias tên hồ sơ chiến lược V3 Grid"),
+    ("V3_STRATEGY_PROFILE", "tên biến môi trường chọn hồ sơ chiến lược V3"),
+    ("V3_CAPITAL_MODE", "tên biến môi trường chọn chế độ vốn V3"),
+    ("MANUAL", "giá trị CapitalMode::Manual"),
+    ("MICRO", "nhãn tier vốn V3 (< $200)"),
+    ("SMALL", "nhãn tier vốn V3 ($200-$2k)"),
+    ("MEDIUM", "nhãn tier vốn V3 ($2k-$10k)"),
+    ("LARGE", "nhãn tier vốn V3 ($10k-$50k)"),
+    ("WHALE", "nhãn tier vốn V3 (> $50k)"),
+    ("UPPERCASE", "thuộc tính serde rename_all"),
+    ("SCREAMING_SNAKE_CASE", "thuộc tính serde rename_all"),
+    // ── V4 ENGINE (`v4_*.rs`): nhãn regime, quyết định và lý do V4 ──
+    ("TREND_UP", "nhãn regime V4 (`V4Regime::TrendUp`)"),
+    ("RANGE_MR", "nhãn regime V4 (`V4Regime::RangeMr`)"),
+    ("VOL_EXPANSION", "nhãn regime V4 (`V4Regime::VolExpansion`)"),
+    ("BEAR_SHIELD", "nhãn regime V4 (`V4Regime::BearShield`)"),
+    ("CHANDELIER_STOP", "lý do thoát vị thế V4 (`V4ExitReason::ChandelierStop`)"),
+    ("REGIME_SHIELD", "lý do thoát vị thế V4 (`V4ExitReason::RegimeShield`)"),
+    ("NO_TRADE", "nhãn hành động V4 khi đứng ngoài (`V4Action::action_label`)"),
+    ("TRAIL_ARMED_HOLD", "lý do giữ vị thế V4 khi Chandelier trailing đã kích hoạt"),
+    ("POSITION_HOLD", "lý do giữ vị thế V4"),
+    ("WARMUP_INSUFFICIENT", "lý do đứng ngoài V4 khi chưa đủ 505 nến warm-up"),
+    ("VOL_EXPANSION_SHIELD", "lý do đứng ngoài V4 trong chế độ Cash Shield biến động cao"),
+    ("BEAR_SHIELD_ACTIVE", "lý do đứng ngoài V4 trong chế độ Cash Shield thị trường giảm"),
+    ("WAIT_PULLBACK", "lý do đứng ngoài V4 chờ nhịp pullback trong xu hướng tăng"),
+    ("TREND_PULLBACK_ENTRY", "lý do vào lệnh V4 theo pullback xu hướng tăng"),
+    ("WAIT_RANGE_SETUP", "lý do đứng ngoài V4 chờ điều kiện mean-reversion"),
+    ("RANGE_MR_ENTRY", "lý do vào lệnh V4 mean-reversion trong vùng đi ngang"),
     // ── KHÁC ──
     ("SOL", "tên tài sản native Solana (R4)"),
     ("CARGO_PKG_VERSION", "tên BIẾN của `env!(…)` trong `lib.rs` — không phải mã lỗi"),
@@ -462,6 +534,28 @@ pub const NON_ERROR_LITERALS: &[(&str, &str)] = &[
     ("OFF", "GIÁ TRỊ PRAGMA của SQLite (`foreign_keys = OFF` trong test) — không phải mã lỗi"),
     ("COMMENT", "nhãn GIẢ trong test của chính phép quét (chứng minh comment KHÔNG bị nhặt) — không phải mã lỗi"),
     ("MA_KHONG_TON_TAI", "mã GIẢ trong test của chính `error_codes.rs` — chứng minh mã LẠ KHÔNG được coi là retry được"),
+    // ── M2 (SQLite v4, 12-State Order FSM, Allowlists, Solana Hardening) ──
+    ("CREATED", "trạng thái Order FSM khởi tạo (§2)"),
+    ("QUOTED", "trạng thái Order FSM đã báo giá (§2)"),
+    ("APPROVED", "trạng thái Order FSM đã duyệt / allowance sẵn sàng (§2)"),
+    ("SIGNED", "trạng thái Order FSM đã ký cục bộ (§2)"),
+    ("CONFIRMING", "trạng thái Order FSM đang chờ xác nhận trên chain (§2)"),
+    ("CONFIRMED", "trạng thái Order FSM đã xác nhận trên chain (§2)"),
+    ("EXPIRED", "trạng thái Order FSM đã quá hạn blockhash (§2)"),
+    ("CANCELLED", "trạng thái Order FSM đã huỷ (§2)"),
+    ("RECONCILED", "trạng thái Order FSM đã đối soát số dư ví (§2)"),
+    ("RUNNING", "trạng thái job WFO đang chạy trong `wfo_runs`"),
+    ("COMPLETED", "trạng thái job WFO đã hoàn thành trong `wfo_runs`"),
+    ("WBTC", "ký hiệu token allowlist Arbitrum trong test"),
+    ("WSOL", "ký hiệu token allowlist Solana trong test"),
+    ("USDT", "ký hiệu token allowlist Solana trong test"),
+    ("SOLANA", "tên mạng Solana viết hoa trong test chuẩn hoá `pair_states`"),
+    ("SOLANA_RPC_PRIMARY", "khoá biến môi trường RPC chính Solana"),
+    ("SOLANA_RPC_FALLBACK_1", "khoá biến môi trường RPC dự phòng 1 Solana"),
+    ("SOLANA_RPC_FALLBACK_2", "khoá biến môi trường RPC dự phòng 2 Solana"),
+    ("SOLANA_RPC_URL", "khoá biến môi trường RPC Solana dự phòng mặc định"),
+    ("SUPERSECRET", "chuỗi bí mật giả lập trong test ẩn URL RPC Solana"),
+    ("OTHERSECRET", "chuỗi bí mật giả lập trong test ẩn URL RPC Solana"),
 ];
 
 /// Danh sách literal được allowlist (tên, lý do).

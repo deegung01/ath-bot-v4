@@ -96,95 +96,99 @@ export function PoolSection({
           <p className="small">cách chọn đang dùng: {PICK_EXPLAIN}</p>
 
           <h3>Ứng viên từng fee tier (khoá xếp hạng = netOutRaw)</h3>
-          <table>
-            <caption>
-              `netOutRaw` = amountOut trừ chi phí gas quy về tokenOut — đúng khoá mà `pickBestQuoteNet` sắp xếp; cột “chọn” ghi CHỌN
-              cho tier thắng. Tier chưa đọc được `liquidity()` ⇒ để “—”.
-            </caption>
-            <thead>
-              <tr>
-                <th>fee</th>
-                <th>bps</th>
-                <th>pool</th>
-                <th>liquidity()</th>
-                <th className="n">amountOut (RAW)</th>
-                <th className="n">gas units</th>
-                <th className="n">gas USD</th>
-                <th className="n">execPrice</th>
-                <th className="n">ticks</th>
-                <th className="n">netOutRaw</th>
-                <th>chọn</th>
-              </tr>
-            </thead>
-            <tbody>
-              {candidates.length === 0 ? (
+          <div className="vscroll">
+            <table>
+              <caption>
+                `netOutRaw` = amountOut trừ chi phí gas quy về tokenOut — đúng khoá mà `pickBestQuoteNet` sắp xếp; cột “chọn” ghi CHỌN
+                cho tier thắng. Tier chưa đọc được `liquidity()` ⇒ để “—”.
+              </caption>
+              <thead>
                 <tr>
-                  <td colSpan={11} className="small">
-                    chưa có ứng viên nào (quoter chưa trả tier nào — xem mã lý do ở trên)
-                  </td>
+                  <th>fee</th>
+                  <th>bps</th>
+                  <th>pool</th>
+                  <th>liquidity()</th>
+                  <th className="n">amountOut (RAW)</th>
+                  <th className="n">gas units</th>
+                  <th className="n">gas USD</th>
+                  <th className="n">execPrice</th>
+                  <th className="n">ticks</th>
+                  <th className="n">netOutRaw</th>
+                  <th>chọn</th>
                 </tr>
-              ) : (
-                candidates.map((c) => (
-                  <tr key={`${c.fee}-${c.pool}`} className={c.chosen ? 'chosen' : undefined}>
-                    <td className="n">{c.fee}</td>
-                    <td className="n">{c.feeBps.toFixed(2)}</td>
-                    <td title={c.pool}>{c.pool === '' ? '— (không có địa chỉ pool)' : shortAddrText(c.pool)}</td>
-                    <td className="n" title={c.liquidity ?? 'chưa đọc được liquidity()'}>
-                      {c.liquidity === null ? '—' : clipped(c.liquidity, 14).text}
+              </thead>
+              <tbody>
+                {candidates.length === 0 ? (
+                  <tr>
+                    <td colSpan={11} className="small">
+                      chưa có ứng viên nào (quoter chưa trả tier nào — xem mã lý do ở trên)
                     </td>
-                    <td className="n" title={c.amountOut ?? 'quote không trả amountOut'}>
-                      {c.amountOut === null ? '—' : c.amountOut}
-                    </td>
-                    <td className="n" title={c.gasEstimate ?? 'quote không trả gasEstimate'}>
-                      {c.gasEstimate === null ? '—' : c.gasEstimate}
-                    </td>
-                    <td className="n" title="chi phí gas của chính quote này, quy ra USD">
-                      {c.gasCostUsd === null ? '—' : `$${c.gasCostUsd.toFixed(6)}`}
-                    </td>
-                    <td className="n" title={c.execPrice ?? 'chưa tính được giá thực thi'}>
-                      {c.execPrice === null ? '—' : c.execPrice}
-                    </td>
-                    <td className="n" title={c.ticksCrossed === null ? 'quote không trả ticksCrossed' : `ticks crossed: ${c.ticksCrossed}`}>
-                      {c.ticksCrossed === null ? '—' : c.ticksCrossed}
-                    </td>
-                    <td className="n" title={c.netOutRaw ?? 'chưa tính được netOutRaw'}>
-                      {c.netOutRaw === null ? '—' : c.netOutRaw}
-                    </td>
-                    <td>{c.chosen ? <span className="v good"><span className="num">CHỌN</span></span> : <span className="v none"><span className="num">—</span></span>}</td>
                   </tr>
-                ))
-              )}
-            </tbody>
-          </table>
+                ) : (
+                  candidates.map((c) => (
+                    <tr key={`${c.fee}-${c.pool}`} className={c.chosen ? 'chosen' : undefined}>
+                      <td className="n">{c.fee}</td>
+                      <td className="n">{c.feeBps.toFixed(2)}</td>
+                      <td title={c.pool}>{c.pool === '' ? '— (không có địa chỉ pool)' : shortAddrText(c.pool)}</td>
+                      <td className="n" title={c.liquidity ?? 'chưa đọc được liquidity()'}>
+                        {c.liquidity === null ? '—' : clipped(c.liquidity, 14).text}
+                      </td>
+                      <td className="n" title={c.amountOut ?? 'quote không trả amountOut'}>
+                        {c.amountOut === null ? '—' : c.amountOut}
+                      </td>
+                      <td className="n" title={c.gasEstimate ?? 'quote không trả gasEstimate'}>
+                        {c.gasEstimate === null ? '—' : c.gasEstimate}
+                      </td>
+                      <td className="n" title="chi phí gas của chính quote này, quy ra USD">
+                        {c.gasCostUsd === null ? '—' : `$${c.gasCostUsd.toFixed(6)}`}
+                      </td>
+                      <td className="n" title={c.execPrice ?? 'chưa tính được giá thực thi'}>
+                        {c.execPrice === null ? '—' : c.execPrice}
+                      </td>
+                      <td className="n" title={c.ticksCrossed === null ? 'quote không trả ticksCrossed' : `ticks crossed: ${c.ticksCrossed}`}>
+                        {c.ticksCrossed === null ? '—' : c.ticksCrossed}
+                      </td>
+                      <td className="n" title={c.netOutRaw ?? 'chưa tính được netOutRaw'}>
+                        {c.netOutRaw === null ? '—' : c.netOutRaw}
+                      </td>
+                      <td>{c.chosen ? <span className="v good"><span className="num">CHỌN</span></span> : <span className="v none"><span className="num">—</span></span>}</td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
 
           <h3>Fee tier bị LOẠI (mã lý do)</h3>
-          <table>
-            <caption>Mã do quoter trả về: `NO_POOL` (factory không có pool), `ZERO_LIQUIDITY` (liquidity()=0), `QUOTE_REVERTED` (quote lỗi).</caption>
-            <thead>
-              <tr>
-                <th>fee</th>
-                <th>mã lý do</th>
-                <th>chi tiết</th>
-              </tr>
-            </thead>
-            <tbody>
-              {pool.rejected.length === 0 ? (
+          <div className="vscroll">
+            <table>
+              <caption>Mã do quoter trả về: `NO_POOL` (factory không có pool), `ZERO_LIQUIDITY` (liquidity()=0), `QUOTE_REVERTED` (quote lỗi).</caption>
+              <thead>
                 <tr>
-                  <td colSpan={3} className="small">
-                    không có tier nào bị loại trong lần đọc này
-                  </td>
+                  <th>fee</th>
+                  <th>mã lý do</th>
+                  <th>chi tiết</th>
                 </tr>
-              ) : (
-                pool.rejected.map((r) => (
-                  <tr key={`${r.fee}-${r.reason}`}>
-                    <td className="n">{r.fee}</td>
-                    <td>{r.reason}</td>
-                    <td className="detail">{r.detail}</td>
+              </thead>
+              <tbody>
+                {pool.rejected.length === 0 ? (
+                  <tr>
+                    <td colSpan={3} className="small">
+                      không có tier nào bị loại trong lần đọc này
+                    </td>
                   </tr>
-                ))
-              )}
-            </tbody>
-          </table>
+                ) : (
+                  pool.rejected.map((r) => (
+                    <tr key={`${r.fee}-${r.reason}`}>
+                      <td className="n">{r.fee}</td>
+                      <td>{r.reason}</td>
+                      <td className="detail">{r.detail}</td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
 
           <Row
             k="nguồn khối pool"

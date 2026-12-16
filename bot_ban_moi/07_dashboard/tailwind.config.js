@@ -81,20 +81,19 @@ export default {
       },
       boxShadow: {
         none: 'none',
-        sm: '0 1px 2px 0 rgba(0, 0, 0, 0.4)',
-        DEFAULT: '0 4px 20px -2px rgba(0, 0, 0, 0.45)',
-        md: '0 8px 30px -4px rgba(0, 0, 0, 0.55)',
-        lg: '0 12px 40px -6px rgba(0, 0, 0, 0.65)',
-        xl: '0 20px 50px -10px rgba(0, 0, 0, 0.75)',
-        glass: '0 8px 32px 0 rgba(0, 0, 0, 0.4)',
-        'glow-buy': '0 0 35px -5px rgba(0, 230, 118, 0.25), inset 0 0 20px rgba(0, 230, 118, 0.05)',
-        'glow-sell': '0 0 35px -5px rgba(255, 51, 102, 0.25), inset 0 0 20px rgba(255, 51, 102, 0.05)',
-        'glow-wait': '0 0 30px -5px rgba(245, 158, 11, 0.2), inset 0 0 15px rgba(245, 158, 11, 0.03)',
-        'glow-cyan': '0 0 30px -5px rgba(0, 210, 255, 0.25)'
+        sm: 'none',
+        DEFAULT: 'none',
+        md: 'none',
+        lg: 'none',
+        xl: 'none',
+        glass: 'none',
+        'glow-buy': 'none',
+        'glow-sell': 'none',
+        'glow-wait': 'none',
+        'glow-cyan': 'none'
       },
       backgroundImage: {
-        'gradient-radial': 'radial-gradient(var(--tw-gradient-stops))',
-        'glass-card': 'linear-gradient(180deg, rgba(255, 255, 255, 0.03) 0%, rgba(255, 255, 255, 0) 100%)'
+        none: 'none'
       },
       transitionDuration: {
         DEFAULT: '150ms',

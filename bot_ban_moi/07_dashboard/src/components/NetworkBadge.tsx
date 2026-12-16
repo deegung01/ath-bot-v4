@@ -29,16 +29,15 @@ function ArbitrumIcon(): ReactNode {
     <svg width="15" height="15" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" className="flex-none">
       <path
         d="M12 2L3 8V16L12 22L21 16V8L12 2Z"
-        stroke="#28A0F0"
-        strokeWidth="2"
+        stroke="var(--color-text-secondary)"
+        strokeWidth="1.8"
         strokeLinecap="round"
         strokeLinejoin="round"
-        fill="rgba(40, 160, 240, 0.2)"
       />
       <path
         d="M8 14L12 9L16 14"
-        stroke="#00D2FF"
-        strokeWidth="2.5"
+        stroke="var(--color-accent)"
+        strokeWidth="2.2"
         strokeLinecap="round"
         strokeLinejoin="round"
       />
@@ -46,36 +45,22 @@ function ArbitrumIcon(): ReactNode {
   );
 }
 
-/** SVG Icon sóng gradient Solana */
+/** SVG Icon sóng Solana */
 function SolanaIcon(): ReactNode {
   return (
     <svg width="15" height="15" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" className="flex-none">
       <path
         d="M4 17.5L7.5 14H20L16.5 17.5H4Z"
-        fill="url(#sol-grad-1)"
+        fill="var(--color-accent)"
       />
       <path
         d="M4 12L7.5 8.5H20L16.5 12H4Z"
-        fill="url(#sol-grad-2)"
+        fill="var(--color-text-secondary)"
       />
       <path
         d="M4 6.5L7.5 3H20L16.5 6.5H4Z"
-        fill="url(#sol-grad-3)"
+        fill="var(--color-accent)"
       />
-      <defs>
-        <linearGradient id="sol-grad-1" x1="4" y1="14" x2="20" y2="17.5" gradientUnits="userSpaceOnUse">
-          <stop stopColor="#9945FF" />
-          <stop offset="1" stopColor="#14F195" />
-        </linearGradient>
-        <linearGradient id="sol-grad-2" x1="4" y1="8.5" x2="20" y2="12" gradientUnits="userSpaceOnUse">
-          <stop stopColor="#14F195" />
-          <stop offset="1" stopColor="#00D2FF" />
-        </linearGradient>
-        <linearGradient id="sol-grad-3" x1="4" y1="3" x2="20" y2="6.5" gradientUnits="userSpaceOnUse">
-          <stop stopColor="#00D2FF" />
-          <stop offset="1" stopColor="#9945FF" />
-        </linearGradient>
-      </defs>
     </svg>
   );
 }
@@ -106,28 +91,17 @@ export function NetworkBadge({
 
     return (
       <div
-        className="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-mono font-medium border"
-        style={{
-          background: 'linear-gradient(135deg, rgba(153, 69, 255, 0.15) 0%, rgba(20, 241, 149, 0.1) 100%)',
-          borderColor: 'rgba(153, 69, 255, 0.35)',
-          color: '#F8FAFC',
-          boxShadow: '0 0 15px rgba(153, 69, 255, 0.15)'
-        }}
+        className="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-mono font-medium border border-[var(--color-border-default)] bg-[var(--color-bg-elevated)] text-[var(--color-text-primary)]"
         title={`Solana Mainnet · ed25519 · Phí cơ sở 5,000 lamports + Priority Fee (${feeMetric})${solReserveText}`}
         role="status"
         aria-label="Mạng đang kết nối: Solana Mainnet"
       >
         <span
-          className="w-2 h-2 rounded-full flex-none"
-          style={{
-            background: '#14F195',
-            boxShadow: '0 0 8px #14F195',
-            animation: 'radar-pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite'
-          }}
+          className="w-1.5 h-1.5 rounded-full flex-none bg-[var(--color-accent)]"
         />
         <SolanaIcon />
-        <span className="font-semibold text-white tracking-wide">SOLANA MAINNET</span>
-        <span className="text-[11px] px-1.5 py-0.5 rounded bg-[rgba(20,241,149,0.15)] text-[#14F195]">
+        <span className="font-semibold text-[var(--color-text-primary)] tracking-wide">SOLANA MAINNET</span>
+        <span className="text-xs px-1.5 py-0.5 rounded bg-[var(--color-bg-subtle)] text-[var(--color-text-secondary)] border border-[var(--color-border-subtle)]">
           {feeMetric}
         </span>
       </div>
@@ -144,28 +118,17 @@ export function NetworkBadge({
 
   return (
     <div
-      className="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-mono font-medium border"
-      style={{
-        background: 'linear-gradient(135deg, rgba(40, 160, 240, 0.15) 0%, rgba(0, 210, 255, 0.1) 100%)',
-        borderColor: 'rgba(0, 210, 255, 0.35)',
-        color: '#F8FAFC',
-        boxShadow: '0 0 15px rgba(0, 210, 255, 0.15)'
-      }}
+      className="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-mono font-medium border border-[var(--color-border-default)] bg-[var(--color-bg-elevated)] text-[var(--color-text-primary)]"
       title={`Arbitrum One (L2 Rollup) · Chain ID 42161 · L1 Calldata ArbGasInfo · Gas ${gasMetric}`}
       role="status"
       aria-label="Mạng đang kết nối: Arbitrum One"
     >
       <span
-        className="w-2 h-2 rounded-full flex-none"
-        style={{
-          background: '#00D2FF',
-          boxShadow: '0 0 8px #00D2FF',
-          animation: 'radar-pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite'
-        }}
+        className="w-1.5 h-1.5 rounded-full flex-none bg-[var(--color-accent)]"
       />
       <ArbitrumIcon />
-      <span className="font-semibold text-white tracking-wide">ARBITRUM ONE</span>
-      <span className="text-[11px] px-1.5 py-0.5 rounded bg-[rgba(0,210,255,0.15)] text-[#00D2FF]">
+      <span className="font-semibold text-[var(--color-text-primary)] tracking-wide">ARBITRUM ONE</span>
+      <span className="text-xs px-1.5 py-0.5 rounded bg-[var(--color-bg-subtle)] text-[var(--color-text-secondary)] border border-[var(--color-border-subtle)]">
         {gasMetric}
       </span>
     </div>

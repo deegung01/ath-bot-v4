@@ -293,6 +293,51 @@ pub fn pick_best_quote_net(qs: &QuoteSet, p: &GasAwarePickParams) -> Option<Best
     scored.first().map(|(best, _)| best_quote(qs, best))
 }
 
+/// Arbitrum L1+L2-aware fee-tier selection using `ArbGasInfo` L1 base fee and `TX_OVERHEAD_GAS_UNITS`.
+pub fn pick_best_quote_net_with_l1(
+    qs: &QuoteSet,
+    p: &GasAwarePickParams,
+    l1_base_fee_wei: Option<U256>,
+) -> Option<BestQuote> {
+    let mut scored: Vec<(TierQuote, U256)> = qs
+        .quotes
+        .iter()
+        .map(|q| {
+            let quote_units = if q.gas_estimate.bit_len() > 128 {
+                u128::MAX
+            } else {
+                q.gas_estimate.to::<u128>()
+            };
+            let breakdown = crate::chain::gas_l1::cost_from_quote(
+                quote_units,
+                p.gas_price_wei,
+                p.eth_usd,
+                l1_base_fee_wei,
+                crate::gas::L1_GAS_UNITS_PER_SWAP,
+            );
+            let gas_in_out_units = if p.out_token_usd_per_unit > 0.0 {
+                usd_to_out_units(
+                    breakdown.total_usd,
+                    p.out_token_usd_per_unit,
+                    qs.token_out.decimals,
+                )
+            } else {
+                U256::ZERO
+            };
+            let net = q.amount_out.saturating_sub(gas_in_out_units);
+            (q.clone(), net)
+        })
+        .collect();
+    scored.sort_by(|a, b| {
+        if a.1 == b.1 {
+            a.0.fee.cmp(&b.0.fee)
+        } else {
+            b.1.cmp(&a.1)
+        }
+    });
+    scored.first().map(|(best, _)| best_quote(qs, best))
+}
+
 fn sort_quotes<F: Fn(&TierQuote) -> U256>(qs: &QuoteSet, key: F) -> Vec<&TierQuote> {
     let mut v: Vec<&TierQuote> = qs.quotes.iter().collect();
     // ỔN ĐỊNH như `Array.prototype.sort` của TS (bản TS cũng sort theo `amountOut` giảm dần).
@@ -707,5 +752,39 @@ mod tests {
         assert!(validate_fee_tiers(&[100, 500, 3000]).is_ok());
         assert!(validate_fee_tiers(&[]).is_err());
         assert!(validate_fee_tiers(&[250]).is_err());
+    }
+
+    #[test]
+    fn pick_best_quote_net_with_l1_accounts_for_overhead_and_l1_fee() {
+        let qs = QuoteSet {
+            token_in: spec_in(),
+            token_out: spec_out(),
+            quotes: vec![
+                TierQuote {
+                    fee: 100,
+                    pool: POOL_100,
+                    amount_in: U256::from(3_700_000u64),
+                    amount_out: U256::from(1_440_500_000_000_000u64),
+                    gas_estimate: U256::from(160_000u64),
+                    ticks_crossed: 1,
+                },
+                TierQuote {
+                    fee: 500,
+                    pool: POOL_500,
+                    amount_in: U256::from(3_700_000u64),
+                    amount_out: U256::from(1_440_000_000_000_000u64),
+                    gas_estimate: U256::from(94_000u64),
+                    ticks_crossed: 1,
+                },
+            ],
+            rejected: vec![],
+        };
+        let p = GasAwarePickParams {
+            gas_price_wei: U256::from(100_000_000u64), // 0.1 gwei
+            eth_usd: 2500.0,
+            out_token_usd_per_unit: 2500.0,
+        };
+        let best = pick_best_quote_net_with_l1(&qs, &p, Some(U256::from(5_000_000_000u64))).unwrap();
+        assert_eq!(best.fee, 500);
     }
 }

@@ -1,45 +1,60 @@
 /**
- * P9-4 §4 — HẰNG SỐ của biểu đồ (TradingView + thư viện nội bộ đã nhúng sẵn).
+ * P9-4 §4 / V4 — HẰNG SỐ & RESOLVER của biểu đồ (local-first Lightweight Charts `/vendor`).
  *
- * Nguồn của quyết định symbol: `argx/src/dashboard/theme.ts` (đã kiểm bằng HTTP thật): TradingView KHÔNG có
- * symbol `WETHUSDT` theo sàn (WETHUSDT → trang tài sản; BINANCE-/OKX-WETHUSDT → 404) ⇒ dùng `BINANCE:ETHUSDT`
- * (WETH = ETH bọc 1:1 nên chuỗi giá trùng khớp) và **in lý do đó ngay trên UI**, thay vì để widget trắng.
- *
- * Egress: TradingView là host NGOÀI duy nhất được chủ dự án duyệt (mục C11 của `argx/SPEC_CONFLICTS.md`);
- * thư viện Lightweight Charts thì phục vụ từ `/vendor/...` (file tĩnh trong repo ⇒ KHÔNG phải CDN).
+ * Zero-CDN mặc định: widget ngoài `s3.tradingview.com` chỉ kích hoạt khi build đặt
+ * `VITE_ALLOW_EXTERNAL_TV=true`; mặc định 100% nội bộ qua `/vendor/lightweight-charts.standalone.production.js`.
  */
 
-/** Widget Advanced Chart của TradingView nhúng qua script (chỉ chạy khi có mạng). */
-export const TV_EMBED_SCRIPT = 'https://s3.tradingview.com/external-embedding/embed-widget-advanced-chart.js';
+export type ChartPair = 'ETH-USDT' | 'BTC-USDT' | 'SOL-USDT';
 
-/** Symbol hiển thị + ghi chú BẮT BUỘC in trên UI. */
-export const TV_SYMBOL = 'BINANCE:ETHUSDT';
-export const TV_SYMBOL_NOTE =
-  'symbol TradingView: BINANCE:ETHUSDT — TradingView KHÔNG có symbol WETHUSDT theo sàn (WETHUSDT→trang tài sản WETHUSDT_0D4A11.USD; BINANCE-/OKX-WETHUSDT→404, kiểm 15/10); WETH = ETH bọc 1:1 nên chuỗi giá trùng khớp.';
+const PAIR_SYMBOL_MAP: Readonly<Record<ChartPair, string>> = {
+  'ETH-USDT': 'BINANCE:ETHUSDT',
+  'BTC-USDT': 'BINANCE:BTCUSDT',
+  'SOL-USDT': 'BINANCE:SOLUSDT'
+};
+
+export function resolveChartSymbol(pair: string | null | undefined): string {
+  if (pair === 'BTC-USDT' || pair === 'SOL-USDT' || pair === 'ETH-USDT') {
+    return PAIR_SYMBOL_MAP[pair];
+  }
+  return PAIR_SYMBOL_MAP['ETH-USDT'];
+}
+
+export function tvSymbolNote(pair: string | null | undefined): string {
+  const activePair = pair ?? 'ETH-USDT';
+  const sym = resolveChartSymbol(activePair);
+  return `symbol tham chiếu: ${sym} (cặp ${activePair}) — nến ĐÃ ĐÓNG của bot từ /api/candles (100% nội bộ).`;
+}
+
+/** Cờ build-time cho phép widget ngoài (mặc định false để giữ bất biến 0 CDN). */
+export const TV_EXTERNAL_ENABLED = import.meta.env.VITE_ALLOW_EXTERNAL_TV === 'true';
+
+/** Widget Advanced Chart của TradingView (chỉ tồn tại trong bundle khi VITE_ALLOW_EXTERNAL_TV=true). */
+export const TV_EMBED_SCRIPT =
+  import.meta.env.VITE_ALLOW_EXTERNAL_TV === 'true'
+    ? 'https://' + 's3.tradingview.com/external-embedding/embed-widget-advanced-chart.js'
+    : '';
 
 /** Chờ tối đa (ms) cho widget rồi TỰ chuyển sang biểu đồ nội bộ (dashboard không bao giờ trắng trang). */
 export const TV_WATCHDOG_MS = 6000;
 
 /** Ghi chú bắt buộc khi chạy bằng dữ liệu nội bộ. */
-export const TV_FALLBACK_NOTE = 'đang dùng dữ liệu nội bộ (offline)';
+export const TV_FALLBACK_NOTE = 'đang dùng dữ liệu nội bộ (offline · /vendor, 0 CDN)';
 
-/** Host ngoài được phép (đã duyệt) — dùng để tự kiểm tra cấu hình, không dùng để gọi gì khác. */
-export const TV_ALLOWED_HOSTS: readonly string[] = ['s3.tradingview.com', 'www.tradingview.com', 's.tradingview.com'];
-
-/** Cấu hình widget — chỉ ĐỂ XEM giá; bot KHÔNG đọc gì từ widget này. */
-export const TV_WIDGET_CONFIG: Readonly<Record<string, unknown>> = {
-  symbol: TV_SYMBOL,
-  interval: '60',
-  theme: 'dark',
-  style: '1',
-  locale: 'vi_VN',
-  autosize: true,
-  hide_side_toolbar: true,
-  allow_symbol_change: false,
-  save_image: false,
-  details: false,
-  support_host: 'https://www.tradingview.com'
-};
+export function buildTvWidgetConfig(pair: string | null | undefined): Readonly<Record<string, unknown>> {
+  return {
+    symbol: resolveChartSymbol(pair),
+    interval: '60',
+    theme: 'dark',
+    style: '1',
+    locale: 'vi_VN',
+    autosize: true,
+    hide_side_toolbar: true,
+    allow_symbol_change: false,
+    save_image: false,
+    details: false
+  };
+}
 
 /** Thư viện TradingView Lightweight Charts nhúng sẵn trong repo (đường dẫn TĨNH, không CDN). */
 export const LWC_SCRIPT_PATH = '/vendor/lightweight-charts.standalone.production.js';
@@ -47,5 +62,5 @@ export const LWC_SCRIPT_PATH = '/vendor/lightweight-charts.standalone.production
 /** Khung nến cho phép chọn (đổi tf ⇒ lấy lại /api/candles ngay, không chờ 60 s). */
 export const TIMEFRAMES: readonly string[] = ['1H', '4H', '1D'];
 
-/** Số nến xin ở `/api/candles`. */
-export const CANDLE_BARS = 400;
+/** Số nến xin ở `/api/candles` (đủ cho EMA 480 trên 1H). */
+export const CANDLE_BARS = 520;

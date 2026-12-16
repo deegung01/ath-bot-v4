@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  dashboard:
+    name: Dashboard (Typecheck & Build)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: bot_ban_moi/07_dashboard/package-lock.json
+
+      - name: Install dependencies
+        run: npm --prefix bot_ban_moi/07_dashboard ci
+
+      - name: Typecheck & Build
+        run: |
+          npm --prefix bot_ban_moi/07_dashboard run typecheck
+          npm --prefix bot_ban_moi/07_dashboard run build
+
+  rust-core:
+    name: Rust Core (engine v3_engine & api check)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo workspace
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bot_ban_moi
+          shared-key: rust-core-linux
+
+      - name: Test engine (v3_engine)
+        run: cargo test --manifest-path bot_ban_moi/Cargo.toml -p engine --lib v3_engine
+
+      - name: Check api crate
+        run: cargo check --manifest-path bot_ban_moi/Cargo.toml -p api
+
+  rust-launcher:
+    name: Desktop Launcher (Windows Tests)
+    runs-on: windows-latest
+    env:
+      AWS_LC_SYS_PREBUILT_NASM: "1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Rust toolchain (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          target: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo workspace (Windows)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bot_ban_moi
+          shared-key: rust-launcher-windows
+
+      - name: Test launcher crate
+        run: cargo test --manifest-path bot_ban_moi/Cargo.toml -p launcher

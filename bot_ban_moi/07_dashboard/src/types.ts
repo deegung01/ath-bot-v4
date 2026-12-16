@@ -13,12 +13,14 @@ export interface HealthPayload {
   readonly ok: boolean;
   readonly local: boolean;
   readonly uptimeMs: number;
+  readonly strategyVersion?: string;
 }
 
-/** Thân lỗi của API: `{error, detail?}` (400/401/404/405/502). */
+/** Thân lỗi của API: `{error, detail?, activeJobId?}` (400/401/404/405/409/502). */
 export interface ApiErrorBody {
   readonly error: string;
   readonly detail?: string;
+  readonly activeJobId?: string;
 }
 
 /** Trạng thái hoạt động của Telegram bot 2 chiều cục bộ (`GET /api/telegram/status`). */
@@ -157,6 +159,18 @@ export interface AlertsPayload {
   readonly runId: string | null;
 }
 
+export type RpcEndpointRole = 'primary' | 'fallback_1' | 'fallback_2' | 'offline';
+
+export interface RpcEndpointStatus {
+  readonly label: string;
+  readonly host: string;
+  readonly active: boolean;
+  readonly up: boolean | null;
+  readonly latencyMs: number | null;
+  readonly lastOkAtMs: number | null;
+  readonly consecutiveFailures: number;
+}
+
 /** Chỉ báo HOST. `null` = CHƯA đọc được (xem ghi chú của khối trạng thái). */
 export interface HostIndicators {
   readonly serviceRunning: boolean | null;
@@ -179,20 +193,140 @@ export interface HostIndicators {
     readonly lastSizeBytes: number | null;
     readonly nextDueAtMs: number | null;
   };
-  /** KHÔNG chứa URL RPC (bí mật) — chỉ trạng thái. */
+  /** KHÔNG chứa URL RPC (bí mật) — chỉ trạng thái & hostname đã làm sạch. */
   readonly rpc: {
     readonly primaryUp: boolean | null;
+    readonly primaryLatencyMs?: number | null;
     readonly fallbackUp: boolean | null;
+    readonly fallbackLatencyMs?: number | null;
     readonly lastOkAtMs: number | null;
+    readonly activeEndpoint?: RpcEndpointRole | string | null;
+    readonly endpoints?: readonly RpcEndpointStatus[] | null;
     readonly note: string | null;
   };
   readonly egressViolations: number | null;
+}
+
+export interface V3BacktestSummary {
+  readonly initialEquityUsd: number;
+  readonly finalEquityUsd: number;
+  readonly buyHoldFinalUsd: number;
+  readonly returnPct: number;
+  readonly buyHoldReturnPct: number;
+  readonly winRatePct: number;
+  readonly maxDrawdownPct: number;
+  readonly profitFactor: number | null;
+  readonly totalTrades: number;
+  readonly wins: number;
+  readonly losses: number;
+}
+
+export interface V3BacktestPoint {
+  readonly time: number;
+  readonly close: number;
+  readonly ema168: number;
+  readonly ema480: number;
+  readonly hardSlPx: number | null;
+  readonly trailStopPx: number | null;
+  readonly v3EquityUsd: number;
+  readonly buyHoldEquityUsd: number;
+}
+
+export interface V3BacktestTrade {
+  readonly entryTime: number;
+  readonly exitTime: number;
+  readonly entryPx: number;
+  readonly exitPx: number;
+  readonly notionalUsd: number;
+  readonly feeUsd: number;
+  readonly gasUsd: number;
+  readonly netPnlUsd: number;
+  readonly pnlPct: number;
+  readonly reason: string;
+}
+
+export interface V3BacktestPayload {
+  readonly strategyVersion: string;
+  readonly capitalMode?: string;
+  readonly tradingPair?: string;
+  readonly strategyProfile?: string;
+  readonly timeframe: string;
+  readonly candlesLoaded: number;
+  readonly warmupRequired: number;
+  readonly warmupReady: boolean;
+  readonly sources: readonly string[];
+  readonly degraded: boolean;
+  readonly summary: V3BacktestSummary;
+  readonly equityCurve: readonly V3BacktestPoint[];
+  readonly trades: readonly V3BacktestTrade[];
+  readonly notes: readonly string[];
+}
+
+export interface V3StatePayload {
+  readonly active: boolean;
+  readonly entry_px: number;
+  readonly peak_px: number;
+  readonly hard_sl_px: number;
+  readonly consec_sl: number;
+  readonly locked_until_h: number;
+  readonly cooldown_until_h: number;
+}
+
+export interface V3SignalPayload {
+  readonly strategyVersion: string;
+  readonly capitalMode?: string;
+  readonly capitalTier?: string;
+  readonly effectiveOrderSizePct?: number;
+  readonly storage: 'supabase' | 'sqlite';
+  readonly cloudMode: boolean;
+  readonly candlesLoaded: number;
+  readonly warmupRequired: number;
+  readonly warmupReady: boolean;
+  readonly signal: {
+    readonly action: string;
+    readonly reason: string;
+    readonly notionalUsd: number | null;
+    readonly hardSlPx: number | null;
+    readonly maxSlippageBps: number;
+    readonly remainingLockHours: number;
+  };
+  readonly indicators: {
+    readonly ema7d: number;
+    readonly ema20d: number;
+    readonly ema20dPrev24: number;
+    readonly ema20dSlopeBps: number;
+    readonly plusDi14: number;
+    readonly minusDi14: number;
+    readonly closePx: number;
+    readonly distEma7Bps: number;
+    readonly distEma20Bps: number;
+  } | null;
+  readonly armor: {
+    readonly circuitBreakerOk: boolean;
+    readonly consecSl: number;
+    readonly maxConsecSl: number;
+    readonly lockedRemainingH: number;
+    readonly gasGuardOk: boolean;
+    readonly estGasUsd: number;
+    readonly maxGasUsd: number;
+    readonly macroCashShieldUp: boolean;
+    readonly bearImpulseBlocked: boolean;
+    readonly pullbackReady: boolean;
+  };
+  readonly state: V3StatePayload;
+  readonly rpcEndpoints: readonly string[];
+  readonly notes: readonly string[];
 }
 
 /** Thân của `/api/status` — mọi chỉ báo §166 phải có mặt (dù giá trị `null`). */
 export interface DashboardStatus {
   readonly generatedAtMs: number;
   readonly mode: string;
+  readonly strategyVersion?: string;
+  readonly v3State?: V3StatePayload | null;
+  readonly halted?: boolean;
+  readonly killSwitch?: boolean;
+  readonly haltFilePresent?: boolean;
   readonly local: boolean;
   /** Mạng kết nối: "arbitrum" | "solana" */
   readonly network?: string | null;
@@ -435,6 +569,14 @@ export interface SwapDetailPayload {
   readonly costModel: string;
   readonly source: string;
   readonly notes: readonly string[];
+  /** Trường mở rộng V4 execution & Solana Jito visibility */
+  readonly jitoEnabled?: boolean | null;
+  readonly jitoTipLamports?: number | null;
+  readonly lastValidBlockHeight?: number | null;
+  readonly activeOrderId?: string | null;
+  readonly activeOrderStatus?: OrderFsmStatus | string | null;
+  readonly kellySizePct?: number | null;
+  readonly volTargetMult?: number | null;
 }
 
 /** `/api/market` — gói 6 mục của spec (1,2,6,7,8,9,10) trong MỘT lần đọc nhất quán. */
@@ -497,4 +639,424 @@ export interface LedgerPayload {
     readonly pending: number | null;
   };
   readonly notes: readonly string[];
+}
+
+export interface LicenseStatusPayload {
+  readonly active: boolean;
+  readonly planTier: string;
+  readonly deploymentMode: string;
+  readonly status: string;
+  readonly maskedKey: string;
+  readonly expiresAt: string | null;
+  readonly maxBots: number;
+  readonly features: readonly string[];
+  readonly source: string;
+  readonly note: string | null;
+}
+
+export interface ServiceTierInfo {
+  readonly id: string;
+  readonly name: string;
+  readonly deployment: string;
+  readonly priceLabel: string;
+  readonly features: readonly string[];
+}
+
+export interface ServiceInfoPayload {
+  readonly product: string;
+  readonly engineVersion: string;
+  readonly deploymentMode: string;
+  readonly defaultExecutionMode: string;
+  readonly tiers: readonly ServiceTierInfo[];
+}
+
+export interface DiagnosticsPayload {
+  readonly product: string;
+  readonly engineVersion: string;
+  readonly generatedAtMs: number;
+  readonly uptimeMs: number;
+  readonly deploymentMode: string;
+  readonly network: string;
+  readonly executionMode: string;
+  readonly halted: boolean;
+  readonly chain: {
+    readonly available: boolean;
+    readonly note: string | null;
+  };
+  readonly license: {
+    readonly active: boolean;
+    readonly planTier: string;
+    readonly deploymentMode: string;
+    readonly status: string;
+    readonly maskedKey: string;
+    readonly source: string;
+  };
+  readonly secretsConfigured: Readonly<Record<string, boolean>>;
+}
+
+export interface FleetInstance {
+  readonly instanceId: string;
+  readonly name: string;
+  readonly deploymentMode: string;
+  readonly network: string;
+  readonly executionMode: string;
+  readonly lastHeartbeatMs: number | null;
+  readonly status: string;
+  readonly online: boolean;
+}
+
+export interface FleetPayload {
+  readonly source: 'supabase' | 'local_self';
+  readonly generatedAtMs: number;
+  readonly instances: readonly FleetInstance[];
+}
+
+export interface ConfigSummaryPayload {
+  readonly network: string;
+  readonly mode: string;
+  readonly executionMode: string;
+  readonly strategyVersion: string;
+  readonly tradingPair?: string;
+  readonly strategyProfile?: string;
+  readonly capitalMode: string;
+  readonly orderSizePct: number;
+  readonly effectiveOrderSizePct?: number;
+  readonly hardSlBps: number;
+  readonly trailActivateBps: number;
+  readonly trailDistanceBps: number;
+  readonly maxSlippageBps: number;
+  readonly maxGasUsd: number;
+  readonly circuitBreakerSlStreak: number;
+  readonly circuitBreakerLockH: number;
+  readonly cloudMode: boolean;
+  readonly supabaseEnabled: boolean;
+  readonly telegramEnabled: boolean;
+  readonly targetVolPct?: number;
+  readonly kellyFraction?: number;
+  readonly solanaJitoEnabled?: boolean;
+  readonly jitoEnabled?: boolean;
+}
+
+export interface RuntimeConfigPatch {
+  readonly strategyVersion?: 'V4' | 'V3' | 'V2';
+  readonly network?: 'Arbitrum One' | 'Solana';
+  readonly tradingPair?: 'ETH-USDT' | 'BTC-USDT' | 'SOL-USDT';
+  readonly strategyProfile?: 'HYBRID' | 'TREND_ONLY' | 'RANGE_MR' | 'GRID';
+  readonly capitalMode?: 'AUTO' | 'MANUAL';
+  readonly orderSizePct?: number;
+  readonly hardSlBps?: number;
+  readonly trailActivateBps?: number;
+  readonly trailDistanceBps?: number;
+  readonly maxGasUsd?: number;
+  readonly targetVolPct?: number;
+  readonly kellyFraction?: number;
+  readonly solanaJitoEnabled?: boolean;
+  readonly jitoEnabled?: boolean;
+}
+
+export interface ExecutionReadinessPayload {
+  readonly mode: string;
+  readonly executionMode: string;
+  readonly network: string;
+  readonly rpcOnline: boolean;
+  readonly allowlistLoaded: boolean;
+  readonly walletConfigured: boolean;
+  readonly privateKeyPresent: boolean;
+  readonly liveConfirmOk: boolean;
+  readonly killSwitchHalted: boolean;
+  readonly liveReady: boolean;
+  readonly blockers: readonly string[];
+}
+
+export interface PaperResetResponse {
+  readonly ok?: boolean;
+  readonly pair?: string;
+  readonly initialEquityUsd?: number;
+  readonly state?: V3StatePayload;
+  readonly portfolio?: V4PortfolioPayload;
+}
+
+export type ScannerRegime =
+  | 'TREND_UP'
+  | 'RANGE_MR'
+  | 'VOL_EXPANSION'
+  | 'BEAR_SHIELD'
+  | 'UPTREND'
+  | 'SIDEWAY'
+  | 'DOWNTREND';
+
+export interface ScannerPairItem {
+  readonly pair: string;
+  readonly priceUsd: number | null;
+  readonly change24hPct: number | null;
+  readonly high24h: number | null;
+  readonly low24h: number | null;
+  readonly regime: ScannerRegime | string;
+  readonly active: boolean;
+}
+
+export interface MarketScannerPayload {
+  readonly generatedAtMs: number;
+  readonly activePair: string;
+  readonly pairs: readonly ScannerPairItem[];
+}
+
+/* ══════════════════════════════════════════════════════════════════════════════════════════════
+ * V4 QUANTITATIVE TERMINAL CONTRACTS (PROJECT.md §3)
+ * ══════════════════════════════════════════════════════════════════════════════════════════════ */
+
+export type V4Regime = 'TREND_UP' | 'RANGE_MR' | 'VOL_EXPANSION' | 'BEAR_SHIELD';
+
+export interface V4RegimeProbs {
+  readonly TREND_UP: number;
+  readonly RANGE_MR: number;
+  readonly VOL_EXPANSION: number;
+  readonly BEAR_SHIELD: number;
+}
+
+export interface V4SignalIndicators {
+  readonly close: number | null;
+  readonly ema168: number | null;
+  readonly ema480: number | null;
+  readonly ema480Slope24h: number | null;
+  readonly er24: number | null;
+  readonly er168: number | null;
+  readonly chop24: number | null;
+  readonly adx14: number | null;
+  readonly plusDi14: number | null;
+  readonly minusDi14: number | null;
+  readonly yzVol: number | null;
+  readonly ewmaVol: number | null;
+  readonly pVol505: number | null;
+  readonly zTrend: number | null;
+  readonly zPullback: number | null;
+  readonly vRatio: number | null;
+}
+
+export interface V4SignalSizing {
+  readonly targetVolPct: number;
+  readonly kellyFraction: number;
+  readonly volTargetMult: number | null;
+  readonly kellyMult: number | null;
+  readonly ddHeatMult: number | null;
+  readonly peakEquityUsd: number | null;
+  readonly drawdownPct: number | null;
+  readonly finalSizePct: number | null;
+  readonly requiredTargetBps: number | null;
+}
+
+export interface V4SignalLevels {
+  readonly hardSlBps: number | null;
+  readonly hardSlPrice: number | null;
+  readonly chandelierStopPrice: number | null;
+  readonly entryPrice: number | null;
+  readonly active: boolean;
+  readonly pnlPct: number | null;
+}
+
+export interface V4SignalPayload {
+  readonly pair: string;
+  readonly network: string;
+  readonly timestampMs: number;
+  readonly strategyVersion: string;
+  readonly regime: V4Regime | string;
+  readonly regimeProbs: V4RegimeProbs;
+  readonly dwellBars: number;
+  readonly action: 'BUY' | 'EXIT' | 'HOLD' | string;
+  readonly reason: string;
+  readonly indicators: V4SignalIndicators;
+  readonly sizing: V4SignalSizing;
+  readonly levels: V4SignalLevels;
+  readonly candlesLoaded?: number;
+  readonly warmupRequired?: number;
+  readonly cloudMode?: boolean;
+  readonly storage?: 'sqlite' | 'supabase' | string;
+  readonly estGasUsd?: number | null;
+  readonly maxGasUsd?: number | null;
+  readonly maxSlippageBps?: number | null;
+  readonly notes?: readonly string[];
+}
+
+export interface V4PortfolioPairState {
+  readonly pair: string;
+  readonly network?: string;
+  readonly active: boolean;
+  readonly regime?: V4Regime | string | null;
+  readonly entryPrice: number | null;
+  readonly markPrice?: number | null;
+  readonly sizeUsd?: number | null;
+  readonly hardSlPrice: number | null;
+  readonly chandelierStopPrice: number | null;
+  readonly unrealizedPnlUsd?: number | null;
+  readonly unrealizedPnlPct?: number | null;
+  readonly realizedPnlUsd?: number | null;
+  readonly tradesCount?: number | null;
+  readonly updatedMs?: number | null;
+}
+
+export interface V4PortfolioPayload {
+  readonly network: string;
+  readonly mode: string;
+  readonly equityUsd: number | null;
+  readonly peakEquityUsd: number | null;
+  readonly drawdownPct: number | null;
+  readonly cashUsd: number | null;
+  readonly deployedUsd: number | null;
+  readonly totalPnlUsd: number | null;
+  readonly totalPnlPct: number | null;
+  readonly pairs: readonly V4PortfolioPairState[];
+}
+
+export interface V4BacktestRequest {
+  readonly pair?: 'ETH-USDT' | 'BTC-USDT' | 'SOL-USDT';
+  readonly bars?: number; // 100..=17520
+  readonly initialCapitalUsd?: number;
+  readonly targetVolPct?: number;
+  readonly kellyFraction?: number;
+  readonly profile?: string;
+}
+
+export interface V4BacktestMetrics {
+  readonly initialUsd: number;
+  readonly finalUsd: number;
+  readonly totalReturnPct: number;
+  readonly aprPct: number;
+  readonly maxDdPct: number;
+  readonly calmar: number | null;
+  readonly sharpe: number | null;
+  readonly profitFactor: number | null;
+  readonly winRatePct: number;
+  readonly tradesCount: number;
+  readonly avgHoldHours: number | null;
+  readonly feesPaidUsd: number;
+  readonly buyHoldReturnPct: number;
+}
+
+export interface V4BacktestPoint {
+  readonly ts: number;
+  readonly v4EquityUsd: number;
+  readonly buyHoldEquityUsd: number;
+  readonly drawdownPct: number;
+}
+
+export interface V4RegimeAttributionItem {
+  readonly regime: V4Regime | string;
+  readonly trades: number;
+  readonly winRatePct: number;
+  readonly netPnlUsd: number;
+  readonly avgReturnPct: number;
+}
+
+export interface V4BacktestTrade {
+  readonly entryTime: number;
+  readonly exitTime: number;
+  readonly entryPx: number;
+  readonly exitPx: number;
+  readonly notionalUsd: number;
+  readonly feeUsd: number;
+  readonly gasUsd?: number;
+  readonly netPnlUsd: number;
+  readonly pnlPct: number;
+  readonly regime?: V4Regime | string;
+  readonly reason: string;
+}
+
+export interface V4BacktestPayload {
+  readonly pair: string;
+  readonly bars: number;
+  readonly metrics: V4BacktestMetrics;
+  readonly equityCurve: readonly V4BacktestPoint[];
+  readonly regimeAttribution: readonly V4RegimeAttributionItem[];
+  readonly trades: readonly V4BacktestTrade[];
+  readonly timeframe?: string;
+  readonly candlesLoaded?: number;
+  readonly warmupRequired?: number;
+  readonly warmupReady?: boolean;
+  readonly degraded?: boolean;
+  readonly sources?: readonly string[];
+  readonly notes?: readonly string[];
+}
+
+export interface V4WfoStartRequest {
+  readonly pair?: 'ETH-USDT' | 'BTC-USDT' | 'SOL-USDT';
+  readonly bars?: number;
+}
+
+export interface V4WfoFoldResult {
+  readonly foldIndex: number;
+  readonly isStartTs?: number;
+  readonly oosStartTs?: number;
+  readonly oosEndTs?: number;
+  readonly isSharpe: number | null;
+  readonly oosSharpe: number | null;
+  readonly oosReturnPct: number;
+  readonly oosMaxDdPct: number;
+  readonly tradesCount: number;
+  readonly bestParams?: Readonly<Record<string, number | string>>;
+}
+
+export interface V4WfoOosPoint {
+  readonly ts: number;
+  readonly equityUsd: number;
+  readonly drawdownPct?: number;
+}
+
+export interface V4WfoResult {
+  readonly dsr: number;
+  readonly oosIsSharpe: number;
+  readonly profitableFoldsPct: number;
+  readonly maxFoldDdPct: number;
+  readonly totalFolds: number;
+  readonly folds: readonly V4WfoFoldResult[];
+  readonly oosEquityCurve: readonly V4WfoOosPoint[];
+}
+
+export interface V4WfoJobPayload {
+  readonly jobId: string;
+  readonly status: 'RUNNING' | 'COMPLETED' | 'FAILED';
+  readonly progressPct: number;
+  readonly elapsedMs: number;
+  readonly result?: V4WfoResult | null;
+  readonly error?: string | null;
+}
+
+export type OrderFsmStatus =
+  | 'CREATED'
+  | 'QUOTED'
+  | 'APPROVED'
+  | 'SIGNED'
+  | 'BROADCAST'
+  | 'CONFIRMING'
+  | 'CONFIRMED'
+  | 'FAILED'
+  | 'REVERTED'
+  | 'EXPIRED'
+  | 'CANCELLED'
+  | 'UNKNOWN';
+
+export interface OrderFsmRow {
+  readonly id: string;
+  readonly clientOrderId: string;
+  readonly network: string;
+  readonly pair: string;
+  readonly side: 'BUY' | 'EXIT' | 'SELL' | string;
+  readonly status: OrderFsmStatus | string;
+  readonly amountIn: string;
+  readonly minAmountOut: string;
+  readonly amountOut: string | null;
+  readonly txHash: string | null;
+  readonly txHashShort?: string | null;
+  readonly explorerUrl?: string | null;
+  readonly feeTier: number | null;
+  readonly nonce: number | null;
+  readonly lastValidBlockHeight: number | null;
+  readonly errorCode: string | null;
+  readonly errorMessage: string | null;
+  readonly createdMs: number;
+  readonly updatedMs: number;
+}
+
+export interface OrdersPayload {
+  readonly orders: readonly OrderFsmRow[];
+  readonly explorer?: string | null;
 }

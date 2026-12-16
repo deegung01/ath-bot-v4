@@ -234,3 +234,18 @@ export function codesText(codes: Readonly<Record<string, number>> | null | undef
   if (entries.length === 0) return value('(không có mã nào)', 'none');
   return value(entries.map(([k, n]) => `${k}×${n}`).join(' · '));
 }
+
+/** Làm sạch chuỗi RPC host (bỏ scheme, userinfo, path, query, fragment để không bao giờ lộ API key). */
+export function safeRpcHost(raw: string | null | undefined): string {
+  if (raw === null || raw === undefined) return EM_DASH;
+  let s = raw.trim();
+  if (s === '') return EM_DASH;
+  const schemeIdx = s.indexOf('://');
+  if (schemeIdx !== -1) s = s.slice(schemeIdx + 3);
+  const atIdx = s.lastIndexOf('@');
+  if (atIdx !== -1) s = s.slice(atIdx + 1);
+  const cut = s.search(/[/?#]/);
+  if (cut !== -1) s = s.slice(0, cut);
+  s = s.trim();
+  return s === '' ? EM_DASH : s;
+}

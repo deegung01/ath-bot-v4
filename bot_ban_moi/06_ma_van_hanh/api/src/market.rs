@@ -79,7 +79,29 @@ pub fn allowlist_path(env: &std::collections::BTreeMap<String, String>, base: &P
                 base.join(path)
             }
         }
-        None => base.join("config").join("allowlist.arbitrum.json"),
+        None => {
+            let primary = base.join("config").join("allowlist.arbitrum.json");
+            if primary.exists() {
+                return primary;
+            }
+            let flat = base.join("allowlist.arbitrum.json");
+            if flat.exists() {
+                return flat;
+            }
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    let beside = dir.join("allowlist.arbitrum.json");
+                    if beside.exists() {
+                        return beside;
+                    }
+                    let cfg_beside = dir.join("config").join("allowlist.arbitrum.json");
+                    if cfg_beside.exists() {
+                        return cfg_beside;
+                    }
+                }
+            }
+            primary
+        }
     }
 }
 
@@ -136,17 +158,28 @@ pub fn token_specs_of(state: &AppState) -> Result<Vec<TokenSpec>, String> {
     Ok(specs)
 }
 
-/// Cặp giao dịch của bot: (vế USD, vế ETH) — cùng cách chọn với oracle `pairByPricing`.
-pub fn pair_of(specs: &[TokenSpec]) -> Option<(TokenSpec, TokenSpec)> {
+/// Cặp giao dịch của bot theo cặp chuẩn (`ETH-USDT` -> WETH, `BTC-USDT` -> WBTC).
+pub fn pair_for_pair(specs: &[TokenSpec], canonical_pair: &str) -> Option<(TokenSpec, TokenSpec)> {
     let usd = specs
         .iter()
         .find(|s| s.tradable && matches!(s.pricing, Pricing::Usd))?
         .clone();
-    let eth = specs
+    let want_key = if canonical_pair == "BTC-USDT" {
+        "WBTC"
+    } else {
+        "WETH"
+    };
+    let base = specs
         .iter()
-        .find(|s| s.tradable && matches!(s.pricing, Pricing::Eth))?
+        .find(|s| s.tradable && s.key.eq_ignore_ascii_case(want_key))
+        .or_else(|| specs.iter().find(|s| s.tradable && matches!(s.pricing, Pricing::Eth)))?
         .clone();
-    Some((usd, eth))
+    Some((usd, base))
+}
+
+/// Cặp giao dịch mặc định (USDT, WETH).
+pub fn pair_of(specs: &[TokenSpec]) -> Option<(TokenSpec, TokenSpec)> {
+    pair_for_pair(specs, "ETH-USDT")
 }
 
 /// QuoterV2 từ allowlist (`quoterV2`) — địa chỉ KHÔNG dán vào mã.
@@ -188,12 +221,23 @@ fn cost_vs_mid_bps(exec_price: &str, mid_exec_price: Option<f64>) -> Option<f64>
 }
 
 /// Giá USD của một đơn vị token theo `pricing` TƯỜNG MINH trong allowlist (KHÔNG suy từ symbol — B4).
-fn price_of(spec: &TokenSpec, eth_usd: Option<f64>) -> Option<f64> {
+fn price_of_with_btc(spec: &TokenSpec, eth_usd: Option<f64>, btc_usd: Option<f64>) -> Option<f64> {
     match spec.pricing {
         Pricing::Usd => Some(1.0),
         Pricing::Eth => eth_usd,
-        Pricing::Other => None,
+        Pricing::Other => {
+            if spec.key.eq_ignore_ascii_case("WBTC") {
+                btc_usd
+            } else {
+                None
+            }
+        }
     }
+}
+
+#[allow(dead_code)]
+fn price_of(spec: &TokenSpec, eth_usd: Option<f64>) -> Option<f64> {
+    price_of_with_btc(spec, eth_usd, None)
 }
 
 /// Một lần đọc có ĐO THỜI GIAN. `ms = None` nghĩa là KHÔNG đo được (kèm `reason`) — UI hiện `—`.
@@ -321,9 +365,10 @@ struct ChainCtx {
 pub struct CandlesQuery {
     pub tf: Option<String>,
     pub bars: Option<usize>,
+    pub pair: Option<String>,
 }
 
-/// `/api/candles?tf=1H&bars=400` — nến **ĐÃ ĐÓNG** của 2 nguồn (OKX chuẩn, Kraken đối chiếu).
+/// `/api/candles?tf=1H&bars=400&pair=ETH-USDT` — nến **ĐÃ ĐÓNG** của 2 nguồn (OKX chuẩn, Kraken đối chiếu).
 pub async fn candles_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -339,28 +384,48 @@ pub async fn candles_handler(
             format!("`tf={tf}` không hợp lệ — dùng 1m/5m/15m/1H/4H/1D"),
         );
     }
-    let bars = query.bars.unwrap_or(400).clamp(1, 1000);
+    let bars = query.bars.unwrap_or(400).clamp(1, 17_520);
+    let rt = state.runtime_v3.read().await.clone();
+    let raw_pair = match query
+        .pair
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(p) => p.to_string(),
+        None => rt.trading_pair.clone(),
+    };
+    let (norm_pair, _, _) = feeds::normalize_trading_pair(&raw_pair);
+    let net_str = rt.network_enum().as_str().to_string();
     let cap_bps = state
         .env_f64("MAX_FEED_QUOTE_DEVIATION_BPS")
         .unwrap_or(100.0);
 
-    // Cache theo khoá `tf/bars` — nến đã đóng không đổi trong vài giây ⇒ dashboard poll không
-    // phải trả giá 2 lần HTTP pagination mỗi lần vẽ lại.
-    let key = format!("{tf}/{bars}");
+    // Cache theo khoá `network:pair/tf/bars` — không lẫn cache giữa Arbitrum/Solana hay ETH/BTC/SOL.
+    let key = format!("{net_str}:{norm_pair}/{tf}/{bars}");
     crate::app::serve_cached(&state, &state.cache.candles, key, || {
         let tf_for_read = tf.clone();
         let state_for_read = state.clone();
         async move {
+            let now_ms = state_for_read.now_ms();
+            let db_path = state_for_read.db_path();
             let read = crate::app::blocking("candles", move || {
-                state_for_read
-                    .feeds
-                    .consensus_candles(&tf_for_read, bars, cap_bps)
+                state_for_read.feeds.consensus_candles_cached(
+                    &db_path,
+                    &net_str,
+                    norm_pair,
+                    &tf_for_read,
+                    bars,
+                    cap_bps,
+                    now_ms,
+                )
             })
             .await;
             match read {
                 Err(error) => Err(bad_gateway("candles_failed", error)),
                 Ok(Err(error)) => Err(bad_gateway("feed_unavailable", error)),
                 Ok(Ok(consensus)) => Ok(json!({
+                    "pair": norm_pair,
                     "timeframe": tf,
                     "requestedBars": bars,
                     "sources": consensus.sources,
@@ -389,49 +454,100 @@ fn candle_json(c: &Candle) -> Value {
         "volume": c.volume,
     })
 }
+/// Query của `/api/market`.
+#[derive(Debug, Default, Deserialize)]
+pub struct MarketQuery {
+    pub pair: Option<String>,
+    pub network: Option<String>,
+}
+
 /// `/api/market` — gói 6 mục của spec trong MỘT lần đọc (latency · pool · prices · volume24h ·
-/// liquidity · swap + sources/notes). Payload được CACHE (`DASHBOARD_CACHE_TTL_MS`, mặc định 2,5 s):
-/// dashboard poll liên tục ⇒ chỉ lần đầu sau TTL là đi ra ngoài, các lần sau ăn cache (single-flight,
-/// không spawn thread — bài học orchestrator).
-pub async fn market_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
+/// liquidity · swap + sources/notes). Cache theo `"{network}:{pair}"`.
+pub async fn market_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<MarketQuery>,
+) -> Response {
     if let Some(deny) = require_token(&state, &headers) {
         return deny;
     }
-    crate::app::serve_cached(&state, &state.cache.market, String::new(), || {
+    let rt = state.runtime_v3.read().await.clone();
+    let net_override = q
+        .network
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| engine::config::Network::parse(Some(raw), None));
+    let pair_override = q
+        .pair
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| feeds::normalize_trading_pair(raw).0.to_string());
+    let eff_net = net_override.unwrap_or_else(|| rt.network_enum());
+    let eff_pair = pair_override
+        .clone()
+        .unwrap_or_else(|| rt.trading_pair.clone());
+    let cache_key = format!("{}:{eff_pair}", eff_net.as_str());
+
+    crate::app::serve_cached(&state, &state.cache.market, cache_key, || {
         let state_for_read = state.clone();
         async move {
-            crate::app::blocking("market", move || read_market(&state_for_read))
-                .await
-                .map_err(|error| bad_gateway("market_failed", error))
+            crate::app::blocking("market", move || {
+                read_market_for(&state_for_read, net_override, pair_override)
+            })
+            .await
+            .map_err(|error| bad_gateway("market_failed", error))
         }
     })
     .await
 }
 
-/// Dựng TOÀN BỘ `/api/market`. **ĐỒNG BỘ** — chỉ được gọi trong `spawn_blocking` (xem `app.rs`).
+#[allow(dead_code)]
 pub fn read_market(state: &AppState) -> Value {
+    read_market_for(state, None, None)
+}
+
+/// Dựng TOÀN BỘ `/api/market`. **ĐỒNG BỘ** — chỉ được gọi trong `spawn_blocking` (xem `app.rs`).
+pub fn read_market_for(
+    state: &AppState,
+    network_override: Option<engine::config::Network>,
+    pair_override: Option<String>,
+) -> Value {
     let mut params = market_params(state);
     let now_ms = state.now_ms();
+    let rt = state.runtime_v3.blocking_read().clone();
+    let active_network = network_override.unwrap_or_else(|| rt.network_enum());
+    let active_pair_raw = pair_override.unwrap_or_else(|| rt.trading_pair.clone());
+    let (canonical_pair, okx_inst, kraken_pair) = feeds::normalize_trading_pair(&active_pair_raw);
+    let is_solana = active_network.is_solana();
 
-    // ── HAI NGUỒN FEED (đo độ trễ từng kênh) ─────────────────────────────────────────────────────
+    // ── HAI NGUỒN FEED (đo độ trễ từng kênh cho đúng cặp đang chọn) ────────────────────────────
     let okx = Timed::measure("feed okx", now_ms, || {
-        state.feeds.okx_mid("ETH-USDT", now_ms)
+        state.feeds.okx_mid(okx_inst, now_ms)
     });
     let kraken = Timed::measure("feed kraken", now_ms, || {
-        state.feeds.kraken_mid("ETHUSDT", now_ms)
+        state.feeds.kraken_mid(kraken_pair, now_ms)
     });
-    // Dùng lại ĐÚNG 2 tick vừa đo (consensus_mid_from) — bản cũ gọi consensus_mid và nó tự đi đọc
-    // lại OKX+Kraken ⇒ 2 lời gọi HTTP THỪA mỗi lần /api/market.
     let consensus =
         state
             .feeds
             .consensus_mid_from(okx.value.clone(), kraken.value.clone(), params.cap_bps);
     let mut prices_notes = consensus.notes.clone();
-    let eth_usd = consensus.price;
-    // Vế giao dịch là USD₮0 → WETH ⇒ mid tham chiếu phải ở CÙNG ĐƠN VỊ với giá quote (WETH trên 1 USD₮0),
-    // tức `1 / giá ETH (USD)` — đúng oracle `sources.ts:415`. So thẳng `execPrice` với `ethUsd` (USD/ETH)
-    // là SAI ĐƠN VỊ: lượt chạy thật cho ra −9999,99 bps (số vô nghĩa) ⇒ đã bắt được nhờ đọc số thật.
-    let mid_exec_ref = eth_usd.filter(|eth| *eth > 0.0).map(|eth| 1.0 / eth);
+    let asset_usd = consensus.price;
+    let eth_usd = if is_solana {
+        None
+    } else if canonical_pair == "ETH-USDT" {
+        asset_usd
+    } else {
+        state.feeds.pair_consensus_mid("ETH-USDT", params.cap_bps, now_ms).price
+    };
+    let btc_usd = if canonical_pair == "BTC-USDT" {
+        asset_usd
+    } else {
+        None
+    };
+    let mid_exec_ref = asset_usd.filter(|p| *p > 0.0).map(|p| 1.0 / p);
     let ticks: Vec<Value> = [okx.value.as_ref(), kraken.value.as_ref()]
         .into_iter()
         .filter_map(Result::ok)
@@ -445,25 +561,28 @@ pub fn read_market(state: &AppState) -> Value {
         })
         .collect();
 
-    // ── ALLOWLIST + CẶP + QUOTER ────────────────────────────────────────────────────────────────
-    let chain_ctx: Option<ChainCtx> = match (token_specs_of(state), quoter_of(state)) {
-        (Ok(specs), Ok(quoter)) => match pair_of(&specs) {
-            Some((token_usd, token_eth)) => Some(ChainCtx {
-                token_usd,
-                token_eth,
-                quoter,
-            }),
-            None => {
-                params.notes.push(
-                    "allowlist không có cặp tradable (vế usd + vế eth) ⇒ không hỏi được chain"
-                        .to_string(),
-                );
+    // ── ALLOWLIST + CẶP + QUOTER (chỉ cho EVM/Arbitrum) ─────────────────────────────────────────
+    let chain_ctx: Option<ChainCtx> = if is_solana {
+        None
+    } else {
+        match (token_specs_of(state), quoter_of(state)) {
+            (Ok(specs), Ok(quoter)) => match pair_for_pair(&specs, canonical_pair) {
+                Some((token_usd, token_eth)) => Some(ChainCtx {
+                    token_usd,
+                    token_eth,
+                    quoter,
+                }),
+                None => {
+                    params.notes.push(format!(
+                        "allowlist không có cặp tradable cho {canonical_pair} ⇒ không hỏi được chain"
+                    ));
+                    None
+                }
+            },
+            (Err(note), _) | (_, Err(note)) => {
+                params.notes.push(note);
                 None
             }
-        },
-        (Err(note), _) | (_, Err(note)) => {
-            params.notes.push(note);
-            None
         }
     };
 
@@ -564,13 +683,13 @@ pub fn read_market(state: &AppState) -> Value {
         .map(|c| c.token_eth.decimals)
         .unwrap_or(18);
 
-    let best = match (quote_set, eth_usd, gas_price) {
-        (Some(set), Some(eth), Some(_)) => pick_best_quote_net(
+    let best = match (quote_set, eth_usd, asset_usd, gas_price) {
+        (Some(set), Some(eth), Some(out_usd), Some(_)) => pick_best_quote_net(
             set,
             &GasAwarePickParams {
                 gas_price_wei,
                 eth_usd: eth,
-                out_token_usd_per_unit: eth,
+                out_token_usd_per_unit: out_usd,
             },
         ),
         _ => None,
@@ -712,7 +831,10 @@ pub fn read_market(state: &AppState) -> Value {
     // ── §6 KL24H CỦA CẶP (nến 1H ĐÃ ĐÓNG) + SỐ LỆNH/SỐ CHU KỲ ──────────────────────────────────
     let mut volume_notes: Vec<String> = Vec::new();
     let (window, volume_sources, volume_degraded) =
-        match state.feeds.consensus_candles("1H", 24, params.cap_bps) {
+        match state
+            .feeds
+            .consensus_candles_for_pair(canonical_pair, "1H", 24, params.cap_bps)
+        {
             Ok(consensus_candles) => {
                 let window = consensus_candles
                     .candles
@@ -792,8 +914,8 @@ pub fn read_market(state: &AppState) -> Value {
                 reserve0_units = json!(units(r0, t0.decimals));
                 reserve1_units = json!(units(r1, t1.decimals));
                 match (
-                    price_of(&t0, eth_usd).map(|p| units(r0, t0.decimals) * p),
-                    price_of(&t1, eth_usd).map(|p| units(r1, t1.decimals) * p),
+                    price_of_with_btc(&t0, eth_usd, btc_usd).map(|p| units(r0, t0.decimals) * p),
+                    price_of_with_btc(&t1, eth_usd, btc_usd).map(|p| units(r1, t1.decimals) * p),
                 ) {
                     (Some(usd0), Some(usd1)) => reserve_usd = json!(usd0 + usd1),
                     _ => liquidity_notes.push(
@@ -834,7 +956,7 @@ pub fn read_market(state: &AppState) -> Value {
     });
 
     // ── §10 CHI TIẾT MỘT LỆNH SWAP (một mô hình chi phí duy nhất) ────────────────────────────────
-    let swap = swap_detail(SwapInput {
+    let mut swap = swap_detail(SwapInput {
         params: &params,
         best: best.as_ref(),
         ctx: chain_ctx.as_ref(),
@@ -847,6 +969,138 @@ pub fn read_market(state: &AppState) -> Value {
         mid_exec_price: mid_exec_ref,
         notes: chain_notes.clone(),
     });
+
+    // ── SOLANA REAL JUPITER QUOTE (KHÔNG bịa sol_price=150 hay simulate giả) ───────────────────
+    let mut solana_route: Option<Value> = None;
+    if is_solana {
+        let cu_price = state
+            .env_f64("SOLANA_COMPUTE_UNIT_PRICE_MICRO_LAMPORTS")
+            .or_else(|| state.env_f64("SOLANA_PRIORITY_FEE_MICRO_LAMPORTS"))
+            .map(|v| v as u64)
+            .unwrap_or(50_000);
+        let compute_units = 200_000u64;
+        let fee_lamports =
+            engine::chain::solana::calculate_solana_fee_lamports(compute_units, cu_price);
+        let jup_base = state
+            .env_str("SOLANA_JUPITER_URL")
+            .unwrap_or("https://quote-api.jup.ag");
+
+        if let (Some(sol_al), Some(sol_px), Some(notional)) =
+            (state.solana_allowlist.as_ref(), asset_usd.filter(|p| *p > 0.0), notional_usd)
+        {
+            if let (Some(usdt_tok), Some(wsol_tok)) = (
+                sol_al.find_token_by_key("USDT").filter(|t| t.tradable),
+                sol_al.find_token_by_key("WSOL").filter(|t| t.tradable),
+            ) {
+                let amount_in_u64 =
+                    (notional * 10f64.powi(i32::from(usdt_tok.decimals))).floor().max(1.0) as u64;
+                if let Ok(transport) = engine::chain::solana::HttpSolanaTransport::new() {
+                    match engine::chain::solana::fetch_jupiter_quote(
+                        &transport,
+                        jup_base,
+                        sol_al,
+                        &usdt_tok.mint,
+                        &wsol_tok.mint,
+                        amount_in_u64,
+                        params.slippage_bps as u32,
+                        params.max_slippage_bps.max(params.slippage_bps) as u32,
+                    ) {
+                        Ok(jup) => {
+                            let fee_usd =
+                                engine::chain::solana::solana_fee_usd(fee_lamports, sol_px);
+                            let impact_bps = jup.price_impact_pct.abs() * 10_000.0;
+                            let gas_bps = if notional > 0.0 {
+                                (fee_usd / notional) * 10_000.0
+                            } else {
+                                0.0
+                            };
+                            solana_route = Some(json!({
+                                "dex": "JUPITER_V6",
+                                "inputMint": jup.input_mint,
+                                "outputMint": jup.output_mint,
+                                "inAmount": jup.in_amount.to_string(),
+                                "outAmount": jup.out_amount.to_string(),
+                                "otherAmountThreshold": jup.other_amount_threshold.to_string(),
+                                "slippageBps": jup.slippage_bps,
+                                "priceImpactPct": jup.price_impact_pct,
+                                "fee": {
+                                    "baseFeeLamports": sol_al.rent_reserves.tx_base_fee_lamports,
+                                    "priorityFeeMicroLamports": cu_price,
+                                    "computeUnits": compute_units,
+                                    "totalFeeLamports": fee_lamports,
+                                    "totalFeeUsd": fee_usd,
+                                }
+                            }));
+                            swap = json!({
+                                "available": true,
+                                "reason": null,
+                                "network": "solana",
+                                "side": "USDT/WSOL",
+                                "notionalUsd": notional,
+                                "notionalSource": "MIN_ORDER_USD (.env)",
+                                "amountIn": jup.in_amount.to_string(),
+                                "amountOut": jup.out_amount.to_string(),
+                                "amountOutMinimum": jup.other_amount_threshold.to_string(),
+                                "decimalsIn": usdt_tok.decimals,
+                                "decimalsOut": wsol_tok.decimals,
+                                "poolFeeBps": 25.0,
+                                "priceImpactBps": impact_bps,
+                                "gasUsd": fee_usd,
+                                "gasBps": gas_bps,
+                                "gasUnits": compute_units.to_string(),
+                                "l1FeeUsd": null,
+                                "l1BaseFeeWei": null,
+                                "baseFeeLamports": sol_al.rent_reserves.tx_base_fee_lamports,
+                                "priorityFeeMicroLamports": cu_price,
+                                "computeUnits": compute_units,
+                                "slippageBps": params.slippage_bps,
+                                "maxSlippageBps": params.max_slippage_bps,
+                                "feedQuoteDeviationBps": null,
+                                "maxFeedQuoteDeviationBps": params.cap_bps as i64,
+                                "requiredTargetBps": null,
+                                "plannedTargetBps": null,
+                                "plannedTargetSource": "V4 regime sizing",
+                                "atrPct": null,
+                                "quoteAgeMs": 0,
+                                "maxQuoteAgeMs": params.max_quote_age_ms,
+                                "totalCostBps": impact_bps + gas_bps * 2.0,
+                                "totalCostUsd": (impact_bps / 10_000.0) * notional + fee_usd * 2.0,
+                                "expectedNetPnlUsd": null,
+                                "simulation": { "attempted": false, "ok": null, "code": null },
+                                "costModel": COST_MODEL,
+                                "source": "Jupiter v6 /v6/quote + SOL-USDT consensus feed",
+                                "notes": [],
+                            });
+                        }
+                        Err(e) => {
+                            chain_notes.push(format!("solana jupiter quote lỗi: {e}"));
+                        }
+                    }
+                }
+            } else {
+                chain_notes.push("solana allowlist thiếu USDT hoặc WSOL tradable".to_string());
+            }
+        } else {
+            chain_notes.push(
+                "solanaRoute: thiếu allowlist.solana.json, giá SOL-USDT thật hoặc MIN_ORDER_USD ⇒ null (không bịa quote)"
+                    .to_string(),
+            );
+        }
+        if solana_route.is_none() {
+            if let Some(obj) = swap.as_object_mut() {
+                obj.insert("network".to_string(), json!("solana"));
+                obj.insert("side".to_string(), json!("USDT/WSOL"));
+                obj.insert(
+                    "reason".to_string(),
+                    json!("cần: allowlist.solana.json + MIN_ORDER_USD + giá SOL-USDT (feed 2 nguồn) + Jupiter v6 quote"),
+                );
+                obj.insert(
+                    "source".to_string(),
+                    json!("Jupiter v6 /v6/quote + SOL-USDT consensus feed"),
+                );
+            }
+        }
+    }
 
     // ── §1 ĐỘ TRỄ 4 KÊNH + TUỔI QUOTE ───────────────────────────────────────────────────────────
     let latency = json!({
@@ -871,44 +1125,11 @@ pub fn read_market(state: &AppState) -> Value {
         &latency, &pool, &prices, &volume24h, &liquidity, &swap,
     ));
 
-    let solana_route = if state.config.network.is_solana() {
-        let input_mint = "So11111111111111111111111111111111111111112";
-        let output_mint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
-        let amount_lamports = 1_000_000_000u64;
-        let cu_price = state
-            .env_f64("SOLANA_COMPUTE_UNIT_PRICE_MICRO_LAMPORTS")
-            .map(|v| v as u64)
-            .unwrap_or(50_000);
-        let sol_price = eth_usd.unwrap_or(150.0);
-        let jup = engine::chain::solana::simulate_jupiter_quote(
-            input_mint,
-            output_mint,
-            amount_lamports,
-            sol_price,
-            params.slippage_bps as u32,
-            cu_price,
-        );
-        let fee_lamports = engine::chain::solana::calculate_solana_fee_lamports(200_000, cu_price);
-        let fee_usd = engine::chain::solana::solana_fee_usd(fee_lamports, sol_price);
-        Some(json!({
-            "dex": "JUPITER_V6",
-            "quote": jup,
-            "fee": {
-                "baseFeeLamports": 5000,
-                "priorityFeeMicroLamports": cu_price,
-                "computeUnits": 200_000,
-                "totalFeeLamports": fee_lamports,
-                "totalFeeUsd": fee_usd,
-            }
-        }))
-    } else {
-        None
-    };
-
     json!({
         "generatedAtMs": now_ms,
-        "network": state.config.network.as_str(),
-        "chainId": state.config.network.chain_id(),
+        "network": active_network.as_str(),
+        "chainId": active_network.chain_id(),
+        "pair": canonical_pair,
         "latency": latency,
         "pool": pool,
         "prices": prices,
@@ -1382,5 +1603,215 @@ mod tests {
             None,
             "pricing=other ⇒ KHÔNG biết giá (không đoán $1)"
         );
+    }
+
+    #[tokio::test]
+    async fn candles_handler_supports_pair_query_param() {
+        use axum::body::{to_bytes, Body};
+        use axum::http::{header, Request as HttpRequest, StatusCode};
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use tower::ServiceExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let target = req.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("/");
+                if target == "/__stop" {
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+                    break;
+                }
+                let body = if target.contains("instId=BTC-USDT") {
+                    json!({
+                        "code": "0",
+                        "msg": "",
+                        "data": [
+                            ["1760003600000", "90000", "91000", "89500", "90500", "10", "0", "0", "1"],
+                            ["1760000000000", "89000", "90200", "88800", "90000", "12", "0", "0", "1"]
+                        ]
+                    })
+                    .to_string()
+                } else {
+                    json!({"error": [], "result": {"XBTUSDT": [
+                        [1760000000, "89000", "90200", "88800", "90000", "0", "12", 1],
+                        [1760003600, "90000", "91000", "89500", "90500", "0", "10", 1],
+                        [1760007200, "90500", "90500", "90500", "90500", "0", "0", 0]
+                    ]}})
+                    .to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let mut state = crate::app::test_support::test_state();
+        let mut env = (*state.env).clone();
+        let base_url = format!("http://{addr}");
+        env.insert("OKX_API_BASE".to_string(), base_url.clone());
+        env.insert("KRAKEN_API_BASE".to_string(), base_url.clone());
+        state.feeds = std::sync::Arc::new(crate::feeds::Feeds::from_env_map(&env).unwrap());
+        state.env = std::sync::Arc::new(env);
+        let token = state.token.clone();
+        let app = crate::app::router(state);
+
+        let resp = app
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/api/candles?tf=1H&bars=2&pair=BTC-USDT")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["pair"], "BTC-USDT");
+        assert_eq!(body["count"], 2);
+
+        if let Ok(mut s) = std::net::TcpStream::connect(addr) {
+            let _ = s.write_all(b"GET /__stop HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        }
+        let _ = handle.join();
+    }
+
+    #[tokio::test]
+    async fn candles_cap_lifted_past_1000_and_solana_market_never_fakes_150() {
+        use axum::body::{to_bytes, Body};
+        use axum::http::{header, Request as HttpRequest, StatusCode};
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use tower::ServiceExt;
+
+        let hour_ms = 3_600_000_i64;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let last_ts = ((now_ms / hour_ms) - 1) * hour_ms;
+        let total = 1_900i64;
+        let base_ts = last_ts - (total - 1) * hour_ms;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            loop {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let target = first_line.split_whitespace().nth(1).unwrap_or("/");
+                if target == "/__stop" {
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+                    break;
+                }
+                let body = if target.starts_with("/api/v5/market/candles")
+                    || target.starts_with("/api/v5/market/history-candles")
+                {
+                    let after_ts = target
+                        .split("after=")
+                        .nth(1)
+                        .and_then(|s| s.split('&').next())
+                        .and_then(|s| s.parse::<i64>().ok());
+                    let max_idx = match after_ts {
+                        Some(a) => ((a - base_ts) / hour_ms - 1).clamp(-1, total - 1),
+                        None => total - 1,
+                    };
+                    let mut rows = Vec::new();
+                    if max_idx >= 0 {
+                        let cnt = 300.min(max_idx + 1);
+                        for j in 0..cnt {
+                            let idx = max_idx - j;
+                            let ts = base_ts + idx * hour_ms;
+                            let px = 190.0 + idx as f64 * 0.01;
+                            rows.push(json!([ts.to_string(), px.to_string(), (px + 1.0).to_string(), (px - 1.0).to_string(), px.to_string(), "100", "0", "0", "1"]));
+                        }
+                    }
+                    json!({"code": "0", "msg": "", "data": rows}).to_string()
+                } else {
+                    json!({"error": ["feed_down"]}).to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("ath-mkt-sol-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+
+        let mut state = crate::app::test_support::test_state();
+        let mut env = (*state.env).clone();
+        let base_url = format!("http://{addr}");
+        env.insert("DATA_DIR".to_string(), dir.join("data").display().to_string());
+        env.insert("OKX_API_BASE".to_string(), base_url.clone());
+        env.insert("KRAKEN_API_BASE".to_string(), base_url);
+        state.feeds = std::sync::Arc::new(crate::feeds::Feeds::from_env_map(&env).unwrap());
+        state.env = std::sync::Arc::new(env);
+        state.solana_allowlist = None;
+        let token = state.token.clone();
+        let app = crate::app::router(state);
+
+        // /api/candles?bars=1850 returns 1850 bars (old cap was 1000)
+        let c_resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/api/candles?tf=1H&bars=1850&pair=SOL-USDT")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(c_resp.status(), StatusCode::OK);
+        let c_body: Value = serde_json::from_slice(&to_bytes(c_resp.into_body(), 4 * 1024 * 1024).await.unwrap()).unwrap();
+        assert_eq!(c_body["count"], 1_850);
+
+        // /api/market?network=solana&pair=SOL-USDT without allowlist/Jupiter returns solanaRoute=null (no $150 fake quote)
+        let m_resp = app
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/api/market?network=solana&pair=SOL-USDT")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(m_resp.status(), StatusCode::OK);
+        let m_body: Value = serde_json::from_slice(&to_bytes(m_resp.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+        assert_eq!(m_body["network"], "solana");
+        assert_eq!(m_body["pair"], "SOL-USDT");
+        assert!(m_body["solanaRoute"].is_null());
+
+        if let Ok(mut s) = std::net::TcpStream::connect(addr) {
+            let _ = s.write_all(b"GET /__stop HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        }
+        let _ = handle.join();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

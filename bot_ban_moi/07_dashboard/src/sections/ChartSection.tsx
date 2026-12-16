@@ -8,39 +8,52 @@
 
 import type { ReactNode } from 'react';
 
-import { CANDLE_BARS, TV_FALLBACK_NOTE, TV_SYMBOL_NOTE } from '../chart/tv';
+import { CANDLE_BARS, TV_FALLBACK_NOTE, tvSymbolNote, type ChartPair } from '../chart/tv';
 import { int, num, value } from '../format';
 import type { Poll } from '../poll';
-import type { CandlesPayload } from '../types';
+import type { CandlesPayload, V3SignalPayload, V4SignalPayload } from '../types';
 import { TradingViewWrapper } from '../components/TradingViewWrapper';
 import { Row, Section } from '../components/ui';
 
 export function ChartSection({
   candles,
   tf,
-  onTfChange
+  onTfChange,
+  pair = 'ETH-USDT',
+  v4Signal,
+  v3Signal
 }: {
   readonly candles: Poll<CandlesPayload>;
   readonly tf: string;
   readonly onTfChange: (tf: string) => void;
+  readonly pair?: ChartPair;
+  readonly v4Signal?: Poll<V4SignalPayload>;
+  readonly v3Signal?: Poll<V3SignalPayload>;
 }): ReactNode {
   const c = candles.data;
 
   return (
     <Section
       id="chart"
-      title="§3 Biểu đồ nến — TradingView + dự phòng nội bộ (dữ liệu chi tiết)"
-      subtitle="widget TradingView chỉ để XEM (bot không đọc gì từ nó); watchdog 6 s tự chuyển sang biểu đồ nội bộ và ghi rõ lý do; không bao giờ trắng trang"
+      title="§3 Biểu đồ nến — Lightweight Charts Nội bộ (dữ liệu chi tiết)"
+      subtitle="Nến ĐÃ ĐÓNG của bot từ /api/candles; lớp phủ V4 (EMA 168/480, Entry, Hard SL, Chandelier Stop); 100% /vendor nội bộ"
       poll={candles}
       what="dữ liệu nến (/api/candles)"
       scroll
     >
-      <TradingViewWrapper candles={candles} tf={tf} onTfChange={onTfChange} height={190} />
+      <TradingViewWrapper
+        candles={candles}
+        tf={tf}
+        onTfChange={onTfChange}
+        pair={pair}
+        height={190}
+        v4Signal={v4Signal?.data ?? null}
+        v3Signal={v3Signal?.data ?? null}
+      />
 
-      <p className="small">{TV_SYMBOL_NOTE}</p>
+      <p className="small">{tvSymbolNote(pair)}</p>
       <p className="small">
-        host ngoài duy nhất được gọi: TradingView (đã được chủ dự án duyệt ở mục C11 của SPEC_CONFLICTS); thư viện Lightweight Charts phục vụ
-        từ /vendor trong chính máy này (không CDN). Nếu mất mạng: watchdog tự chuyển sang dữ liệu nội bộ và ghi chú “{TV_FALLBACK_NOTE}”.
+        Thư viện Lightweight Charts phục vụ từ /vendor trong chính máy này (0 CDN). Nếu thiếu dữ liệu: {TV_FALLBACK_NOTE}.
       </p>
 
       {c === null ? null : (

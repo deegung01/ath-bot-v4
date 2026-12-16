@@ -36,6 +36,21 @@ const CLOSED_LABEL: &str = "CLOSED";
 
 /// Link explorer — CHỈ để người vận hành bấm (dashboard không bao giờ tự gọi ra ngoài).
 pub const ARBISCAN_TX_BASE: &str = "https://arbiscan.io/tx/";
+pub const SOLSCAN_TX_BASE: &str = "https://solscan.io/tx/";
+
+fn is_solana_tx_sig(hash: &str) -> bool {
+    let trimmed = hash.trim();
+    !trimmed.starts_with("0x")
+        && engine::chain::solana::decode_base58(trimmed).is_ok_and(|b| b.len() == 64)
+}
+
+fn explorer_tx_base_for_hash(hash: &str) -> &'static str {
+    if is_solana_tx_sig(hash) {
+        SOLSCAN_TX_BASE
+    } else {
+        ARBISCAN_TX_BASE
+    }
+}
 
 /// Sáu cột TIỀN mà một hàng sổ lệnh có thể KHÔNG có nguồn — khai tường minh để UI in `—` thay vì số bịa.
 pub const LEDGER_MISSING_MONEY_COLUMNS: [&str; 6] = [
@@ -384,9 +399,52 @@ fn trade_json(row: &CycleRow, snapshot: &store::DbSnapshot) -> Value {
     })
 }
 
-/// Trạng thái một tx theo **CHAIN là nguồn sự thật** (§130) khi đọc được receipt; không thì dùng DB
-/// và nói rõ nguồn đang dùng (không im lặng nhận trạng thái cũ là sự thật).
+/// Trạng thái một tx theo **CHAIN là nguồn sự thật** (§130) khi đọc được receipt/signature; không thì dùng DB.
 fn tx_state_with_source(state: &AppState, tx: &TxRow) -> (String, String, Option<String>) {
+    let raw_hash = tx.tx_hash.trim();
+    if is_solana_tx_sig(raw_hash) {
+        let Some(client) = state.solana_client.as_ref() else {
+            return (
+                tx.state.clone(),
+                "SQLite txs.state (Solana RPC chưa sẵn sàng ⇒ CHƯA xác minh)".to_string(),
+                Some("trạng thái lấy từ DB vì Solana RPC client chưa khởi tạo".to_string()),
+            );
+        };
+        return match client.get_signature_status(raw_hash) {
+            Ok(Some(st)) => {
+                if let Some(err) = st.err {
+                    (
+                        "REVERTED".to_string(),
+                        format!("solana: getSignatureStatuses (err={err})"),
+                        None,
+                    )
+                } else if st.is_confirmed() {
+                    (
+                        "CONFIRMED".to_string(),
+                        "solana: getSignatureStatuses (Confirmed)".to_string(),
+                        None,
+                    )
+                } else {
+                    (
+                        tx.state.clone(),
+                        "solana: getSignatureStatuses (chưa finalized/confirmed)".to_string(),
+                        Some("signature chưa đạt mức confirmed ⇒ giữ trạng thái DB".to_string()),
+                    )
+                }
+            }
+            Ok(None) => (
+                tx.state.clone(),
+                "SQLite txs.state (Solana chưa thấy signature)".to_string(),
+                Some("Solana RPC chưa thấy signature này ⇒ giữ trạng thái DB".to_string()),
+            ),
+            Err(error) => (
+                tx.state.clone(),
+                "SQLite txs.state (đọc signature Solana lỗi)".to_string(),
+                Some(format!("không đọc được signature Solana: {error}")),
+            ),
+        };
+    }
+
     if state.chain_note.is_some() {
         return (
             tx.state.clone(),
@@ -394,12 +452,12 @@ fn tx_state_with_source(state: &AppState, tx: &TxRow) -> (String, String, Option
             Some("trạng thái lấy từ DB vì cổng chain không dùng được (xem `notes`)".to_string()),
         );
     }
-    let Ok(hash) = B256::from_str(tx.tx_hash.trim()) else {
+    let Ok(hash) = B256::from_str(raw_hash) else {
         return (
             tx.state.clone(),
             "SQLite txs.state (hash không phân tích được ⇒ không hỏi được chain)".to_string(),
             Some(format!(
-                "hash `{}` không phải 32 byte hex — không xác minh được trên chain",
+                "hash `{}` không phải 32 byte hex hay chữ ký Solana — không xác minh được trên chain",
                 tx.tx_hash
             )),
         );
@@ -488,7 +546,10 @@ fn trade_row_json(
         "stateSource": state_source,
         "txHash": trade.tx_hash,
         "txHashShort": trade.tx_hash.as_ref().map(|hash| short_hash(hash)),
-        "explorerUrl": trade.tx_hash.as_ref().map(|hash| format!("{ARBISCAN_TX_BASE}{hash}")),
+        "explorerUrl": trade
+            .tx_hash
+            .as_ref()
+            .map(|hash| format!("{}{hash}", explorer_tx_base_for_hash(hash))),
         "amountIn": amount_in,
         "amountOut": amount_out,
         "fillPrice": fill_price,
@@ -525,7 +586,7 @@ fn tx_row_json(state: &AppState, tx: &TxRow, intent: Option<&store::IntentRow>) 
         "stateSource": state_source,
         "txHash": tx.tx_hash,
         "txHashShort": short_hash(&tx.tx_hash),
-        "explorerUrl": format!("{ARBISCAN_TX_BASE}{}", tx.tx_hash),
+        "explorerUrl": format!("{}{}", explorer_tx_base_for_hash(&tx.tx_hash), tx.tx_hash),
         "amountIn": null,
         "amountOut": null,
         "fillPrice": null,
@@ -723,6 +784,12 @@ pub fn build_ledger(state: &AppState, range: &str, limit: usize) -> Value {
         );
     }
 
+    let default_explorer = if state.runtime_v3.blocking_read().network_enum().is_solana() {
+        SOLSCAN_TX_BASE
+    } else {
+        ARBISCAN_TX_BASE
+    };
+
     json!({
         "generatedAtMs": now_ms,
         "range": range,
@@ -730,7 +797,7 @@ pub fn build_ledger(state: &AppState, range: &str, limit: usize) -> Value {
         "rangeToMs": to_ms,
         "source": "SQLite chỉ-đọc: `trades` (§4 — 6 cột tiền + PnL từng dòng) + txs + cycles + intents; PnL tổng từ DATA_DIR/paper-summary.json",
         "note": db_read.note,
-        "explorer": ARBISCAN_TX_BASE,
+        "explorer": default_explorer,
         "count": limited.len(),
         "rows": limited,
         "totals": {
@@ -1256,5 +1323,13 @@ mod tests {
         for dir in [&co, &zero, &thieu] {
             xoa_thu_muc_tam(dir);
         }
+    }
+
+    #[test]
+    fn solana_signature_generates_solscan_explorer_url() {
+        let sol_sig = engine::chain::solana::encode_base58(&[11u8; 64]);
+        let arb_hash = format!("0x{}", "ab".repeat(32));
+        assert_eq!(explorer_tx_base_for_hash(&sol_sig), SOLSCAN_TX_BASE);
+        assert_eq!(explorer_tx_base_for_hash(&arb_hash), ARBISCAN_TX_BASE);
     }
 }

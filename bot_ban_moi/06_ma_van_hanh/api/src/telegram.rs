@@ -5,6 +5,10 @@
 //!
 //! Hỗ trợ các lệnh:
 //! - `/status`: Trạng thái hoạt động, mạng (Arbitrum/Solana), lệnh gần nhất, uptime, kết nối.
+//! - `/v3`: Trạng thái chiến lược V3, Armor 3 lớp, vị thế và equity.
+//! - `/pnl`: Tổng hợp PnL đã thực hiện, win/loss và equity.
+//! - `/halt`: Kích hoạt dừng khẩn cấp (tạo file HALT).
+//! - `/resume`: Gỡ file HALT để bot chạy lại (cảnh báo nếu `KILL_SWITCH=true` trong `.env`).
 //! - `/help`: Danh sách các lệnh được hỗ trợ.
 //! - `/ping`: Kiểm tra kết nối và uptime.
 //! - `/mode`: Chế độ giao dịch hiện tại (DRY_RUN / PAPER / LIVE).
@@ -13,14 +17,49 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::{extract::State, http::HeaderMap, response::Response};
+use engine::v3_engine::{V3Config, V3State};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::RwLock;
 
 use crate::app::{ok_json, require_token, AppState};
+use crate::supabase::SupabaseConfig;
+
+const DEFAULT_TELEGRAM_API_BASE: &str = "https://api.telegram.org";
+
+fn env_or_process(state: &AppState, key: &str) -> Option<String> {
+    state
+        .env_str(key)
+        .map(str::to_string)
+        .or_else(|| {
+            std::env::var(key)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+}
+
+fn telegram_api_base(state: &AppState) -> String {
+    env_or_process(state, "TELEGRAM_API_BASE")
+        .map(|s| s.trim_end_matches('/').to_string())
+        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+        .unwrap_or_else(|| DEFAULT_TELEGRAM_API_BASE.to_string())
+}
+
+/// Escape Telegram Legacy Markdown special chars (`\`, `_`, `*`, `` ` ``, `[`, `]`) in dynamic values.
+pub fn escape_markdown(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 8);
+    for ch in raw.chars() {
+        if matches!(ch, '\\' | '_' | '*' | '`' | '[' | ']') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
 
 /// Trạng thái hoạt động của Telegram bot cục bộ.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TelegramBotStatus {
     pub enabled: bool,
@@ -32,22 +71,6 @@ pub struct TelegramBotStatus {
     pub last_reply: Option<String>,
     pub poll_count: u64,
     pub error: Option<String>,
-}
-
-impl Default for TelegramBotStatus {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            active: false,
-            chat_id: None,
-            bot_username: None,
-            last_query: None,
-            last_query_at_ms: None,
-            last_reply: None,
-            poll_count: 0,
-            error: None,
-        }
-    }
 }
 
 pub type SharedTelegramStatus = Arc<RwLock<TelegramBotStatus>>;
@@ -105,14 +128,8 @@ struct TelegramBotUser {
 
 /// Khởi tạo và chạy long-polling Telegram bot độc lập trên tokio runtime nếu có cấu hình.
 pub fn init_telegram_bot(state: &AppState) -> SharedTelegramStatus {
-    let token = state
-        .env_str("TELEGRAM_BOT_TOKEN")
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let chat_id = state
-        .env_str("TELEGRAM_CHAT_ID")
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let token = env_or_process(state, "TELEGRAM_BOT_TOKEN");
+    let chat_id = env_or_process(state, "TELEGRAM_CHAT_ID");
 
     let status = Arc::new(RwLock::new(TelegramBotStatus {
         enabled: token.is_some() && chat_id.is_some(),
@@ -145,6 +162,7 @@ async fn run_telegram_poller(
     state: AppState,
     status: SharedTelegramStatus,
 ) {
+    let api_base = telegram_api_base(&state);
     tracing::info!(
         chat_id = %expected_chat_id,
         "Khởi động Telegram bot long-polling cục bộ (R3: 100% độc lập, không server trung gian)"
@@ -156,7 +174,7 @@ async fn run_telegram_poller(
         .unwrap_or_default();
 
     // 1. Lấy thông tin username của Bot
-    let me_url = format!("https://api.telegram.org/bot{token}/getMe");
+    let me_url = format!("{api_base}/bot{token}/getMe");
     if let Ok(resp) = client.get(&me_url).send().await {
         if let Ok(me_data) = resp.json::<TelegramMeResponse>().await {
             if let Some(bot_user) = me_data.result {
@@ -172,7 +190,7 @@ async fn run_telegram_poller(
 
     loop {
         let poll_url = format!(
-            "https://api.telegram.org/bot{token}/getUpdates?offset={offset}&timeout=30"
+            "{api_base}/bot{token}/getUpdates?offset={offset}&timeout=30"
         );
 
         match client.get(&poll_url).send().await {
@@ -221,7 +239,14 @@ async fn run_telegram_poller(
                                         drop(guard);
 
                                         // Gửi tin nhắn phản hồi
-                                        send_telegram_message(&client, &token, &expected_chat_id, &reply).await;
+                                        send_telegram_message(
+                                            &client,
+                                            &api_base,
+                                            &token,
+                                            &expected_chat_id,
+                                            &reply,
+                                        )
+                                        .await;
                                     }
                                 }
                             }
@@ -233,8 +258,9 @@ async fn run_telegram_poller(
                 }
             }
             Err(err) => {
+                let sanitized = engine::chain::sanitize_rpc_error(&err.to_string());
                 let mut guard = status.write().await;
-                guard.error = Some(format!("Lỗi kết nối Telegram API: {err}"));
+                guard.error = Some(format!("Lỗi kết nối Telegram API: {sanitized}"));
                 drop(guard);
 
                 // Tạm nghỉ trước khi thử lại khi mất mạng
@@ -256,31 +282,205 @@ async fn handle_command(cmd: &str, state: &AppState) -> String {
 
     match clean_cmd {
         "/status" => build_status_reply(state).await,
+        "/v3" => build_v3_reply(state).await,
+        "/pnl" => build_pnl_reply(state).await,
+        "/halt" => build_halt_reply(state).await,
+        "/resume" => build_resume_reply(state).await,
         "/mode" => {
-            let mode = state.config.mode.as_str();
-            let network = state.config.network.as_str().to_uppercase();
-            format!("⚙️ *CHẾ ĐỘ HOẠT ĐỘNG*\n• Mode: `{mode}`\n• Network: `{network}`\n• Local loopback: `127.0.0.1:{}`", state.config.dashboard.port())
+            let mode = escape_markdown(state.config.mode.as_str());
+            let network = escape_markdown(&state.config.network.as_str().to_uppercase());
+            format!(
+                "⚙️ *CHẾ ĐỘ HOẠT ĐỘNG*\n• Mode: `{mode}`\n• Network: `{network}`\n• Local loopback: `127.0.0.1:{}`",
+                state.config.dashboard.port()
+            )
         }
         "/ping" => {
             let uptime_s = state.started.elapsed().as_secs();
             let hours = uptime_s / 3600;
             let mins = (uptime_s % 3600) / 60;
             let secs = uptime_s % 60;
-            format!("🏓 *PONG!*\n• Trạng thái: Trực tuyến (Online)\n• Thời gian chạy: `{hours}h {mins}m {secs}s`\n• Kết nối API: 100% Khả dụng")
+            format!(
+                "🏓 *PONG!*\n• Trạng thái: Trực tuyến (Online)\n• Thời gian chạy: `{hours}h {mins}m {secs}s`\n• Kết nối API: 100% Khả dụng"
+            )
         }
         "/help" | "/start" => {
             "🤖 *ATH BOT — ĐIỀU KHIỂN & TRUY VẤN CỤC BỘ*\n\n\
              Danh sách lệnh hỗ trợ:\n\
-             • `/status` — Xem trạng thái hoạt động chi tiết, mạng, giá và lệnh gần nhất\n\
-             • `/mode` — Xem chế độ bot đang chạy (DRY_RUN / PAPER / LIVE)\n\
+             • `/status` — Xem trạng thái hoạt động, mạng, giá và lệnh gần nhất\n\
+             • `/v3` — Xem trạng thái chiến lược V3, Armor 3 lớp và vị thế\n\
+             • `/pnl` — Xem tổng hợp Equity, PnL đã thực hiện và Win Rate\n\
+             • `/halt` — Bật dừng khẩn cấp (ghi file HALT)\n\
+             • `/resume` — Gỡ dừng khẩn cấp qua file HALT\n\
+             • `/mode` — Xem chế độ bot đang chạy (DRY RUN / PAPER / LIVE)\n\
              • `/ping` — Kiểm tra kết nối và thời gian hoạt động (uptime)\n\
-             • `/help` — Hiển thị hướng dẫn này\n\n\
-             _Bot chạy độc lập 100% trên máy của bạn, không qua máy chủ trung gian._"
+             • `/help` — Hiển thị hướng dẫn này"
                 .to_string()
         }
         _ => {
-            format!("❓ Lệnh không xác định: `{cmd}`\nGõ `/help` để xem danh sách các lệnh được hỗ trợ.")
+            let safe_cmd = escape_markdown(cmd);
+            format!(
+                "❓ Lệnh không xác định: `{safe_cmd}`\nGõ `/help` để xem danh sách các lệnh được hỗ trợ."
+            )
         }
+    }
+}
+
+async fn build_v3_reply(state: &AppState) -> String {
+    let state_clone = state.clone();
+    let (v3_state, source_label) = crate::app::blocking("tg-v3", move || {
+        let db_path = state_clone.db_path();
+        if db_path.exists() {
+            if let Ok(conn) = crate::store::open_read_only(&db_path) {
+                if let Ok(st) = engine::db::load_v3_state(&conn) {
+                    return (st, "SQLite");
+                }
+            }
+        }
+        if let Some(sb) = SupabaseConfig::from_env_map(&state_clone.env) {
+            if let Ok(Some(st)) = sb.fetch_v3_state() {
+                return (st, "Supabase");
+            }
+        }
+        (V3State::default(), "Default")
+    })
+    .await
+    .unwrap_or_else(|_| (V3State::default(), "Default"));
+
+    let cfg = V3Config::from_env(&state.env);
+    let pos_label = if v3_state.active {
+        format!(
+            "OPEN @ `${:.2}` (Peak `${:.2}`, Hard SL `${:.2}`)",
+            v3_state.entry_px, v3_state.peak_px, v3_state.hard_sl_px
+        )
+    } else {
+        "CASH SHIELD (100% USDT0)".to_string()
+    };
+    let equity = v3_state.effective_equity_usd(1_000.0);
+    let lock_status = if v3_state.locked_until_h > v3_state.last_bar_h {
+        format!(
+            "LOCKED ({}h remaining)",
+            v3_state.locked_until_h - v3_state.last_bar_h
+        )
+    } else {
+        "ARMED (OK)".to_string()
+    };
+
+    format!(
+        "🛡 *ATH V3 STRATEGY & ARMOR*\n\n\
+         • *Source:* `{}`\n\
+         • *Position:* `{}`\n\
+         • *Equity:* `${:.2}`\n\
+         • *Armor Circuit Breaker:* `{}` (SL streak `{}/{}`)\n\
+         • *Hard SL / Trail:* `-{:.1}% / +{:.1}% (-{:.1}%)`\n\
+         • *Max Gas Guard:* `${:.3}`",
+        escape_markdown(source_label),
+        escape_markdown(&pos_label),
+        equity,
+        escape_markdown(&lock_status),
+        v3_state.consec_sl,
+        cfg.max_consec_sl,
+        cfg.hard_sl_bps / 100.0,
+        cfg.trail_activate_bps / 100.0,
+        cfg.trail_distance_bps / 100.0,
+        cfg.max_gas_usd_per_tx
+    )
+}
+
+async fn build_pnl_reply(state: &AppState) -> String {
+    let state_clone = state.clone();
+    let (report_read, db_read) = crate::app::blocking("tg-pnl", move || {
+        (
+            crate::store::read_report(&state_clone.report_path()),
+            crate::store::read_db_snapshot(&state_clone.db_path(), 200),
+        )
+    })
+    .await
+    .unwrap_or_default();
+
+    let mode = escape_markdown(state.config.mode.as_str());
+    let (init_eq, final_eq, trades_count, wins, losses) = if let Some(rep) = report_read.report {
+        (
+            rep.initial_equity_usd.unwrap_or(1_000.0),
+            rep.final_equity_usd.unwrap_or(1_000.0),
+            rep.trades.unwrap_or(0),
+            rep.wins.unwrap_or(0),
+            rep.losses.unwrap_or(0),
+        )
+    } else if let Some(snap) = db_read.snapshot {
+        let exits: Vec<_> = snap.trades.iter().filter(|t| t.side == "EXIT").collect();
+        let sum_pnl: f64 = exits.iter().filter_map(|t| t.realized_pnl_usd).sum();
+        let w = exits
+            .iter()
+            .filter(|t| t.realized_pnl_usd.unwrap_or(0.0) > 0.0)
+            .count() as i64;
+        let l = exits.len() as i64 - w;
+        (1_000.0, (1_000.0 + sum_pnl).max(0.0), exits.len() as i64, w, l)
+    } else {
+        (1_000.0, 1_000.0, 0, 0, 0)
+    };
+
+    let net_pnl = final_eq - init_eq;
+    let win_rate = if trades_count > 0 {
+        wins as f64 / trades_count as f64 * 100.0
+    } else {
+        0.0
+    };
+
+    format!(
+        "💰 *ATH BOT — PnL & EQUITY*\n\n\
+         • *Mode:* `{mode}`\n\
+         • *Equity:* `${final_eq:.2}` (Initial `${init_eq:.2}`)\n\
+         • *Realized PnL:* `${net_pnl:+.2}`\n\
+         • *Trades:* `{trades_count}` (Win `{wins}` / Loss `{losses}`)\n\
+         • *Win Rate:* `{win_rate:.1}%`"
+    )
+}
+
+async fn build_halt_reply(state: &AppState) -> String {
+    let switch = state.kill_switch();
+    match crate::app::blocking("tg-halt", move || switch.engage_halt_file()).await {
+        Ok(Ok(wrote)) => {
+            if wrote {
+                "🛑 *HALT ENGAGED*: Đã ghi file HALT. Bot dừng mở/đóng lệnh tự động ngay lập tức."
+                    .to_string()
+            } else {
+                "🛑 *HALT ACTIVE*: File HALT đã tồn tại từ trước — bot vẫn đang dừng.".to_string()
+            }
+        }
+        Ok(Err(err)) => format!(
+            "⚠️ *HALT FAILED*: Không ghi được file HALT: `{}`",
+            escape_markdown(&err.to_string())
+        ),
+        Err(err) => format!(
+            "⚠️ *HALT FAILED*: `{}`",
+            escape_markdown(&err)
+        ),
+    }
+}
+
+async fn build_resume_reply(state: &AppState) -> String {
+    let switch = state.kill_switch();
+    match crate::app::blocking("tg-resume", move || switch.release_halt_file()).await {
+        Ok(Ok(removed)) => {
+            let after = state.kill_switch();
+            if after.env_on && after.halted() {
+                "🛑 *VẪN ĐANG DỪNG (KILL\\_SWITCH=true)*: Đã kiểm tra file HALT nhưng `.env` đang bật `KILL_SWITCH=true`. Bot không tự gỡ cờ `.env` — hãy sửa `.env` rồi khởi động lại."
+                    .to_string()
+            } else if removed {
+                "🟢 *RESUMED*: Đã xoá file HALT. Bot sẵn sàng hoạt động trở lại.".to_string()
+            } else {
+                "🟢 *RESUMED*: Không có file HALT — bot đang ở trạng thái hoạt động bình thường."
+                    .to_string()
+            }
+        }
+        Ok(Err(err)) => format!(
+            "⚠️ *RESUME FAILED*: Không xoá được file HALT: `{}`",
+            escape_markdown(&err.to_string())
+        ),
+        Err(err) => format!(
+            "⚠️ *RESUME FAILED*: `{}`",
+            escape_markdown(&err)
+        ),
     }
 }
 
@@ -344,10 +544,10 @@ async fn build_status_reply(state: &AppState) -> String {
          • *Kết nối:* `OK (127.0.0.1:{})`\n\n\
          _Cập nhật lúc: {}_",
         operational_state,
-        mode,
-        net_name,
-        native_sym,
-        price_str,
+        escape_markdown(mode),
+        escape_markdown(net_name),
+        escape_markdown(native_sym),
+        escape_markdown(&price_str),
         pending_tx,
         trades_count,
         hours,
@@ -369,11 +569,12 @@ fn chrono_like_time(ms: i64) -> String {
 /// Gửi tin nhắn qua Telegram Bot API `sendMessage`.
 async fn send_telegram_message(
     client: &reqwest::Client,
+    api_base: &str,
     token: &str,
     chat_id: &str,
     text: &str,
 ) {
-    let url = format!("https://api.telegram.org/bot{token}/sendMessage");
+    let url = format!("{api_base}/bot{token}/sendMessage");
     let payload = json!({
         "chat_id": chat_id,
         "text": text,
@@ -381,9 +582,32 @@ async fn send_telegram_message(
         "disable_web_page_preview": true,
     });
 
-    if let Err(err) = client.post(&url).json(&payload).send().await {
-        tracing::error!(error = %err, "Không gửi được tin nhắn Telegram");
+    match client.post(&url).json(&payload).send().await {
+        Ok(resp) if !resp.status().is_success() => {
+            tracing::warn!(status = resp.status().as_u16(), "Telegram sendMessage không thành công");
+        }
+        Err(err) => {
+            tracing::error!(error = %engine::chain::sanitize_rpc_error(&err.to_string()), "Không gửi được tin nhắn Telegram");
+        }
+        Ok(_) => {}
     }
+}
+
+/// Proactive push alert helper for V3 worker events (`BUY`, `TRAILING_STOP`, `HARD_STOP_LOSS`, `MACRO_TREND_BREAK`, `Circuit Breaker`).
+pub async fn send_push_alert(state: &AppState, text: &str) {
+    let (Some(token), Some(chat_id)) = (
+        env_or_process(state, "TELEGRAM_BOT_TOKEN"),
+        env_or_process(state, "TELEGRAM_CHAT_ID"),
+    ) else {
+        return;
+    };
+
+    let api_base = telegram_api_base(state);
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap_or_default();
+    send_telegram_message(&client, &api_base, &token, &chat_id, text).await;
 }
 
 /// Handler endpoint `GET /api/telegram/status`: Trả về trạng thái hoạt động của Telegram bot.
@@ -446,6 +670,7 @@ mod tests {
             config: cfg,
             env: Arc::new(map),
             reader,
+            failover: None,
             feeds,
             base_dir: Arc::new(std::path::PathBuf::from(".")),
             dist_dir: Arc::new(std::path::PathBuf::from(".")),
@@ -454,6 +679,17 @@ mod tests {
             chain_note: None,
             cache: Arc::new(crate::app::ApiCache::new()),
             telegram_status: Arc::new(RwLock::new(TelegramBotStatus::default())),
+            cloud_mode: false,
+            license: Arc::new(RwLock::new(crate::license::LicenseInfo::trial_default(false))),
+            runtime_v3: Arc::new(RwLock::new(crate::app::V3RuntimeOverrides::from_env_map(&std::collections::BTreeMap::new()))),
+            arbitrum_allowlist: None,
+            solana_allowlist: None,
+            solana_client: None,
+            solana_note: None,
+            arbitrum_nonce_lane: Arc::new(std::sync::Mutex::new(None)),
+            wfo_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            wfo_job: Arc::new(RwLock::new(None)),
+            worker_wakeup: Arc::new(tokio::sync::Notify::new()),
         };
 
         let help = handle_command("/help", &state).await;
@@ -470,5 +706,251 @@ mod tests {
         let status = handle_command("/status", &state).await;
         assert!(status.contains("Solana"));
         assert!(status.contains("PAPER"));
+    }
+
+    #[tokio::test]
+    async fn test_handle_command_v3_pnl_halt_resume_and_markdown_escape() {
+        let dir = std::env::temp_dir().join(format!("ath-tg-cmd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+
+        let env_text = format!(
+            "MODE=PAPER\r\nDASHBOARD_HOST=127.0.0.1\r\nDASHBOARD_PORT=8787\r\nDASHBOARD_AUTH_TOKEN=test-token\r\nDATA_DIR={}\r\nHALT_FILE={}\r\n",
+            dir.join("data").display(),
+            dir.join("data").join("HALT").display()
+        );
+        let cfg = engine::config::load_from_env_text(&env_text).unwrap();
+        let env = Arc::new(engine::config::parse_env(&env_text));
+
+        // Seed SQLite V3State + paper-summary.json
+        let db_path = dir.join("data").join("argx.db");
+        let conn = engine::db::open_file(&db_path).unwrap();
+        engine::db::migrate(&conn).unwrap();
+        let v3_st = V3State {
+            active: true,
+            entry_px: 2500.0,
+            peak_px: 2620.0,
+            hard_sl_px: 2412.5,
+            equity_usd: 1125.5,
+            ..Default::default()
+        };
+        engine::db::save_v3_state(&conn, &v3_st, 1_000).unwrap();
+        drop(conn);
+        std::fs::write(
+            dir.join("data").join("paper-summary.json"),
+            r#"{"mode":"PAPER","initialEquityUsd":1000.0,"finalEquityUsd":1125.5,"trades":2,"wins":2,"losses":0}"#,
+        )
+        .unwrap();
+
+        let state = AppState {
+            token: "test-token".to_string(),
+            config: cfg,
+            env,
+            reader: Arc::new(crate::offline::OfflineChainReader::new("offline", "test")),
+            failover: None,
+            feeds: Arc::new(crate::feeds::Feeds::new().unwrap()),
+            base_dir: Arc::new(dir.clone()),
+            dist_dir: Arc::new(dir.clone()),
+            started: Instant::now(),
+            started_ms: 1000,
+            chain_note: None,
+            cache: Arc::new(crate::app::ApiCache::new()),
+            telegram_status: Arc::new(RwLock::new(TelegramBotStatus::default())),
+            cloud_mode: false,
+            license: Arc::new(RwLock::new(crate::license::LicenseInfo::trial_default(false))),
+            runtime_v3: Arc::new(RwLock::new(crate::app::V3RuntimeOverrides::from_env_map(&std::collections::BTreeMap::new()))),
+            arbitrum_allowlist: None,
+            solana_allowlist: None,
+            solana_client: None,
+            solana_note: None,
+            arbitrum_nonce_lane: Arc::new(std::sync::Mutex::new(None)),
+            wfo_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            wfo_job: Arc::new(RwLock::new(None)),
+            worker_wakeup: Arc::new(tokio::sync::Notify::new()),
+        };
+
+        let v3 = handle_command("/v3", &state).await;
+        assert!(v3.contains("ATH V3 STRATEGY"), "{v3}");
+        assert!(v3.contains("2500.00"), "{v3}");
+        assert!(v3.contains("1125.50"), "{v3}");
+
+        let pnl = handle_command("/pnl", &state).await;
+        assert!(pnl.contains("1125.50"), "{pnl}");
+        assert!(pnl.contains("+125.50"), "{pnl}");
+        assert!(pnl.contains("100.0%"), "{pnl}");
+
+        let help = handle_command("/help", &state).await;
+        for cmd in ["/v3", "/pnl", "/halt", "/resume"] {
+            assert!(help.contains(cmd), "missing {cmd}");
+        }
+
+        let halt_reply = handle_command("/halt", &state).await;
+        assert!(halt_reply.contains("HALT ENGAGED"), "{halt_reply}");
+        assert!(state.kill_switch().halted());
+
+        let resume_reply = handle_command("/resume", &state).await;
+        assert!(resume_reply.contains("RESUMED"), "{resume_reply}");
+        assert!(!state.kill_switch().halted());
+
+        // With KILL_SWITCH=true in .env, /resume must warn and remain halted
+        let ks_text = format!("{env_text}KILL_SWITCH=true\r\n");
+        let mut ks_state = state.clone();
+        ks_state.config = engine::config::load_from_env_text(&ks_text).unwrap();
+        ks_state.env = Arc::new(engine::config::parse_env(&ks_text));
+        let ks_resume = handle_command("/resume", &ks_state).await;
+        assert!(ks_resume.contains("KILL\\_SWITCH=true"), "{ks_resume}");
+        assert!(ks_state.kill_switch().halted());
+
+        let unknown = handle_command("/bad_cmd*with[chars`", &state).await;
+        assert!(unknown.contains(r"\_"), "{unknown}");
+        assert!(unknown.contains(r"\*"), "{unknown}");
+        assert!(unknown.contains(r"\["), "{unknown}");
+        assert!(unknown.contains(r"\`"), "{unknown}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_telegram_chat_id_lock_and_push_alert_mock_http() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::Mutex;
+
+        let dir = std::env::temp_dir().join(format!("ath-tg-http-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sent_msgs: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let sent_srv = Arc::clone(&sent_msgs);
+        let poll_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let poll_srv = Arc::clone(&poll_count);
+
+        let srv_handle = std::thread::spawn(move || {
+            loop {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 8192];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first_line = req.lines().next().unwrap_or("");
+                let target = first_line.split_whitespace().nth(1).unwrap_or("/");
+                if target == "/__stop" {
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+                    break;
+                }
+
+                let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                let resp_body = if target.ends_with("/getMe") {
+                    json!({"ok": true, "result": {"id": 1, "username": "mock_bot", "first_name": "Mock"}}).to_string()
+                } else if target.contains("/getUpdates") {
+                    let idx = poll_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if idx == 0 {
+                        // One unauthorized chat_id + one authorized chat_id
+                        json!({
+                            "ok": true,
+                            "result": [
+                                {"update_id": 1, "message": {"message_id": 10, "chat": {"id": 999888}, "text": "/halt"}},
+                                {"update_id": 2, "message": {"message_id": 11, "chat": {"id": 777001}, "text": "/v3"}}
+                            ]
+                        })
+                        .to_string()
+                    } else {
+                        json!({"ok": true, "result": []}).to_string()
+                    }
+                } else if target.ends_with("/sendMessage") {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(body_str) {
+                        let cid = v["chat_id"].as_str().unwrap_or("").to_string();
+                        let txt = v["text"].as_str().unwrap_or("").to_string();
+                        sent_srv.lock().unwrap().push((cid, txt));
+                    }
+                    json!({"ok": true, "result": {"message_id": 99}}).to_string()
+                } else {
+                    json!({"ok": false}).to_string()
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let env_text = format!(
+            "MODE=PAPER\r\nDASHBOARD_HOST=127.0.0.1\r\nDASHBOARD_PORT=8787\r\nDASHBOARD_AUTH_TOKEN=test-token\r\nDATA_DIR={}\r\nHALT_FILE={}\r\nTELEGRAM_API_BASE=http://{addr}\r\nTELEGRAM_BOT_TOKEN=999:mock-secret\r\nTELEGRAM_CHAT_ID=777001\r\n",
+            dir.join("data").display(),
+            dir.join("data").join("HALT").display()
+        );
+        let cfg = engine::config::load_from_env_text(&env_text).unwrap();
+        let env = Arc::new(engine::config::parse_env(&env_text));
+        let mut state = AppState {
+            token: "test-token".to_string(),
+            config: cfg,
+            env,
+            reader: Arc::new(crate::offline::OfflineChainReader::new("offline", "test")),
+            failover: None,
+            feeds: Arc::new(crate::feeds::Feeds::new().unwrap()),
+            base_dir: Arc::new(dir.clone()),
+            dist_dir: Arc::new(dir.clone()),
+            started: Instant::now(),
+            started_ms: 1000,
+            chain_note: None,
+            cache: Arc::new(crate::app::ApiCache::new()),
+            telegram_status: Arc::new(RwLock::new(TelegramBotStatus::default())),
+            cloud_mode: false,
+            license: Arc::new(RwLock::new(crate::license::LicenseInfo::trial_default(false))),
+            runtime_v3: Arc::new(RwLock::new(crate::app::V3RuntimeOverrides::from_env_map(&std::collections::BTreeMap::new()))),
+            arbitrum_allowlist: None,
+            solana_allowlist: None,
+            solana_client: None,
+            solana_note: None,
+            arbitrum_nonce_lane: Arc::new(std::sync::Mutex::new(None)),
+            wfo_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            wfo_job: Arc::new(RwLock::new(None)),
+            worker_wakeup: Arc::new(tokio::sync::Notify::new()),
+        };
+        let tg_status = init_telegram_bot(&state);
+        state.telegram_status = tg_status;
+
+        // Wait up to 3s for poller to process batch 0
+        for _ in 0..30 {
+            if !sent_msgs.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(!state.halt_file().exists(), "unauthorized chat_id /halt must be ignored");
+        {
+            let msgs = sent_msgs.lock().unwrap();
+            assert_eq!(msgs.len(), 1);
+            assert_eq!(msgs[0].0, "777001");
+            assert!(msgs[0].1.contains("ATH V3 STRATEGY"));
+        }
+
+        send_push_alert(&state, "🟢 *ATH V3 BUY* (PAPER)").await;
+        {
+            let msgs = sent_msgs.lock().unwrap();
+            assert_eq!(msgs.len(), 2);
+            assert!(msgs[1].1.contains("ATH V3 BUY"));
+        }
+
+        // Missing token -> safe no-op
+        let mut no_tok_env = (*state.env).clone();
+        no_tok_env.remove("TELEGRAM_BOT_TOKEN");
+        state.env = Arc::new(no_tok_env);
+        send_push_alert(&state, "should_not_send").await;
+        assert_eq!(sent_msgs.lock().unwrap().len(), 2);
+
+        if let Ok(mut s) = std::net::TcpStream::connect(addr) {
+            let _ = s.write_all(b"GET /__stop HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        }
+        let _ = srv_handle.join();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
