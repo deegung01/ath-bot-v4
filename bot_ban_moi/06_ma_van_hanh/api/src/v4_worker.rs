@@ -147,6 +147,31 @@ pub fn resolve_exec_mode(state: &AppState) -> Mode {
 }
 
 /// Chạy 1 tick theo `STRATEGY_VERSION` hiện hành (`V4` hoặc `V3`).
+pub fn parse_enabled_pairs_raw(raw: Option<&str>, fallback_pair: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in raw.unwrap_or("").split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (canonical, _, _) = crate::feeds::normalize_trading_pair(trimmed);
+        let s = canonical.to_string();
+        if !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    if out.is_empty() {
+        let (canonical, _, _) = crate::feeds::normalize_trading_pair(fallback_pair);
+        out.push(canonical.to_string());
+    }
+    out
+}
+
+pub fn parse_enabled_pairs(state: &AppState, fallback_pair: &str) -> Vec<String> {
+    let raw = env_or_process(state, "ENABLED_PAIRS");
+    parse_enabled_pairs_raw(raw.as_deref(), fallback_pair)
+}
+
 pub async fn run_strategy_tick_once(state: &AppState) -> Result<(), String> {
     let ver = state.runtime_v3.read().await.normalized_strategy_version();
     if ver == "V3" {
@@ -172,8 +197,21 @@ pub async fn run_strategy_tick_once(state: &AppState) -> Result<(), String> {
 pub fn spawn_strategy_worker(state: AppState) {
     tokio::spawn(async move {
         loop {
-            if let Err(err) = run_strategy_tick_once(&state).await {
-                tracing::warn!(error = %err, "strategy_worker tick failed (will retry)");
+            let (ver, active_pair) = {
+                let rt = state.runtime_v3.read().await;
+                (rt.normalized_strategy_version(), rt.trading_pair.clone())
+            };
+            if ver == "V3" {
+                if let Err(err) = run_strategy_tick_once(&state).await {
+                    tracing::warn!(error = %err, "strategy_worker tick failed (will retry)");
+                }
+            } else {
+                let pairs = parse_enabled_pairs(&state, &active_pair);
+                for pair in pairs {
+                    if let Err(err) = run_v4_worker_tick_for_pair(&state, &pair).await {
+                        tracing::warn!(pair = %pair, error = %err, "v4_worker pair tick failed (will retry)");
+                    }
+                }
             }
             let interval_s = {
                 let ver = state.runtime_v3.read().await.normalized_strategy_version();
@@ -419,9 +457,18 @@ fn sync_supabase_heartbeat(
 }
 
 pub async fn run_v4_worker_tick(state: &AppState) -> Result<V4TickOutcome, String> {
+    let active_pair = state.runtime_v3.read().await.trading_pair.clone();
+    run_v4_worker_tick_for_pair(state, &active_pair).await
+}
+
+pub async fn run_v4_worker_tick_for_pair(
+    state: &AppState,
+    pair: &str,
+) -> Result<V4TickOutcome, String> {
     let st = state.clone();
+    let pair_owned = pair.to_string();
     let (outcome, alert_opt) = crate::app::blocking("v4_worker_tick", move || {
-        run_v4_worker_tick_production(&st)
+        run_v4_worker_tick_production_for(&st, Some(&pair_owned))
     })
     .await??;
 
@@ -431,31 +478,45 @@ pub async fn run_v4_worker_tick(state: &AppState) -> Result<V4TickOutcome, Strin
     Ok(outcome)
 }
 
-fn run_v4_worker_tick_production(state: &AppState) -> Result<(V4TickOutcome, Option<String>), String> {
+fn run_v4_worker_tick_production_for(
+    state: &AppState,
+    pair_override: Option<&str>,
+) -> Result<(V4TickOutcome, Option<String>), String> {
     let exec_mode = resolve_exec_mode(state);
     let rt = state.runtime_v3.blocking_read().clone();
     let network = rt.network_enum();
 
     if exec_mode != Mode::Live {
         let mut ctx = ExecutionContext::<HttpSolanaTransport>::default();
-        return run_v4_worker_tick_with_exec(state, state.solana_client.as_deref(), &mut ctx);
+        return run_v4_worker_tick_with_exec_for(
+            state,
+            state.solana_client.as_deref(),
+            &mut ctx,
+            pair_override,
+        );
     }
 
     let live_confirmed = env_or_process(state, "LIVE_CONFIRM")
         .is_some_and(|v| v.trim() == "CONFIRM_LIVE");
     if !live_confirmed {
         let mut ctx = ExecutionContext::<HttpSolanaTransport>::default();
-        return run_v4_worker_tick_with_exec(state, state.solana_client.as_deref(), &mut ctx);
+        return run_v4_worker_tick_with_exec_for(
+            state,
+            state.solana_client.as_deref(),
+            &mut ctx,
+            pair_override,
+        );
     }
 
     match network {
         Network::Arbitrum => {
             let Some(ref arb_al) = state.arbitrum_allowlist else {
                 let mut ctx = ExecutionContext::<HttpSolanaTransport>::default();
-                return run_v4_worker_tick_with_exec(
+                return run_v4_worker_tick_with_exec_for(
                     state,
                     state.solana_client.as_deref(),
                     &mut ctx,
+                    pair_override,
                 );
             };
             let pk = env_or_process(state, "PRIVATE_KEY").unwrap_or_default();
@@ -540,27 +601,39 @@ fn run_v4_worker_tick_production(state: &AppState) -> Result<(V4TickOutcome, Opt
                     }),
                     sol: None,
                 };
-                run_v4_worker_tick_with_exec(state, state.solana_client.as_deref(), &mut ctx)
+                run_v4_worker_tick_with_exec_for(
+                    state,
+                    state.solana_client.as_deref(),
+                    &mut ctx,
+                    pair_override,
+                )
             } else {
                 let mut ctx = ExecutionContext::<HttpSolanaTransport>::default();
-                run_v4_worker_tick_with_exec(state, state.solana_client.as_deref(), &mut ctx)
+                run_v4_worker_tick_with_exec_for(
+                    state,
+                    state.solana_client.as_deref(),
+                    &mut ctx,
+                    pair_override,
+                )
             }
         }
         Network::Solana => {
             let Some(ref sol_al) = state.solana_allowlist else {
                 let mut ctx = ExecutionContext::<HttpSolanaTransport>::default();
-                return run_v4_worker_tick_with_exec(
+                return run_v4_worker_tick_with_exec_for(
                     state,
                     state.solana_client.as_deref(),
                     &mut ctx,
+                    pair_override,
                 );
             };
             let Some(ref sol_client) = state.solana_client else {
                 let mut ctx = ExecutionContext::<HttpSolanaTransport>::default();
-                return run_v4_worker_tick_with_exec(
+                return run_v4_worker_tick_with_exec_for(
                     state,
                     state.solana_client.as_deref(),
                     &mut ctx,
+                    pair_override,
                 );
             };
             let kp_opt = env_or_process(state, "SOLANA_PRIVATE_KEY")
@@ -601,10 +674,20 @@ fn run_v4_worker_tick_production(state: &AppState) -> Result<(V4TickOutcome, Opt
                         receipt_poll_interval: Duration::from_millis(500),
                     }),
                 };
-                run_v4_worker_tick_with_exec(state, Some(sol_client.as_ref()), &mut ctx)
+                run_v4_worker_tick_with_exec_for(
+                    state,
+                    Some(sol_client.as_ref()),
+                    &mut ctx,
+                    pair_override,
+                )
             } else {
                 let mut ctx = ExecutionContext::<HttpSolanaTransport>::default();
-                run_v4_worker_tick_with_exec(state, state.solana_client.as_deref(), &mut ctx)
+                run_v4_worker_tick_with_exec_for(
+                    state,
+                    state.solana_client.as_deref(),
+                    &mut ctx,
+                    pair_override,
+                )
             }
         }
     }
@@ -614,6 +697,15 @@ pub fn run_v4_worker_tick_with_exec<T: SolanaTransport>(
     state: &AppState,
     sol_client: Option<&SolanaChainClient<T>>,
     exec_ctx: &mut ExecutionContext<'_, T>,
+) -> Result<(V4TickOutcome, Option<String>), String> {
+    run_v4_worker_tick_with_exec_for(state, sol_client, exec_ctx, None)
+}
+
+pub fn run_v4_worker_tick_with_exec_for<T: SolanaTransport>(
+    state: &AppState,
+    sol_client: Option<&SolanaChainClient<T>>,
+    exec_ctx: &mut ExecutionContext<'_, T>,
+    pair_override: Option<&str>,
 ) -> Result<(V4TickOutcome, Option<String>), String> {
     let data_dir = state.data_dir();
     std::fs::create_dir_all(&data_dir)
@@ -627,7 +719,8 @@ pub fn run_v4_worker_tick_with_exec<T: SolanaTransport>(
     let rt = state.runtime_v3.blocking_read().clone();
     let network = rt.network_enum();
     let net_str = network.as_str();
-    let (canonical_pair, _, _) = crate::feeds::normalize_trading_pair(&rt.trading_pair);
+    let raw_pair = pair_override.unwrap_or(&rt.trading_pair);
+    let (canonical_pair, _, _) = crate::feeds::normalize_trading_pair(raw_pair);
     let exec_mode = resolve_exec_mode(state);
     let sb = SupabaseConfig::from_env_map(&state.env);
     let heartbeat_path = state.heartbeat_file();
@@ -1718,5 +1811,22 @@ mod tests {
         }
         handle.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_enabled_pairs_deduplicates_and_normalizes() {
+        let pairs = parse_enabled_pairs_raw(
+            Some("CBBTC-USDT, NVDAX-USDT, SPCX-USDC, ANT-USDT, CBBTC-USDC"),
+            "ETH-USDT",
+        );
+        assert_eq!(
+            pairs,
+            vec![
+                "CBBTC-USDT".to_string(),
+                "NVDAX-USDT".to_string(),
+                "SPCX-USDT".to_string(),
+                "ANT-USDT".to_string(),
+            ]
+        );
     }
 }

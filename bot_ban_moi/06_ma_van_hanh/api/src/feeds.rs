@@ -70,8 +70,26 @@ pub fn normalize_trading_pair(pair: &str) -> (&'static str, &'static str, &'stat
     let norm = pair.trim().to_ascii_uppercase();
     match norm.as_str() {
         "BTC-USDT" | "BTCUSDT" | "XBT-USDT" | "XBTUSDT" => ("BTC-USDT", "BTC-USDT", "XBTUSDT"),
+        "CBBTC-USDT" | "CBBTCUSDT" | "CBBTC-USDC" => ("CBBTC-USDT", "BTC-USDT", "XBTUSDT"),
         "SOL-USDT" | "SOLUSDT" => ("SOL-USDT", "SOL-USDT", "SOLUSDT"),
+        "NVDAX-USDT" | "NVDAXUSDT" | "NVDAX-USDC" => ("NVDAX-USDT", "NVDAX-USDT", "NVDAXUSDT"),
+        "SPCX-USDT" | "SPCXUSDT" | "SPCX-USDC" => ("SPCX-USDT", "SPCX-USDT", "SPCXUSDT"),
+        "ANT-USDT" | "ANTUSDT" | "ANT-USDC" => ("ANT-USDT", "ANT-USDT", "ANTUSDT"),
+        "ARB-USDT" | "ARBUSDT" => ("ARB-USDT", "ARB-USDT", "ARBUSDT"),
+        "LINK-USDT" | "LINKUSDT" => ("LINK-USDT", "LINK-USDT", "LINKUSDT"),
         _ => ("ETH-USDT", "ETH-USDT", "ETHUSDT"),
+    }
+}
+
+/// Ánh xạ cặp Solana sang SPL Mint đã xác minh (dùng cho nguồn giá DEX on-chain fallback).
+pub fn solana_mint_for_pair(pair: &str) -> Option<&'static str> {
+    let (canonical, _, _) = normalize_trading_pair(pair);
+    match canonical {
+        "CBBTC-USDT" => Some("cbbtcf3aa214zXHbiAZQwf4122FBYbraNdFqgw4iMij"),
+        "NVDAX-USDT" => Some("Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh"),
+        "SPCX-USDT" => Some("SPCXxcqXj6e5dJDVNovHN8744zkbhM2bYudU45BimGb"),
+        "ANT-USDT" => Some("ANTBTZQ1EUuTxUs3tfeampxdqTWPHmwyJmcWj4xoAyNe"),
+        _ => None,
     }
 }
 
@@ -642,17 +660,59 @@ impl Feeds {
         self.consensus_mid_from(okx, kraken, max_deviation_bps)
     }
 
-    /// Mid đồng thuận 2 nguồn cho cặp giao dịch chỉ định (`ETH-USDT`, `BTC-USDT`, `SOL-USDT`).
+    /// Mid đồng thuận 2 nguồn cho cặp giao dịch chỉ định; tự fallback sang DexScreener cho token Solana nếu CEX không có.
     pub fn pair_consensus_mid(
         &self,
         pair: &str,
         max_deviation_bps: f64,
         now_ms: i64,
     ) -> ConsensusMid {
-        let (_canonical, okx_inst, kraken_pair) = normalize_trading_pair(pair);
+        let (canonical, okx_inst, kraken_pair) = normalize_trading_pair(pair);
         let okx = self.okx_mid(okx_inst, now_ms);
         let kraken = self.kraken_mid(kraken_pair, now_ms);
-        self.consensus_mid_from(okx, kraken, max_deviation_bps)
+        let consensus = self.consensus_mid_from(okx, kraken, max_deviation_bps);
+        if consensus.price.is_some() {
+            return consensus;
+        }
+        let is_local_mock =
+            self.okx_base().contains("127.0.0.1") || self.okx_base().contains("localhost");
+        if !is_local_mock {
+            if let Some(mint) = solana_mint_for_pair(canonical) {
+                if let Ok(px) = self.dexscreener_mid(mint) {
+                    return ConsensusMid {
+                        price: Some(px),
+                        sources: vec!["dexscreener"],
+                        missing: vec!["okx", "kraken"],
+                        degraded: true,
+                        deviation_bps: None,
+                        agreed: None,
+                        ticks: vec![FeedTick {
+                            source: "dexscreener",
+                            price: px,
+                            ts_ms: now_ms,
+                        }],
+                        notes: vec!["DEXSCREENER_SOLANA_FALLBACK".to_string()],
+                    };
+                }
+            }
+        }
+        consensus
+    }
+
+    fn dexscreener_mid(&self, mint: &str) -> Result<f64, String> {
+        let url = format!("https://api.dexscreener.com/latest/dex/tokens/{mint}");
+        let v = self.get_json(&url)?;
+        let px_str = v["pairs"][0]["priceUsd"]
+            .as_str()
+            .ok_or_else(|| "DEXSCREENER_NO_PRICE".to_string())?;
+        let px = px_str
+            .parse::<f64>()
+            .map_err(|_| "DEXSCREENER_BAD_PRICE".to_string())?;
+        if px.is_finite() && px > 0.0 {
+            Ok(px)
+        } else {
+            Err("DEXSCREENER_NON_POSITIVE".to_string())
+        }
     }
 
     /// Nến đồng thuận 2 nguồn; lỗi khi CẢ HAI nguồn đều không trả nến (không có nguồn thì không bịa).
@@ -1381,5 +1441,20 @@ mod tests {
         okx_handle.join().unwrap();
         kraken_handle.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalize_and_solana_mint_support_multi_pair_universe() {
+        assert_eq!(normalize_trading_pair("CBBTC-USDT").0, "CBBTC-USDT");
+        assert_eq!(normalize_trading_pair("CBBTC-USDT").1, "BTC-USDT");
+        assert_eq!(normalize_trading_pair("NVDAX-USDT").0, "NVDAX-USDT");
+        assert_eq!(normalize_trading_pair("SPCX-USDC").0, "SPCX-USDT");
+        assert_eq!(normalize_trading_pair("ANT-USDT").0, "ANT-USDT");
+        assert_eq!(normalize_trading_pair("ARB-USDT").0, "ARB-USDT");
+        assert_eq!(normalize_trading_pair("LINK-USDT").0, "LINK-USDT");
+        assert!(solana_mint_for_pair("NVDAX-USDT").is_some());
+        assert!(solana_mint_for_pair("SPCX-USDT").is_some());
+        assert!(solana_mint_for_pair("ANT-USDT").is_some());
+        assert!(solana_mint_for_pair("ETH-USDT").is_none());
     }
 }
