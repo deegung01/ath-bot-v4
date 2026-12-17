@@ -70,6 +70,7 @@ import type {
 } from './types';
 import { ServiceCenterView } from './views/ServiceCenterView';
 import { SwapDetailView } from './views/SwapDetailView';
+import { OverviewV5 } from './views/OverviewV5';
 import { V4SimulatorView } from './views/V4SimulatorView';
 
 /** Số dòng sổ lệnh xin mỗi lần đọc (brief §1: `/api/ledger?limit=50`). */
@@ -418,7 +419,30 @@ export default function App(): ReactNode {
           </section>
         )}
 
-        {activeTab === 'overview' && token !== '' && (
+        {activeTab === 'overview' && token !== '' && !proMode && (
+          <OverviewV5
+            status={status}
+            ledger={ledger}
+            orders={orders}
+            candles={candles}
+            v4Portfolio={v4Portfolio}
+            v4Signal={v4Signal}
+            scanner={scanner}
+            chartPair={chartPair}
+            activePair={activePair}
+            tf={tf}
+            range={range}
+            nowMs={nowMs}
+            onSelectPair={(p) => {
+              chartPairSyncedRef.current = true;
+              setChartPair(p);
+            }}
+            onTfChange={setTf}
+            onRangeChange={setRange}
+          />
+        )}
+
+        {activeTab === 'overview' && token !== '' && proMode && (
           <>
             <PortfolioHeroStrip
               token={token}
