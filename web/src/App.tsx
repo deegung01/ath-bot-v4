@@ -342,7 +342,8 @@ export default function App(): ReactNode {
 
       <div className="v5-main">
         <div className="v5-container">
-          <Header
+          {(proMode || token === '') ? (
+            <Header
             draft={draft}
             onDraft={setDraft}
             onApply={(value) => {
@@ -399,6 +400,7 @@ export default function App(): ReactNode {
               }
             }}
           />
+          ) : null}
           <main className="main">
         {/* TAB 1: TỔNG QUAN — Lite-First (mặc định gọn 4 khối) | Pro Mode (đầy đủ quant & controls) */}
         {activeTab === 'overview' && token === '' && (
@@ -431,14 +433,12 @@ export default function App(): ReactNode {
             chartPair={chartPair}
             activePair={activePair}
             tf={tf}
-            range={range}
             nowMs={nowMs}
             onSelectPair={(p) => {
               chartPairSyncedRef.current = true;
               setChartPair(p);
             }}
             onTfChange={setTf}
-            onRangeChange={setRange}
           />
         )}
 
