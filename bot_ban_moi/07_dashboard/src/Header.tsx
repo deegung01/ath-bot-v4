@@ -49,6 +49,8 @@ export interface HeaderProps {
   readonly halted?: boolean;
   readonly licenseTier?: string | null;
   readonly deploymentMode?: string | null;
+  readonly proMode?: boolean;
+  readonly onProModeChange?: (value: boolean) => void;
 }
 
 export function Header({
@@ -62,8 +64,6 @@ export function Header({
   unauthorized,
   health,
   visible,
-  activeTab,
-  onTabChange,
   network,
   onSelectNetwork,
   gasGwei,
@@ -75,7 +75,8 @@ export function Header({
   tokenIn,
   tokenOut,
   mode,
-  halted
+  halted,
+  proMode = false
 }: HeaderProps): ReactNode {
   const [confirming, setConfirming] = useState(false);
   const [tokenPanelOpen, setTokenPanelOpen] = useState(false);
@@ -86,15 +87,6 @@ export function Header({
   const [resumeLoading, setResumeLoading] = useState(false);
   const [showToken, setShowToken] = useState(false);
   const [copiedDraft, setCopiedDraft] = useState(false);
-
-  // Tạo token ngẫu nhiên 32-byte (64 ký tự hex) chuẩn mật mã bằng window.crypto
-  const handleGenerateToken = (): void => {
-    const buffer = new Uint8Array(32);
-    window.crypto.getRandomValues(buffer);
-    const hex = Array.from(buffer, (b) => b.toString(16).padStart(2, '0')).join('');
-    onDraft(hex);
-    setShowToken(true);
-  };
 
   const handleCopyDraft = async (val: string): Promise<void> => {
     if (!val) return;
@@ -211,26 +203,27 @@ export function Header({
     <>
       <header className="card hdr hdr-bar">
         <div className="flex items-center gap-2 flex-wrap min-w-0" role="status" aria-live="polite">
-          <div className="flex items-center gap-2 pr-1">
-            <span className="radar-dot" data-paused={!visible ? 'true' : undefined} title={healthSummary} />
-            <strong className="hdr-brand">ATH BOT</strong>
-          </div>
-          <NetworkSelector
-            compact
-            currentNetwork={network}
-            onSelectNetwork={onSelectNetwork}
-            gasGwei={gasGwei}
-            priorityFeeMicroLamports={priorityFeeMicroLamports}
-            computeUnits={computeUnits}
-            gasReserveUsd={gasReserveUsd}
-            solReserve={solReserve}
-            explorer={explorer}
-            tokenIn={tokenIn}
-            tokenOut={tokenOut}
-          />
-          <Pill tone={modeTone} title={`Chế độ vận hành: ${modeLabel}`}>{modeLabel}</Pill>
+          <span className="radar-dot" data-paused={!visible ? 'true' : undefined} title={healthSummary} />
+          {proMode ? (
+            <NetworkSelector
+              compact
+              currentNetwork={network}
+              onSelectNetwork={onSelectNetwork}
+              gasGwei={gasGwei}
+              priorityFeeMicroLamports={priorityFeeMicroLamports}
+              computeUnits={computeUnits}
+              gasReserveUsd={gasReserveUsd}
+              solReserve={solReserve}
+              explorer={explorer}
+              tokenIn={tokenIn}
+              tokenOut={tokenOut}
+            />
+          ) : null}
+          <Pill tone={modeTone} title={`Chế độ vận hành: ${modeLabel}`}>
+            {modeLabel === 'LIVE' ? 'Tiền thật (LIVE)' : 'Thử nghiệm (PAPER)'}
+          </Pill>
           <Pill tone={healthTone} title={healthSummary}>
-            {health.error !== null ? '/health LỖI' : h === null ? 'Đang nối…' : h.ok ? 'API OK' : 'API LỖI'}
+            {health.error !== null ? 'API LỖI' : h === null ? 'Đang nối…' : h.ok ? 'API OK' : 'API LỖI'}
           </Pill>
           {isHalted ? (
             <Pill tone="bad" title="Kill Switch đang kích hoạt (halted = true từ /api/status)">
@@ -253,7 +246,17 @@ export function Header({
                 onClick={() => setTokenPanelOpen((v) => !v)}
                 title="Mở bảng đổi hoặc xoá API Token"
               >
-                {tokenPanelOpen ? 'Đóng' : 'Khoá / Đổi token'}
+                {tokenPanelOpen ? 'Đóng' : 'Khoá API'}
+              </Btn>
+              <Btn
+                kind="danger"
+                disabled={haltLoading}
+                onClick={() => {
+                  void handleHalt();
+                }}
+                title={haltConfirming ? 'Bấm lần nữa để gửi lệnh DỪNG KHẨN CẤP (/api/halt)' : 'DỪNG KHẨN CẤP toàn bộ bot (2 bước)'}
+              >
+                {haltLoading ? 'Đang HALT…' : haltConfirming ? 'XÁC NHẬN HALT' : 'Dừng khẩn cấp'}
               </Btn>
             </>
           ) : (
@@ -263,17 +266,6 @@ export function Header({
               </Pill>
             </span>
           )}
-
-          <Btn
-            kind="danger"
-            disabled={haltLoading}
-            onClick={() => {
-              void handleHalt();
-            }}
-            title={haltConfirming ? 'Bấm lần nữa để gửi lệnh DỪNG KHẨN CẤP (/api/halt)' : 'DỪNG KHẨN CẤP toàn bộ bot (2 bước)'}
-          >
-            {haltLoading ? 'Đang HALT…' : haltConfirming ? 'XÁC NHẬN HALT' : 'Kill Switch'}
-          </Btn>
 
           {isHalted ? (
             <Btn
@@ -310,6 +302,7 @@ export function Header({
               <input
                 id="token"
                 className="token-input-field"
+                style={{ minWidth: '260px' }}
                 type={showToken ? 'text' : 'password'}
                 autoComplete="off"
                 spellCheck={false}
@@ -322,7 +315,7 @@ export function Header({
                   }
                   if (e.key === 'Escape') onDraft('');
                 }}
-                placeholder="Dán DASHBOARD_AUTH_TOKEN…"
+                placeholder="Dán mã kết nối từ ATH-Bot.exe…"
                 aria-describedby="token-state"
               />
               <button
@@ -333,15 +326,6 @@ export function Header({
                 aria-label={showToken ? 'Ẩn token' : 'Hiện token'}
               >
                 <span>{showToken ? 'Ẩn' : 'Hiện'}</span>
-              </button>
-              <button
-                type="button"
-                className="token-btn-icon"
-                onClick={handleGenerateToken}
-                title="Tạo token ngẫu nhiên 32-byte (window.crypto)"
-                aria-label="Tạo token ngẫu nhiên"
-              >
-                <span>Tạo</span>
               </button>
               {draft !== '' ? (
                 <button
@@ -393,53 +377,7 @@ export function Header({
         </div>
       ) : null}
 
-      <nav className="tab-strip" role="tablist" aria-label="Chuyển chế độ xem dashboard">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === 'overview'}
-          className="tab-item"
-          onClick={() => onTabChange('overview')}
-        >
-          Tổng quan
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === 'swap'}
-          className="tab-item"
-          onClick={() => onTabChange('swap')}
-        >
-          Chi tiết swap
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === 'telemetry'}
-          className="tab-item"
-          onClick={() => onTabChange('telemetry')}
-        >
-          Telemetry
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === 'simulator'}
-          className="tab-item"
-          onClick={() => onTabChange('simulator')}
-        >
-          Mô phỏng V4
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === 'service'}
-          className="tab-item"
-          onClick={() => onTabChange('service')}
-        >
-          Cài đặt &amp; Cloud
-        </button>
-      </nav>
+      {/* Tab navigation is now owned by the V5 left sidebar */}
     </>
   );
 }

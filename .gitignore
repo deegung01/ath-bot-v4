@@ -2,9 +2,42 @@
 target/
 **/target/
 
-# Node modules
+# Node modules & built frontend assets (distributed via GitHub Releases, not committed)
 node_modules/
 **/node_modules/
+dist/
+**/dist/
+
+# Compiled binaries & release bundles (upload to GitHub Releases instead of git)
+*.exe
+*.zip
+*.msi
+release/
+ATH-Bot.exe.WebView2/
+*.WebView2/
+
+# Local AI / agent tooling & internal scratch notes
+.agents/
+.gemini/
+GEMINI.md
+AGENTS.md
+CHECKPOINT_HANDOFF.md
+ORIGINAL_REQUEST.md
+PROJECT.md
+TEST_INFRA.md
+TEST_READY.md
+
+# Secrets, databases & runtime state
+.env
+**/.env
+!.env.example
+!**/.env.example
+.env.bak.*
+*.db
+*.db-wal
+*.db-shm
+paper-summary.json
+heartbeat.json
 
 # Temporary test sandboxes and scratch files
 temp_e2e_sandbox/
@@ -12,14 +45,5 @@ temp_e2e_sandbox/
 *.bak
 *.bak.*
 *~
-*.WebView2/
-.env
-**/.env
-.env.bak.*
-*.db
-*.db-wal
-*.db-shm
-paper-summary.json
-heartbeat.json
 tests/e2e/.v4_tmp_*/
 tests/e2e/screenshots/

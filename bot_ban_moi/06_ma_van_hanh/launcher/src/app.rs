@@ -444,14 +444,24 @@ fn open_dashboard(st: &AppState) {
         .and_then(|p| p.parse().ok())
         .unwrap_or(8787);
 
-    let url = if host == "::1" {
+    let base_url = if host == "::1" {
         format!("http://[::1]:{}/", port)
     } else {
         format!("http://{}:{}/", host, port)
     };
 
-    st.process
-        .add_log(&format!("[Vỏ] Mở trình duyệt mặc định: {}", url));
+    let auth_token = env.get("DASHBOARD_AUTH_TOKEN").unwrap_or("").trim();
+    let url = if auth_token.is_empty() {
+        base_url.clone()
+    } else {
+        format!("{}#token={}", base_url, auth_token)
+    };
+
+    st.process.add_log(&format!(
+        "[Vỏ] Mở trình duyệt mặc định: {}{}",
+        base_url,
+        if auth_token.is_empty() { "" } else { " (tự động đăng nhập)" }
+    ));
 
     thread::spawn(move || {
         let wide_op: Vec<u16> = "open\0".encode_utf16().collect();

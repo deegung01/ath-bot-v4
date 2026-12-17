@@ -95,10 +95,11 @@ export default function App(): ReactNode {
   const [draft, setDraft] = useState('');
   const [token, setToken] = useState('');
   const [selectedNetwork, setSelectedNetwork] = useState<string | null>(null);
-  const [chartPair, setChartPair] = useState<SupportedTradingPair>('ETH-USDT');
-  const [tf, setTf] = useState('1H');
+  const [chartPair, setChartPair] = useState<SupportedTradingPair>('CBBTC-USDT');
+  const [tf, setTf] = useState('4H');
   const [range, setRange] = useState('today');
   const [activeTab, setActiveTab] = useState<DashboardTab>('overview');
+  const [proMode, setProMode] = useState(false);
   const nowMs = useClockMs(10_000);
   const visible = useVisibility();
   const isOverview = activeTab === 'overview';
@@ -111,11 +112,25 @@ export default function App(): ReactNode {
     }
   };
 
+  // Zero-Token Auto-Login: `#token=<TOKEN>` do Launcher mở → nạp vào bộ nhớ phiên,
+  // dọn ngay khỏi URL/history (replaceState), KHÔNG chuyển tab telemetry cho hash này.
+  useEffect(() => {
+    const initialHash = window.location.hash;
+    if (initialHash.startsWith('#token=')) {
+      const value = decodeURIComponent(initialHash.slice('#token='.length));
+      if (value !== '') {
+        setToken(value);
+        setDraft(value);
+      }
+      window.history.replaceState(null, '', window.location.pathname + window.location.search);
+    }
+  }, []);
+
   // Bắt sự kiện đổi hash (#swap, #status, #chart...) để tự chuyển tab tương ứng mà không mất link neo
   useEffect(() => {
     const handleHash = (): void => {
       const hash = window.location.hash;
-      if (hash && hash !== '#') {
+      if (hash && hash !== '#' && !hash.startsWith('#token=')) {
         if (hash === '#swap' || hash === '#cost-model') {
           setActiveTab('swap');
         } else {
@@ -198,63 +213,229 @@ export default function App(): ReactNode {
     v4Signal.refresh();
   };
 
+  const modeLabel = (status.data?.mode ?? 'PAPER').toUpperCase();
+  const isHalted = Boolean(status.data?.halted);
+  const netLabel = selectedNetwork ?? status.data?.network ?? market.data?.swap?.network ?? 'Solana';
+  const solReserveText =
+    typeof status.data?.solReserve === 'number' ? `${status.data.solReserve.toFixed(4)} SOL` : 'Bảo vệ 0.01 SOL';
+
   return (
-    <div className="app">
-      <Header
-        draft={draft}
-        onDraft={setDraft}
-        onApply={(value) => {
-          // Không log token, không lưu vào storage: chỉ chuyển từ ô nhập sang state của phiên.
-          setToken(value);
-          setDraft(value);
-        }}
-        onClear={() => {
-          setToken('');
-          setDraft('');
-        }}
-        applied={token !== ''}
-        token={token}
-        onHalted={refreshStatus}
-        unauthorized={unauthorized}
-        health={health}
-        visible={visible}
-        activeTab={activeTab}
-        onTabChange={(tab) => {
-          setActiveTab(tab);
-          if (tab === 'overview') {
-            clearUrlHashIfPresent();
-          }
-          if (tab === 'swap') {
-            market.refresh();
-          }
-          window.scrollTo({ top: 0, behavior: 'smooth' });
-        }}
-        network={selectedNetwork ?? status.data?.network ?? market.data?.swap?.network}
-        onSelectNetwork={(net) => {
-          setSelectedNetwork(net);
-          status.refresh();
-          market.refresh();
-          v4Signal.refresh();
-          v4Portfolio.refresh();
-        }}
-        gasGwei={status.data?.gasGwei}
-        priorityFeeMicroLamports={status.data?.priorityFeeMicroLamports ?? market.data?.swap?.priorityFeeMicroLamports}
-        computeUnits={status.data?.computeUnits ?? market.data?.swap?.computeUnits}
-        gasReserveUsd={status.data?.gasReserveUsd}
-        solReserve={status.data?.solReserve}
-        explorer={ledger.data?.explorer}
-        tokenIn={market.data?.pool?.pair?.tokenIn}
-        tokenOut={market.data?.pool?.pair?.tokenOut}
-        mode={status.data?.mode}
-        strategyVersion={v4Signal.data?.strategyVersion ?? status.data?.strategyVersion ?? 'V4'}
-        halted={status.data?.halted}
-        licenseTier={license.data?.planTier}
-        deploymentMode={license.data?.deploymentMode ?? (v4Signal.data?.cloudMode ? 'CLOUD' : 'LOCAL')}
-      />
-      <main className="main">
-        {/* TAB 1: TỔNG QUAN — Chart-First Cockpit V4 (Live Scanner + 1fr Chart-First | 360px Presets & Status) */}
-        {activeTab === 'overview' && (
+    <div className="v5-shell">
+      <aside className="v5-sidebar" aria-label="Điều hướng chính">
+        <div className="v5-brand">
+          <div className="v5-brand-icon">A</div>
+          <div>
+            <div className="v5-brand-name">ATH Bot</div>
+            <div className="v5-brand-sub">Solana Quant V4.2</div>
+          </div>
+        </div>
+
+        <nav className="v5-nav" role="tablist" aria-label="Các màn hình chính">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'overview'}
+            className={`v5-nav-btn${activeTab === 'overview' ? ' active' : ''}`}
+            onClick={() => {
+              setActiveTab('overview');
+              clearUrlHashIfPresent();
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
+          >
+            <span>Tổng quan</span>
+          </button>
+
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'simulator'}
+            className={`v5-nav-btn${activeTab === 'simulator' ? ' active' : ''}`}
+            onClick={() => {
+              setActiveTab('simulator');
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
+          >
+            <span>Kiểm thử lịch sử</span>
+          </button>
+
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'service'}
+            className={`v5-nav-btn${activeTab === 'service' ? ' active' : ''}`}
+            onClick={() => {
+              setActiveTab('service');
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
+          >
+            <span>Cài đặt &amp; An toàn</span>
+          </button>
+
+          {proMode ? (
+            <>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'swap'}
+                className={`v5-nav-btn${activeTab === 'swap' ? ' active' : ''}`}
+                onClick={() => {
+                  setActiveTab('swap');
+                  market.refresh();
+                  window.scrollTo({ top: 0, behavior: 'smooth' });
+                }}
+              >
+                <span>Chi tiết Swap</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'telemetry'}
+                className={`v5-nav-btn${activeTab === 'telemetry' ? ' active' : ''}`}
+                onClick={() => {
+                  setActiveTab('telemetry');
+                  window.scrollTo({ top: 0, behavior: 'smooth' });
+                }}
+              >
+                <span>Kỹ thuật (Telemetry)</span>
+              </button>
+            </>
+          ) : null}
+        </nav>
+
+        <button
+          type="button"
+          className="v5-nav-btn"
+          style={{ borderColor: 'rgba(255,255,255,0.08)', justifyContent: 'center' }}
+          onClick={() => {
+            const nextPro = !proMode;
+            setProMode(nextPro);
+            if (!nextPro && (activeTab === 'swap' || activeTab === 'telemetry')) {
+              setActiveTab('overview');
+            }
+          }}
+        >
+          {proMode ? '← Giao diện Đơn giản' : 'Mở Nâng cao (Pro)'}
+        </button>
+
+        <div className="v5-side-meta">
+          <div className="v5-status-row">
+            <span className={`v5-dot${isHalted ? ' paused' : health.error ? ' bad' : ''}`} />
+            <span>{isHalted ? 'Đã dừng khẩn cấp' : health.error ? 'Mất kết nối' : 'Đang chạy tự động'}</span>
+          </div>
+          <div className="v5-side-kv">
+            <span>Chế độ</span>
+            <strong style={{ color: modeLabel === 'LIVE' ? '#f59e0b' : '#10b981' }}>
+              {modeLabel === 'LIVE' ? 'Tiền thật (LIVE)' : 'Thử nghiệm'}
+            </strong>
+          </div>
+          <div className="v5-side-kv">
+            <span>Mạng</span>
+            <strong>{netLabel}</strong>
+          </div>
+          <div className="v5-side-kv">
+            <span>Phí mạng</span>
+            <strong>{solReserveText}</strong>
+          </div>
+        </div>
+      </aside>
+
+      <div className="v5-main">
+        <div className="v5-container">
+          <Header
+            draft={draft}
+            onDraft={setDraft}
+            onApply={(value) => {
+              setToken(value);
+              setDraft(value);
+            }}
+            onClear={() => {
+              setToken('');
+              setDraft('');
+            }}
+            applied={token !== ''}
+            token={token}
+            onHalted={refreshStatus}
+            unauthorized={unauthorized}
+            health={health}
+            visible={visible}
+            activeTab={activeTab}
+            onTabChange={(tab) => {
+              setActiveTab(tab);
+              if (tab === 'overview') {
+                clearUrlHashIfPresent();
+              }
+              if (tab === 'swap') {
+                market.refresh();
+              }
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
+            network={selectedNetwork ?? status.data?.network ?? market.data?.swap?.network}
+            onSelectNetwork={(net) => {
+              setSelectedNetwork(net);
+              status.refresh();
+              market.refresh();
+              v4Signal.refresh();
+              v4Portfolio.refresh();
+            }}
+            gasGwei={status.data?.gasGwei}
+            priorityFeeMicroLamports={status.data?.priorityFeeMicroLamports ?? market.data?.swap?.priorityFeeMicroLamports}
+            computeUnits={status.data?.computeUnits ?? market.data?.swap?.computeUnits}
+            gasReserveUsd={status.data?.gasReserveUsd}
+            solReserve={status.data?.solReserve}
+            explorer={ledger.data?.explorer}
+            tokenIn={market.data?.pool?.pair?.tokenIn}
+            tokenOut={market.data?.pool?.pair?.tokenOut}
+            mode={status.data?.mode}
+            strategyVersion={v4Signal.data?.strategyVersion ?? status.data?.strategyVersion ?? 'V4'}
+            halted={status.data?.halted}
+            licenseTier={license.data?.planTier}
+            deploymentMode={license.data?.deploymentMode ?? (v4Signal.data?.cloudMode ? 'CLOUD' : 'LOCAL')}
+            proMode={proMode}
+            onProModeChange={(nextPro) => {
+              setProMode(nextPro);
+              if (!nextPro && (activeTab === 'swap' || activeTab === 'telemetry')) {
+                setActiveTab('overview');
+              }
+            }}
+          />
+          <main className="main">
+        {/* TAB 1: TỔNG QUAN — Lite-First (mặc định gọn 4 khối) | Pro Mode (đầy đủ quant & controls) */}
+        {activeTab === 'overview' && token === '' && (
+          <section className="card p-6 flex flex-col gap-3 max-w-2xl mx-auto my-6" aria-label="Hướng dẫn kết nối nhanh">
+            <h2 className="text-base font-bold m-0 text-[var(--text-primary)]">
+              Chào mừng đến với ATH Bot
+            </h2>
+            <p className="text-sm m-0 text-[var(--text-secondary)]">
+              Để bảo vệ tài khoản của bạn, Dashboard chỉ hiển thị dữ liệu sau khi bạn dán mã kết nối từ ứng dụng <strong>ATH-Bot.exe</strong>:
+            </p>
+            <ol className="text-sm m-0 pl-5 flex flex-col gap-1.5 text-[var(--text-primary)]">
+              <li>Mở cửa sổ <strong>ATH-Bot.exe</strong> trên máy tính và bấm nút <strong>&quot;Chép API Token&quot;</strong>.</li>
+              <li>Dán mã vừa chép vào ô <strong>Kết nối API</strong> ở thanh trên cùng, rồi bấm <strong>Áp dụng</strong>.</li>
+            </ol>
+            <p className="text-xs m-0 text-[var(--text-muted)]">
+              Mặc định bot chạy ở chế độ <strong>Thử nghiệm (PAPER)</strong> — hoàn toàn an toàn, không dùng tiền thật.
+            </p>
+          </section>
+        )}
+
+        {activeTab === 'overview' && token !== '' && (
           <>
+            <PortfolioHeroStrip
+              token={token}
+              status={status}
+              ledger={ledger}
+              v4Portfolio={v4Portfolio}
+              v4Signal={v4Signal}
+              configSummary={configSummary.data}
+              readiness={readiness.data}
+              activePair={activePair}
+              onReset={() => {
+                status.refresh();
+                ledger.refresh();
+                v4Signal.refresh();
+                v4Portfolio.refresh();
+              }}
+            />
             <MarketScannerBar
               token={token}
               scanner={scanner}
@@ -276,24 +457,8 @@ export default function App(): ReactNode {
                 candles.refresh();
               }}
             />
-            <PortfolioHeroStrip
-              token={token}
-              status={status}
-              ledger={ledger}
-              v4Portfolio={v4Portfolio}
-              v4Signal={v4Signal}
-              configSummary={configSummary.data}
-              readiness={readiness.data}
-              activePair={activePair}
-              onReset={() => {
-                status.refresh();
-                ledger.refresh();
-                v4Signal.refresh();
-                v4Portfolio.refresh();
-              }}
-            />
             <div className="grid2-overview">
-              <div className="col" aria-label="Biểu đồ nến trung tâm, quyết định và bộ lọc định lượng V4">
+              <div className="col" aria-label="Biểu đồ nến trung tâm">
                 <section className="card flex flex-col gap-3 min-w-0" aria-label="Biểu đồ nến">
                   <div className="flex items-center justify-between gap-2 flex-wrap min-w-0">
                     <div className="flex items-center gap-2 flex-wrap min-w-0">
@@ -304,7 +469,9 @@ export default function App(): ReactNode {
                         {activePair === chartPair ? 'Cặp đang chạy' : 'Xem trước'}
                       </Pill>
                     </div>
-                    <Pill title="Chiến lược V4 · Online Bayesian Regime + EMA 168 / 480">V4 · EMA 168 / 480</Pill>
+                    {proMode ? (
+                      <Pill title="Chiến lược V4.2 · Trend-Rider 4H">V4.2 · Trend-Rider</Pill>
+                    ) : null}
                   </div>
                   <TradingViewWrapper
                     compact
@@ -317,42 +484,50 @@ export default function App(): ReactNode {
                   />
                 </section>
 
-                <DecisionCard
-                  status={status}
-                  market={market}
-                  v4Signal={v4Signal}
-                  activePair={activePair}
-                  nowMs={nowMs}
-                  onRefresh={refreshDecision}
-                  onViewSwapDetail={() => {
-                    setActiveTab('swap');
-                    window.scrollTo({ top: 0, behavior: 'smooth' });
-                  }}
-                />
+                {proMode ? (
+                  <>
+                    <DecisionCard
+                      status={status}
+                      market={market}
+                      v4Signal={v4Signal}
+                      activePair={activePair}
+                      nowMs={nowMs}
+                      onRefresh={refreshDecision}
+                      onViewSwapDetail={() => {
+                        setActiveTab('swap');
+                        window.scrollTo({ top: 0, behavior: 'smooth' });
+                      }}
+                    />
 
-                <QuantRegimePanel v4Signal={v4Signal} onRefresh={() => v4Signal.refresh()} />
+                    <QuantRegimePanel v4Signal={v4Signal} onRefresh={() => v4Signal.refresh()} />
+                  </>
+                ) : null}
               </div>
 
-              <aside className="col" aria-label="Cấu hình nhanh, tài khoản và sổ lệnh giao dịch">
-                <QuickPresetsCard
-                  token={token}
-                  configSummary={configSummary.data}
-                  onApplied={() => {
-                    configSummary.refresh();
-                    status.refresh();
-                    v4Signal.refresh();
-                  }}
-                />
-                <StatusPanel
-                  status={status}
-                  alerts={alerts}
-                  health={health}
-                  market={market}
-                  v4Signal={v4Signal}
-                  v4Portfolio={v4Portfolio}
-                  nowMs={nowMs}
-                  onRefresh={refreshStatus}
-                />
+              <aside className="col" aria-label="Tài khoản và sổ lệnh giao dịch">
+                {proMode ? (
+                  <>
+                    <QuickPresetsCard
+                      token={token}
+                      configSummary={configSummary.data}
+                      onApplied={() => {
+                        configSummary.refresh();
+                        status.refresh();
+                        v4Signal.refresh();
+                      }}
+                    />
+                    <StatusPanel
+                      status={status}
+                      alerts={alerts}
+                      health={health}
+                      market={market}
+                      v4Signal={v4Signal}
+                      v4Portfolio={v4Portfolio}
+                      nowMs={nowMs}
+                      onRefresh={refreshStatus}
+                    />
+                  </>
+                ) : null}
                 <TradesTable poll={ledger} orders={orders} range={range} onRangeChange={setRange} nowMs={nowMs} />
               </aside>
             </div>
@@ -456,9 +631,13 @@ export default function App(): ReactNode {
         )}
 
         <footer className="rules">
-          Nguyên tắc an toàn: Kết nối {getApiBase() === '' ? 'loopback 127.0.0.1' : getApiBase()} · Token chỉ lưu trong bộ nhớ phiên (Authorization header) · Quyền chỉ đọc · Mọi số liệu kèm nguồn và mốc thời gian thực.
+          {proMode
+            ? `Nguyên tắc an toàn: Kết nối ${getApiBase() === '' ? 'loopback 127.0.0.1' : getApiBase()} · Token chỉ lưu trong bộ nhớ phiên (Authorization header) · Mọi số liệu kèm nguồn và mốc thời gian thực.`
+            : 'ATH Bot chạy cục bộ trên máy của bạn · Dữ liệu lưu trực tiếp trên máy, không gửi ra ngoài.'}
         </footer>
-      </main>
+          </main>
+        </div>
+      </div>
     </div>
   );
 }
