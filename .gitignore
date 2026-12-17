@@ -16,9 +16,10 @@ release/
 ATH-Bot.exe.WebView2/
 *.WebView2/
 
-# Local AI / agent tooling & internal scratch notes
+# Local AI / agent tooling & legacy experiment archive
 .agents/
 .gemini/
+bot_ban_moi/
 GEMINI.md
 AGENTS.md
 CHECKPOINT_HANDOFF.md
