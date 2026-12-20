@@ -14,6 +14,7 @@
  */
 
 import { num, str, usd, value, type Value } from './format';
+import { poolStatusLabel } from './labels';
 import type { DashboardStatus, MarketPayload } from './types';
 
 /** Ý định hiển thị trên thẻ quyết định (đúng 3 trạng thái chủ dự án yêu cầu). */
@@ -61,12 +62,13 @@ function sideToIntent(side: string | null | undefined): Intent | null {
 
 function modeGate(s: DashboardStatus): Gate {
   const m = s.mode.toUpperCase();
+  const label = m === 'LIVE' ? 'Tiền thật' : m === 'PAPER' ? 'Thử nghiệm' : m === 'DRY' || m === 'DRY_RUN' ? 'Chạy thử' : m;
   return {
     id: 'mode',
-    label: 'MODE',
-    state: m === 'LIVE' ? 'warning' : m === 'PAPER' || m === 'DRY' ? 'online' : 'idle',
-    text: m,
-    note: m === 'LIVE' ? 'LIVE = tiền THẬT đang được dùng (nhãn cẩn trọng, không phải lỗi)' : null,
+    label: 'Chế độ',
+    state: m === 'LIVE' ? 'warning' : m === 'PAPER' || m === 'DRY' || m === 'DRY_RUN' ? 'online' : 'idle',
+    text: label,
+    note: m === 'LIVE' ? 'Chế độ tiền thật đang bật — cần xác nhận kỹ.' : null,
     blocking: false,
     from: 'status'
   };
@@ -75,9 +77,9 @@ function modeGate(s: DashboardStatus): Gate {
 function gasGate(s: DashboardStatus): Gate {
   return {
     id: 'gas',
-    label: 'GAS',
+    label: 'Phí mạng',
     state: s.gasReady === null ? 'idle' : s.gasReady ? 'online' : 'offline',
-    text: s.gasReady === null ? 'chưa tính được' : s.gasReady ? 'GAS_READY' : 'GAS_STARVED',
+    text: s.gasReady === null ? 'chưa tính được' : s.gasReady ? 'đủ phí' : 'thiếu phí',
     note: s.gasReason,
     blocking: s.gasReady === false,
     from: 'status'
@@ -87,10 +89,10 @@ function gasGate(s: DashboardStatus): Gate {
 function pendingGate(s: DashboardStatus): Gate {
   return {
     id: 'pendingTx',
-    label: 'TX CHỜ',
+    label: 'Lệnh chờ',
     state: s.pendingTx === null ? 'idle' : s.pendingTx ? 'offline' : 'online',
-    text: s.pendingTx === null ? 'không xác minh được' : s.pendingTx ? `CÓ (${s.pendingTxCount ?? '—'})` : 'không',
-    note: s.pendingTx === null ? 'KHÔNG đọc được SQLite ⇒ không xác minh được (KHÔNG coi là “không có”)' : null,
+    text: s.pendingTx === null ? 'chưa xác minh được' : s.pendingTx ? `có (${s.pendingTxCount ?? '—'})` : 'không',
+    note: s.pendingTx === null ? 'Không đọc được sổ lệnh nên chưa xác minh được lệnh chờ.' : null,
     blocking: s.pendingTx === true,
     from: 'status'
   };
@@ -100,10 +102,10 @@ function alertsGate(s: DashboardStatus): Gate {
   const total = s.alerts.total;
   return {
     id: 'alerts',
-    label: 'ALERT',
+    label: 'Cảnh báo',
     state: total === null ? 'idle' : total > 0 ? 'warning' : 'online',
-    text: total === null ? 'chưa có báo cáo lượt chạy' : `${total} alert`,
-    note: s.alerts.codes === null ? null : Object.entries(s.alerts.codes).map(([k, n]) => `${k}×${n}`).join(' · ') || 'báo cáo đọc được, không có mã alert',
+    text: total === null ? 'chưa có báo cáo' : total > 0 ? `${total} cảnh báo` : 'không có',
+    note: s.alerts.codes === null ? null : Object.entries(s.alerts.codes).map(([k, n]) => `${k}×${n}`).join(' · ') || 'không có cảnh báo',
     blocking: false,
     from: 'status'
   };
@@ -115,10 +117,10 @@ function quoteGate(m: MarketPayload): Gate {
   const blocked = age !== null && cap > 0 && age > cap;
   return {
     id: 'quoteAge',
-    label: 'TUỔI QUOTE',
+    label: 'Độ tươi báo giá',
     state: age === null ? 'idle' : blocked ? 'offline' : 'online',
-    text: age === null ? 'chưa có quote' : `${Math.round(age)} ms / trần ${Math.round(cap)} ms`,
-    note: age === null ? 'chưa có quote trong tiến trình này (KHÔNG gán 0)' : blocked ? 'quote CŨ hơn trần ⇒ cổng STALE_QUOTE đang chặn' : null,
+    text: age === null ? 'chưa có báo giá' : `${Math.round(age)} ms / trần ${Math.round(cap)} ms`,
+    note: age === null ? 'Chưa có báo giá trong tiến trình này.' : blocked ? 'Báo giá cũ hơn ngưỡng an toàn nên đang tạm chặn.' : null,
     blocking: blocked,
     from: 'market'
   };
@@ -127,9 +129,9 @@ function quoteGate(m: MarketPayload): Gate {
 function feedGate(m: MarketPayload): Gate {
   return {
     id: 'feedAgreed',
-    label: 'FEED 2 NGUỒN',
+    label: 'Đối chiếu 2 nguồn',
     state: m.prices.agreed === null ? 'idle' : m.prices.agreed ? 'online' : 'offline',
-    text: m.prices.deviationBps === null ? (m.prices.agreed === null ? 'chưa kết luận' : m.prices.agreed ? 'đồng thuận' : 'KHÔNG đồng thuận') : `lệch ${m.prices.deviationBps.toFixed(2)} bps / trần ${m.prices.capBps} bps`,
+    text: m.prices.deviationBps === null ? (m.prices.agreed === null ? 'chưa kết luận' : m.prices.agreed ? 'đồng thuận' : 'không đồng thuận') : `lệch ${m.prices.deviationBps.toFixed(2)} bps / trần ${m.prices.capBps} bps`,
     note: m.prices.notes.length > 0 ? m.prices.notes[0] ?? null : null,
     blocking: m.prices.agreed === false,
     from: 'market'
@@ -140,9 +142,9 @@ function poolGate(m: MarketPayload): Gate {
   const ok = m.pool.reasonCode === null;
   return {
     id: 'pool',
-    label: 'POOL',
+    label: 'Pool',
     state: ok ? 'online' : 'offline',
-    text: ok ? `chọn được (fee ${m.pool.selected?.fee ?? '—'})` : m.pool.reasonCode ?? 'không chọn được pool',
+    text: ok ? `đã chọn (phí ${m.pool.selected?.fee ?? '—'})` : poolStatusLabel(m.pool.reasonCode),
     note: ok ? null : m.pool.reason,
     blocking: !ok,
     from: 'market'
@@ -153,10 +155,10 @@ function swapGate(m: MarketPayload): Gate {
   const sw = m.swap;
   return {
     id: 'swap',
-    label: 'KẾ HOẠCH LỆNH',
+    label: 'Kế hoạch lệnh',
     state: sw.available ? 'online' : 'offline',
-    text: sw.available ? `${sw.side} · $${sw.notionalUsd === null ? '—' : sw.notionalUsd.toFixed(4)}` : 'không có kế hoạch',
-    note: sw.available ? sw.reason : sw.reason ?? 'API báo không có kế hoạch lệnh nhưng không nêu lý do',
+    text: sw.available ? `${sw.side} · $${sw.notionalUsd === null ? '—' : sw.notionalUsd.toFixed(4)}` : 'chưa có kế hoạch',
+    note: sw.available ? sw.reason : sw.reason ?? 'Chưa có kế hoạch lệnh cho lần đọc này.',
     blocking: !sw.available,
     from: 'market'
   };
@@ -256,12 +258,12 @@ export function buildDecision(status: DashboardStatus | null, market: MarketPayl
 export function swapNumbers(market: MarketPayload | null): readonly { readonly k: string; readonly v: Value }[] {
   const sw = market?.swap ?? null;
   return [
-    { k: 'NOTIONAL', v: usd(sw?.notionalUsd ?? null, 'chưa có kế hoạch lệnh (/api/market → swap)') },
-    { k: 'GIÁ IMPACT', v: num(sw?.priceImpactBps ?? null, { digits: 2, suffix: ' bps', reason: 'chưa có quote để tính price impact' }) },
-    { k: 'PHÍ POOL', v: num(sw?.poolFeeBps ?? null, { digits: 2, suffix: ' bps', reason: 'chưa có quote để biết fee tier' }) },
-    { k: 'GAS (USD)', v: usd(sw?.gasUsd ?? null, 'chưa ước lượng được gas', 6) },
-    { k: 'TỔNG CHI PHÍ', v: num(sw?.totalCostBps ?? null, { digits: 2, suffix: ' bps', reason: 'chưa có mô hình chi phí cho lượt này' }) },
-    { k: 'PNL RÒNG DỰ KIẾN', v: usd(sw?.expectedNetPnlUsd ?? null, 'chưa tính được PnL ròng dự kiến', 6) }
+    { k: 'Cỡ lệnh', v: usd(sw?.notionalUsd ?? null, 'chưa có kế hoạch lệnh') },
+    { k: 'Trượt giá', v: num(sw?.priceImpactBps ?? null, { digits: 2, suffix: ' bps', reason: 'chưa có báo giá để tính trượt giá' }) },
+    { k: 'Phí pool', v: num(sw?.poolFeeBps ?? null, { digits: 2, suffix: ' bps', reason: 'chưa có báo giá để biết phí pool' }) },
+    { k: 'Phí mạng', v: usd(sw?.gasUsd ?? null, 'chưa ước lượng được phí mạng', 6) },
+    { k: 'Tổng chi phí', v: num(sw?.totalCostBps ?? null, { digits: 2, suffix: ' bps', reason: 'chưa có mô hình chi phí cho lượt này' }) },
+    { k: 'Lãi ròng dự kiến', v: usd(sw?.expectedNetPnlUsd ?? null, 'chưa tính được lãi ròng dự kiến', 6) }
   ];
 }
 

@@ -1320,7 +1320,8 @@ mod tests {
         let body: Value = serde_json::from_slice(&bytes).unwrap();
         let raw_text = body.to_string();
 
-        assert_eq!(body["strategyVersion"], "V3");
+        // Chiến lược V3 cũ đã bị xóa: runtime luôn migrate/hiển thị canonical V4.
+        assert_eq!(body["strategyVersion"], "V4");
         assert_eq!(body["host"]["rpc"]["activeEndpoint"], "fallback_1");
         assert_eq!(body["host"]["rpc"]["endpoints"].as_array().unwrap().len(), 2);
         assert_eq!(body["host"]["rpc"]["primaryUp"], false);

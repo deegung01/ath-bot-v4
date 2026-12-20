@@ -1,6 +1,6 @@
 /**
- * BacktestEquityChart — biểu đồ đường cong vốn V4 Equity vs Asset Buy & Hold
- * + biểu đồ Underwater Drawdown (%) dùng local Lightweight Charts 5.2.1 (`/vendor`),
+ * BacktestEquityChart — biểu đồ đường cong vốn V4 Equity vs Asset Mua & giữ
+ * + biểu đồ Mức sụt giảm (%) dùng local Lightweight Charts 5.2.1 (`/vendor`),
  * đọc màu từ `:root` CSS vars.
  */
 
@@ -87,10 +87,18 @@ function normalizePoints(points: readonly (V4BacktestPoint | V3BacktestPoint)[])
 export function BacktestEquityChart({
   points,
   pair = 'ETH-USDT',
+  label,
+  buyHoldLabel: buyHoldLabelProp,
+  pointLabel = '1H',
   showDrawdown = true
 }: {
   readonly points: readonly (V4BacktestPoint | V3BacktestPoint)[];
   readonly pair?: string;
+  readonly label?: string;
+  /** Nhãn đường mua & giữ khi không phải một cặp (vd `Rổ chia đều` cho backtest xoay vòng 1D). */
+  readonly buyHoldLabel?: string;
+  /** Khung thời gian của mỗi điểm (vd `1H`, `1D`) — chỉ để ghi chú dưới biểu đồ. */
+  readonly pointLabel?: string;
   readonly showDrawdown?: boolean;
 }): ReactNode {
   const hostRef = useRef<HTMLDivElement | null>(null);
@@ -105,9 +113,10 @@ export function BacktestEquityChart({
   const [hover, setHover] = useState<string | null>(null);
   const [ddHover, setDdHover] = useState<string | null>(null);
 
-  const assetLabel = pair.replace('-USDT', '') || 'ETH';
-  const assetLabelRef = useRef<string>(assetLabel);
-  assetLabelRef.current = assetLabel;
+  const assetLabel = (label ?? pair.replace('-USDT', '')) || 'ETH';
+  const buyHoldLabel = buyHoldLabelProp ?? `${assetLabel} Mua & giữ`;
+  const buyHoldLabelRef = useRef<string>(buyHoldLabel);
+  buyHoldLabelRef.current = buyHoldLabel;
   const sorted = useMemo(() => normalizePoints(points), [points]);
   const isEmpty = error !== null || sorted.length === 0;
 
@@ -152,7 +161,7 @@ export function BacktestEquityChart({
       lineStyle: lib.LineStyle?.Dashed ?? 2,
       priceLineVisible: false,
       lastValueVisible: true,
-      title: `${assetLabelRef.current} B&H`
+      title: buyHoldLabelRef.current
     });
 
     chart.subscribeCrosshairMove((param: LwcCrosshairParam) => {
@@ -171,7 +180,7 @@ export function BacktestEquityChart({
         : '—';
       const v4Txt = v4Val !== undefined ? `$${v4Val.toFixed(2)}` : '—';
       const bhTxt = bhVal !== undefined ? `$${bhVal.toFixed(2)}` : '—';
-      setHover(`${t} UTC · V4 Equity ${v4Txt} · ${assetLabelRef.current} B&H ${bhTxt}`);
+      setHover(`${t} UTC · V4 ${v4Txt} · ${buyHoldLabelRef.current} ${bhTxt}`);
     });
 
     chartRef.current = chart;
@@ -194,8 +203,8 @@ export function BacktestEquityChart({
 
   useEffect(() => {
     if (isEmpty) return;
-    bhRef.current?.applyOptions({ title: `${assetLabel} B&H` });
-  }, [assetLabel, lib, isEmpty]);
+    bhRef.current?.applyOptions({ title: buyHoldLabel });
+  }, [assetLabel, buyHoldLabel, lib, isEmpty]);
 
   useEffect(() => {
     const host = ddHostRef.current;
@@ -246,7 +255,7 @@ export function BacktestEquityChart({
       const t = typeof param.time === 'number'
         ? new Date(param.time * 1000).toISOString().slice(0, 16).replace('T', ' ')
         : '—';
-      setDdHover(`${t} UTC · Underwater Drawdown ${ddVal.toFixed(2)}%`);
+      setDdHover(`${t} UTC · Mức sụt giảm ${ddVal.toFixed(2)}%`);
     });
 
     ddChartRef.current = ddChart;
@@ -312,37 +321,37 @@ export function BacktestEquityChart({
         <div className="chart-legend" aria-label="Chú giải đường cong vốn">
           <span className="chart-legend-item">
             <span className="chart-swatch ema168" />
-            V4 Equity (USD)
+            Tài sản V4 (USD)
           </span>
           <span className="chart-legend-item">
             <span className="chart-swatch muted" />
-            {assetLabel} Buy &amp; Hold (USD, nét đứt)
+            {buyHoldLabel} (USD, nét đứt)
           </span>
         </div>
         <div
           ref={hostRef}
           className="lwc"
           role="img"
-          aria-label={`Biểu đồ so sánh đường cong vốn V4 Equity và ${assetLabel} Buy & Hold`}
+          aria-label={`Biểu đồ so sánh đường cong vốn V4 Equity và ${buyHoldLabel}`}
         />
         <p className="small font-mono tabular-nums m-0" role="status" aria-live="polite">
-          {hover ?? `Di chuột vào biểu đồ để xem từng mốc · ${sorted.length} điểm dữ liệu 1H · Lightweight Charts local (/vendor)`}
+          {hover ?? `Di chuột vào biểu đồ để xem từng mốc · ${sorted.length} điểm dữ liệu ${pointLabel} · Lightweight Charts local (/vendor)`}
         </p>
       </div>
 
       {showDrawdown ? (
         <div className="flex flex-col gap-1.5 min-w-0">
-          <div className="chart-legend" aria-label="Chú giải Underwater Drawdown">
+          <div className="chart-legend" aria-label="Chú giải Mức sụt giảm">
             <span className="chart-legend-item">
               <span className="chart-swatch sl" />
-              Underwater Drawdown (%)
+              Mức sụt giảm (%)
             </span>
           </div>
           <div
             ref={ddHostRef}
             className="lwc"
             role="img"
-            aria-label="Biểu đồ Underwater Drawdown (%) từ đỉnh HWM"
+            aria-label="Biểu đồ Mức sụt giảm (%) từ đỉnh HWM"
           />
           <p className="small font-mono tabular-nums m-0" role="status" aria-live="polite">
             {ddHover ?? 'Sụt giảm đỉnh-đáy theo thời gian (0% = đạt đỉnh HWM mới)'}

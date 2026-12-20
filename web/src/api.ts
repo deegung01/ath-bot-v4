@@ -11,6 +11,7 @@
 
 import type {
   ApiErrorBody,
+  BasketEvaluation,
   ConfigSummaryPayload,
   DiagnosticsPayload,
   ExecutionReadinessPayload,
@@ -21,10 +22,10 @@ import type {
   PaperResetResponse,
   RuntimeConfigPatch,
   ServiceInfoPayload,
-  V3BacktestPayload,
   V4BacktestPayload,
   V4BacktestRequest,
   V4PortfolioPayload,
+  V4PortfolioPresetsPayload,
   V4SignalPayload,
   V4WfoJobPayload,
   V4WfoStartRequest
@@ -173,93 +174,6 @@ export function toFailure(e: unknown): ApiFailure {
   return { status: 0, code: NETWORK_ERROR, detail: String(e) };
 }
 
-/** Chạy backtest lịch sử V3 (fallback cho server cũ, đã nâng trần lên 17520 nến). */
-export async function fetchV3Backtest(
-  token: string,
-  bars: number,
-  signal: AbortSignal,
-  equity?: number,
-  capitalMode?: 'AUTO' | 'MANUAL',
-  pair?: string,
-  strategyProfile?: 'HYBRID' | 'TREND_ONLY' | 'GRID'
-): Promise<V3BacktestPayload> {
-  const clamped = Math.min(17520, Math.max(100, Math.round(bars)));
-  const params = new URLSearchParams({ bars: String(clamped) });
-  if (equity !== undefined && Number.isFinite(equity) && equity > 0) {
-    params.set('equity', String(Math.round(equity * 100) / 100));
-  }
-  if (capitalMode === 'AUTO' || capitalMode === 'MANUAL') {
-    params.set('capitalMode', capitalMode);
-  }
-  if (pair !== undefined) {
-    params.set('pair', pair);
-  }
-  if (strategyProfile !== undefined) {
-    params.set('strategyProfile', strategyProfile);
-  }
-  return getJson<V3BacktestPayload>(`/api/v3/backtest?${params.toString()}`, { token, signal });
-}
-
-export function normalizeV3ToV4Backtest(v3: V3BacktestPayload): V4BacktestPayload {
-  const s = v3.summary;
-  const years = Math.max(1 / 365, v3.candlesLoaded / 8760);
-  const ratio = s.initialEquityUsd > 0 ? s.finalEquityUsd / s.initialEquityUsd : 1;
-  const aprPct = ratio > 0 ? (Math.pow(ratio, 1 / years) - 1) * 100 : s.returnPct;
-  const calmar = s.maxDrawdownPct > 0 ? aprPct / s.maxDrawdownPct : null;
-  let peak = s.initialEquityUsd;
-  const equityCurve = v3.equityCurve.map((pt) => {
-    if (pt.v3EquityUsd > peak) peak = pt.v3EquityUsd;
-    const dd = peak > 0 ? -((peak - pt.v3EquityUsd) / peak) * 100 : 0;
-    return {
-      ts: pt.time,
-      v4EquityUsd: pt.v3EquityUsd,
-      buyHoldEquityUsd: pt.buyHoldEquityUsd,
-      drawdownPct: Math.min(0, dd)
-    };
-  });
-  const totalFees = v3.trades.reduce((acc, t) => acc + (t.feeUsd ?? 0) + (t.gasUsd ?? 0), 0);
-  return {
-    pair: v3.tradingPair ?? 'ETH-USDT',
-    bars: v3.candlesLoaded,
-    timeframe: v3.timeframe,
-    candlesLoaded: v3.candlesLoaded,
-    warmupRequired: v3.warmupRequired,
-    warmupReady: v3.warmupReady,
-    degraded: v3.degraded,
-    sources: v3.sources,
-    notes: [...v3.notes, 'Fallback từ /api/v3/backtest (server chưa bật /api/v4/backtest).'],
-    metrics: {
-      initialUsd: s.initialEquityUsd,
-      finalUsd: s.finalEquityUsd,
-      totalReturnPct: s.returnPct,
-      aprPct,
-      maxDdPct: s.maxDrawdownPct,
-      calmar,
-      sharpe: null,
-      profitFactor: s.profitFactor,
-      winRatePct: s.winRatePct,
-      tradesCount: s.totalTrades,
-      avgHoldHours: null,
-      feesPaidUsd: totalFees,
-      buyHoldReturnPct: s.buyHoldReturnPct
-    },
-    equityCurve,
-    regimeAttribution: [],
-    trades: v3.trades.map((t) => ({
-      entryTime: t.entryTime,
-      exitTime: t.exitTime,
-      entryPx: t.entryPx,
-      exitPx: t.exitPx,
-      notionalUsd: t.notionalUsd,
-      feeUsd: t.feeUsd,
-      gasUsd: t.gasUsd,
-      netPnlUsd: t.netPnlUsd,
-      pnlPct: t.pnlPct,
-      reason: t.reason
-    }))
-  };
-}
-
 export async function fetchV4Signal(
   token: string,
   pair: string,
@@ -285,24 +199,34 @@ export async function runV4Backtest(
     ...req,
     bars: clampedBars
   };
-  try {
-    return await postJsonBody<V4BacktestPayload>('/api/v4/backtest', body, { token, signal });
-  } catch (e) {
-    if (e instanceof ApiError && (e.status === 404 || e.status === 405)) {
-      const legacyProfile = req.profile === 'TREND_ONLY' || req.profile === 'GRID' ? req.profile : 'HYBRID';
-      const v3 = await fetchV3Backtest(
-        token,
-        clampedBars,
-        signal,
-        req.initialCapitalUsd,
-        'AUTO',
-        req.pair,
-        legacyProfile
-      );
-      return normalizeV3ToV4Backtest(v3);
-    }
-    throw e;
-  }
+  return postJsonBody<V4BacktestPayload>('/api/v4/backtest', body, { token, signal });
+}
+
+/**
+ * `GET /api/v4/portfolio/presets` — 3 rổ cài sẵn (Crypto + Tech, không GLD/SLV), mặc định `CRYPTO_TECH_CORE`.
+ * Ném `ApiError` 404/405 khi server chạy bản chưa có API xoay vòng.
+ */
+export async function fetchV4PortfolioPresets(
+  token: string,
+  signal: AbortSignal
+): Promise<V4PortfolioPresetsPayload> {
+  return getJson<V4PortfolioPresetsPayload>('/api/v4/portfolio/presets', { token, signal });
+}
+
+/**
+ * `POST /api/v4/portfolio/evaluate-basket` — Pair Selection Advisor: chấm điểm cấu trúc rổ đang chọn.
+ * Token chỉ đi qua header `Authorization: Bearer` (như mọi route khác). Gửi `{ pairs }`.
+ */
+export async function evaluateV4Basket(
+  token: string,
+  pairs: readonly string[],
+  signal: AbortSignal
+): Promise<BasketEvaluation> {
+  return postJsonBody<BasketEvaluation>(
+    '/api/v4/portfolio/evaluate-basket',
+    { pairs: [...pairs] },
+    { token, signal }
+  );
 }
 
 export async function startV4Wfo(

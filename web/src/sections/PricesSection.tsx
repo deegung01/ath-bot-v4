@@ -39,7 +39,7 @@ export function PricesSection({ market }: { readonly market: Poll<MarketPayload>
   return (
     <Section
       id="prices"
-      title="§8+§9 Giá tham chiếu · từng nguồn · giá pool"
+      title="Giá tham chiếu & nguồn"
       poll={market}
       what="khối giá (/api/market → prices)"
       right={<Btn onClick={market.refresh} title="Đọc lại /api/market ngay bây giờ">Đọc lại</Btn>}
@@ -54,7 +54,7 @@ export function PricesSection({ market }: { readonly market: Poll<MarketPayload>
           <Row k="thời điểm đo (UTC)" v={utc(ref.atMs, 'chưa có thời điểm đo của giá tham chiếu')} />
           <Row k="tuổi dữ liệu tham chiếu" v={duration(ref.ageMs, 'chưa có thời điểm đo ⇒ không có tuổi')} flash />
           <Row
-            k="cờ degraded (§114)"
+            k="cờ degraded"
             v={word(ref.degraded, 'DEGRADED — thiếu nguồn hoặc lệch quá trần', 'ok — 2 nguồn đồng thuận', 'chưa kết luận được (chưa đọc được nguồn nào)')}
           />
           <Row

@@ -71,7 +71,7 @@ export function SwapSection({ market }: { readonly market: Poll<MarketPayload> }
   return (
     <Section
       id="swap"
-      title="§10 Chi tiết MỘT lệnh swap — một mô hình chi phí"
+      title="Chi tiết một lệnh swap"
       subtitle="mọi số hạng có nhãn + nguồn; KHÔNG có số nào tự xuất hiện mà không nói từ đâu ra"
       poll={market}
       what="khối chi tiết swap (/api/market → swap)"

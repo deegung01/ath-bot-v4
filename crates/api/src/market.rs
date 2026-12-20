@@ -829,12 +829,19 @@ pub fn read_market_for(
     });
 
     // ── §6 KL24H CỦA CẶP (nến 1H ĐÃ ĐÓNG) + SỐ LỆNH/SỐ CHU KỲ ──────────────────────────────────
+    // Đọc cache SQLite chỉ-đọc: /api/market (poll 3 s) không gọi mạng (nhất là GeckoTerminal quota
+    // thấp); cache do /api/candles hoặc /api/v4/signal làm ấm sẽ tự hiện ở lượt poll kế tiếp.
     let mut volume_notes: Vec<String> = Vec::new();
+    let db_path = state.db_path();
     let (window, volume_sources, volume_degraded) =
-        match state
-            .feeds
-            .consensus_candles_for_pair(canonical_pair, "1H", 24, params.cap_bps)
-        {
+        match state.feeds.consensus_candles_cached_only(
+            &db_path,
+            active_network.as_str(),
+            canonical_pair,
+            "1H",
+            24,
+            now_ms,
+        ) {
             Ok(consensus_candles) => {
                 let window = consensus_candles
                     .candles

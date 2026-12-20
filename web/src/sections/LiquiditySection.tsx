@@ -24,7 +24,7 @@ export function LiquiditySection({ market }: { readonly market: Poll<MarketPaylo
   return (
     <Section
       id="liquidity"
-      title={`§7 ${liq?.label ?? FALLBACK_LABEL}`}
+      title={`Thanh khoản pool — ${liq?.label ?? FALLBACK_LABEL}`}
       subtitle="pool SPOT (AMM) — số tương đương của “lãi suất mở” ở đây là TVL + độ sâu quanh giá + lượng token 2 bên"
       poll={market}
       what="khối thanh khoản (/api/market → liquidity)"

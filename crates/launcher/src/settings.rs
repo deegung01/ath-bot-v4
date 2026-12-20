@@ -247,6 +247,111 @@ pub fn ensure_first_run_env(paths: &ProjectPaths) -> Result<bool, String> {
     Ok(created || needs_token)
 }
 
+/// Danh sách cặp được phép theo mạng (đồng bộ với UI `PAIR_CATALOG` và `config/allowlist.solana.json`).
+pub const SOLANA_ALLOWED_PAIRS: &[&str] = &[
+    "CBBTC-USDT",
+    "NVDAX-USDT",
+    "SPCX-USDT",
+    "ANT-USDT",
+    "SOL-USDT",
+    "AAPLX-USDT",
+    "MSFTX-USDT",
+    "TSLAX-USDT",
+    "GOOGLX-USDT",
+    "AMZNX-USDT",
+    "METAX-USDT",
+    "SPYX-USDT",
+    "QQQX-USDT",
+    "COINX-USDT",
+    "MSTRX-USDT",
+    "GLDX-USDT",
+    "CRCLX-USDT",
+];
+pub const ARBITRUM_ALLOWED_PAIRS: &[&str] = &[
+    "ETH-USDT",
+    "BTC-USDT",
+    "SOL-USDT",
+    "ARB-USDT",
+    "LINK-USDT",
+];
+// Không giới hạn cứng số cặp luân chuyển: người dùng được chọn tất cả cặp trong allowlist của mạng.
+
+pub fn allowed_pairs_for_network(network: &str) -> &'static [&'static str] {
+    if network.trim().eq_ignore_ascii_case("Solana") {
+        SOLANA_ALLOWED_PAIRS
+    } else {
+        ARBITRUM_ALLOWED_PAIRS
+    }
+}
+
+pub fn default_pair_for_network(network: &str) -> &'static str {
+    if network.trim().eq_ignore_ascii_case("Solana") {
+        "CBBTC-USDT"
+    } else {
+        "ETH-USDT"
+    }
+}
+
+/// Chuẩn hoá + kiểm tra `V3_TRADING_PAIR` theo allowlist của mạng đang chọn.
+/// Rỗng ⇒ cặp mặc định của mạng; cặp lạ hoặc thuộc mạng khác ⇒ lỗi tiếng Việt rõ ràng.
+pub fn validate_pair_for_network(network: &str, raw: &str) -> Result<&'static str, String> {
+    let up = raw.trim().to_ascii_uppercase();
+    if up.is_empty() {
+        return Ok(default_pair_for_network(network));
+    }
+    let allowed = allowed_pairs_for_network(network);
+    allowed
+        .iter()
+        .copied()
+        .find(|pair| *pair == up)
+        .ok_or_else(|| {
+            let net_label = if network.trim().eq_ignore_ascii_case("Solana") {
+                "Solana"
+            } else {
+                "Arbitrum One"
+            };
+            format!(
+                "V3_TRADING_PAIR '{}' không được phép trên mạng {} (chỉ cho phép: {})",
+                up,
+                net_label,
+                allowed.join(", ")
+            )
+        })
+}
+
+/// Kiểm tra chuỗi `ENABLED_PAIRS`: tách dấu phẩy, chuẩn hoá uppercase, mỗi phần tử phải thuộc
+/// allowlist của mạng, loại trùng. Rỗng ⇒ `Ok(vec![])`.
+pub fn validate_enabled_pairs_for_network(
+    network: &str,
+    raw: &str,
+) -> Result<Vec<String>, String> {
+    let allowed = allowed_pairs_for_network(network);
+    let net_label = if network.trim().eq_ignore_ascii_case("Solana") {
+        "Solana"
+    } else {
+        "Arbitrum One"
+    };
+    let mut out: Vec<String> = Vec::new();
+    for part in raw.split(',') {
+        let up = part.trim().to_ascii_uppercase();
+        if up.is_empty() {
+            continue;
+        }
+        let canonical = allowed.iter().copied().find(|pair| *pair == up).ok_or_else(|| {
+            format!(
+                "ENABLED_PAIRS chứa cặp '{}' không được phép trên mạng {} (chỉ cho phép: {})",
+                up,
+                net_label,
+                allowed.join(", ")
+            )
+        })?;
+        if !out.iter().any(|existing| existing == canonical) {
+            out.push(canonical.to_string());
+        }
+    }
+    Ok(out)
+}
+
 pub fn normalize_network(raw: &str) -> Result<&'static str, String> {
     match raw.trim() {
         "Arbitrum One" => Ok("Arbitrum One"),
@@ -286,6 +391,41 @@ fn validate_http_url(label: &str, raw: &str) -> Result<(), String> {
     let authority = authority.split('?').next().unwrap_or("");
     if authority.is_empty() || authority.contains('@') {
         return Err(format!("{} có tên miền không hợp lệ", label));
+    }
+    Ok(())
+}
+
+fn rpc_url_is_arbitrum(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.contains("arbitrum") || lower.contains("//arb1.") || lower.contains("1rpc.io/arb")
+}
+
+fn rpc_url_is_solana(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.contains("solana") || lower.contains("mainnet-beta")
+}
+
+/// Chặn RPC của mạng khác bị lưu nhầm (vd chọn Solana nhưng RPC vẫn là Arbitrum).
+fn validate_rpc_for_network(network: &str, label: &str, raw: &str) -> Result<(), String> {
+    validate_http_url(label, raw)?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if network.trim().eq_ignore_ascii_case("Solana") {
+        if rpc_url_is_arbitrum(trimmed) {
+            return Err(format!(
+                "{} '{}' không hợp lệ cho mạng Solana (đang là RPC Arbitrum/EVM) — hãy dùng endpoint Solana",
+                label, trimmed
+            ));
+        }
+    } else if rpc_url_is_solana(trimmed) && !rpc_url_is_arbitrum(trimmed) {
+        return Err(format!(
+            "{} '{}' không hợp lệ cho mạng {} (đang là RPC Solana) — hãy dùng endpoint Arbitrum",
+            label,
+            trimmed,
+            network.trim()
+        ));
     }
     Ok(())
 }
@@ -453,24 +593,12 @@ pub fn load_settings_dto(env_path: &Path) -> SettingsDto {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("0.95")
             .to_string(),
-        v3_trading_pair: match env
-            .get("V3_TRADING_PAIR")
-            .unwrap_or("ETH-USDT")
-            .trim()
-            .to_uppercase()
-            .as_str()
-        {
-            "BTC-USDT" => "BTC-USDT",
-            "SOL-USDT" => "SOL-USDT",
-            "CBBTC-USDT" => "CBBTC-USDT",
-            "NVDAX-USDT" => "NVDAX-USDT",
-            "SPCX-USDT" => "SPCX-USDT",
-            "ANT-USDT" => "ANT-USDT",
-            "ARB-USDT" => "ARB-USDT",
-            "LINK-USDT" => "LINK-USDT",
-            _ => "ETH-USDT",
-        }
-        .to_string(),
+        v3_trading_pair: {
+            let raw = env.get("V3_TRADING_PAIR").unwrap_or("").trim();
+            validate_pair_for_network(network, raw)
+                .unwrap_or_else(|_| default_pair_for_network(network))
+                .to_string()
+        },
         v3_strategy_profile: match env
             .get("V3_STRATEGY_PROFILE")
             .unwrap_or("HYBRID")
@@ -531,23 +659,11 @@ pub fn validate_and_save_settings(env_path: &Path, input: &SaveSettingsInput) ->
         }
     };
 
-    let v3_trading_pair_up = input.v3_trading_pair.trim().to_uppercase();
-    let v3_trading_pair = match v3_trading_pair_up.as_str() {
-        "" | "ETH-USDT" => "ETH-USDT",
-        "BTC-USDT" => "BTC-USDT",
-        "SOL-USDT" => "SOL-USDT",
-        "CBBTC-USDT" => "CBBTC-USDT",
-        "NVDAX-USDT" => "NVDAX-USDT",
-        "SPCX-USDT" => "SPCX-USDT",
-        "ANT-USDT" => "ANT-USDT",
-        "ARB-USDT" => "ARB-USDT",
-        "LINK-USDT" => "LINK-USDT",
-        other => {
-            return Err(format!(
-                "V3_TRADING_PAIR '{}' không hợp lệ (chỉ ETH/BTC/SOL/CBBTC/NVDAX/SPCX/ANT/ARB/LINK-USDT)",
-                other
-            ))
-        }
+    let v3_trading_pair = validate_pair_for_network(net, &input.v3_trading_pair)?;
+    let enabled_pairs = if input.enabled_pairs.trim().is_empty() {
+        Vec::new()
+    } else {
+        validate_enabled_pairs_for_network(net, &input.enabled_pairs)?
     };
 
     let v3_strategy_profile = match input.v3_strategy_profile.trim().to_uppercase().as_str() {
@@ -596,18 +712,36 @@ pub fn validate_and_save_settings(env_path: &Path, input: &SaveSettingsInput) ->
                 derived, wallet
             ));
         }
+    } else if let Some(existing_key) = EnvFile::load(env_path)
+        .ok()
+        .and_then(|f| {
+            f.get("PRIVATE_KEY")
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+                .map(str::to_string)
+        })
+    {
+        // Fail-closed khi đổi mạng mà khoá cũ vẫn nằm trong .env: khoá phải dẫn xuất ra đúng ví mới.
+        let derived = derive_address(net, &existing_key)
+            .map_err(|e| format!("Khoá riêng đang lưu không dùng được cho mạng {}: {}", net, e))?;
+        if wallet.is_empty() || !is_same_address(net, &derived, wallet) {
+            return Err(format!(
+                "Khoá riêng đang lưu trong .env không khớp mạng {} / ví hiện tại. Hãy nhập khoá riêng mới hoặc xoá khoá trước khi đổi mạng.",
+                net
+            ));
+        }
     }
 
     let rpc_primary = input.rpc_primary.trim();
-    validate_http_url("RPC_URL_PRIMARY", rpc_primary)?;
+    validate_rpc_for_network(net, "RPC_URL_PRIMARY", rpc_primary)?;
     let rpc_fallback = input.rpc_fallback.trim();
-    validate_http_url("RPC_URL_FALLBACK", rpc_fallback)?;
+    validate_rpc_for_network(net, "RPC_URL_FALLBACK", rpc_fallback)?;
     let arb_rpc_primary = input.arb_rpc_primary.trim();
-    validate_http_url("ARB_RPC_PRIMARY", arb_rpc_primary)?;
+    validate_rpc_for_network("Arbitrum One", "ARB_RPC_PRIMARY", arb_rpc_primary)?;
     let arb_rpc_fallback_1 = input.arb_rpc_fallback_1.trim();
-    validate_http_url("ARB_RPC_FALLBACK_1", arb_rpc_fallback_1)?;
+    validate_rpc_for_network("Arbitrum One", "ARB_RPC_FALLBACK_1", arb_rpc_fallback_1)?;
     let arb_rpc_fallback_2 = input.arb_rpc_fallback_2.trim();
-    validate_http_url("ARB_RPC_FALLBACK_2", arb_rpc_fallback_2)?;
+    validate_rpc_for_network("Arbitrum One", "ARB_RPC_FALLBACK_2", arb_rpc_fallback_2)?;
     let supabase_url = input.supabase_url.trim().trim_end_matches('/');
     validate_http_url("SUPABASE_URL", supabase_url)?;
 
@@ -772,9 +906,8 @@ pub fn validate_and_save_settings(env_path: &Path, input: &SaveSettingsInput) ->
         "SOLANA_JITO_ENABLED".to_string(),
         solana_jito_enabled.to_string(),
     );
-    let enabled_pairs = input.enabled_pairs.trim();
     if !enabled_pairs.is_empty() {
-        updates.insert("ENABLED_PAIRS".to_string(), enabled_pairs.to_string());
+        updates.insert("ENABLED_PAIRS".to_string(), enabled_pairs.join(","));
     }
 
     env.set_many(&updates);
@@ -1236,5 +1369,217 @@ mod tests {
         assert_eq!(dto.max_slippage_bps, "50");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_v3_trading_pair_rejects_cross_network_and_unknown_pairs() {
+        let path = temp_env_path("pair_allowlist_cross");
+        let _ = fs::remove_file(&path);
+
+        // Solana + ETH-USDT (previously accepted cross-network) MUST be rejected.
+        let mut sol_bad = base_input();
+        sol_bad.network = "Solana".to_string();
+        sol_bad.wallet = "".to_string();
+        sol_bad.rpc_primary = "https://api.mainnet-beta.solana.com".to_string();
+        sol_bad.v3_trading_pair = "ETH-USDT".to_string();
+        let err = validate_and_save_settings(&path, &sol_bad).unwrap_err();
+        assert!(err.contains("không được phép trên mạng Solana"), "{err}");
+        assert!(!path.exists(), "invalid settings must not write .env");
+
+        for bad_pair in ["BTC-USDT", "ARB-USDT", "LINK-USDT", "DOGE-USDT", "SPCX-USDC"] {
+            let mut inp = sol_bad.clone();
+            inp.v3_trading_pair = bad_pair.to_string();
+            let err = validate_and_save_settings(&path, &inp).unwrap_err();
+            assert!(err.contains("không được phép trên mạng Solana"), "{bad_pair}: {err}");
+            assert!(!path.exists());
+        }
+
+        // Arbitrum One + Solana-only pairs MUST be rejected.
+        for bad_pair in [
+            "CBBTC-USDT",
+            "NVDAX-USDT",
+            "SPCX-USDT",
+            "ANT-USDT",
+            "AAPLX-USDT",
+            "TSLAX-USDT",
+            "CRCLX-USDT",
+            "DOGE-USDT",
+        ] {
+            let mut inp = base_input();
+            inp.v3_trading_pair = bad_pair.to_string();
+            let err = validate_and_save_settings(&path, &inp).unwrap_err();
+            assert!(err.contains("không được phép trên mạng Arbitrum One"), "{bad_pair}: {err}");
+            assert!(!path.exists());
+        }
+
+        // All allowlisted pairs per network are accepted (case-insensitive).
+        for pair in SOLANA_ALLOWED_PAIRS {
+            let mut inp = sol_bad.clone();
+            inp.v3_trading_pair = pair.to_ascii_lowercase();
+            assert!(validate_and_save_settings(&path, &inp).is_ok(), "solana pair {pair}");
+            assert_eq!(EnvFile::load(&path).unwrap().get("V3_TRADING_PAIR"), Some(*pair));
+        }
+        for pair in ARBITRUM_ALLOWED_PAIRS {
+            let mut inp = base_input();
+            inp.v3_trading_pair = pair.to_ascii_lowercase();
+            assert!(validate_and_save_settings(&path, &inp).is_ok(), "arbitrum pair {pair}");
+            assert_eq!(EnvFile::load(&path).unwrap().get("V3_TRADING_PAIR"), Some(*pair));
+        }
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn test_enabled_pairs_validated_deduped_and_not_overwritten_when_empty() {
+        let path = temp_env_path("enabled_pairs_guard");
+        let _ = fs::remove_file(&path);
+
+        // Arbitrum: lowercase + duplicates + spaces normalize to canonical deduped list.
+        let mut inp = base_input();
+        inp.enabled_pairs = " eth-usdt, btc-usdt ,ETH-USDT, arb-usdt, BTC-USDT ".to_string();
+        assert!(validate_and_save_settings(&path, &inp).is_ok());
+        assert_eq!(
+            EnvFile::load(&path).unwrap().get("ENABLED_PAIRS"),
+            Some("ETH-USDT,BTC-USDT,ARB-USDT")
+        );
+
+        // Empty / whitespace-only input MUST NOT overwrite existing ENABLED_PAIRS.
+        for empty in ["", "   ", " , , "] {
+            inp.enabled_pairs = empty.to_string();
+            assert!(validate_and_save_settings(&path, &inp).is_ok());
+            assert_eq!(
+                EnvFile::load(&path).unwrap().get("ENABLED_PAIRS"),
+                Some("ETH-USDT,BTC-USDT,ARB-USDT"),
+                "empty input {empty:?} must keep existing value"
+            );
+        }
+
+        // Cross-network / unknown / alias pairs rejected and existing .env left intact.
+        for bad_pairs in [
+            "ETH-USDT,CBBTC-USDT",
+            "ETH-USDT,NVDAX-USDT",
+            "SOL-USDT,SPCX-USDT",
+            "ETH-USDT,DOGE-USDT",
+            "ETH-USDT,SPCX-USDC",
+        ] {
+            let mut bad = inp.clone();
+            bad.enabled_pairs = bad_pairs.to_string();
+            let err = validate_and_save_settings(&path, &bad).unwrap_err();
+            assert!(err.contains("ENABLED_PAIRS"), "{bad_pairs}: {err}");
+            assert!(err.contains("không được phép trên mạng Arbitrum One"), "{bad_pairs}: {err}");
+            assert_eq!(
+                EnvFile::load(&path).unwrap().get("ENABLED_PAIRS"),
+                Some("ETH-USDT,BTC-USDT,ARB-USDT")
+            );
+        }
+
+        // Solana: accepts allowed pairs (up to MAX_ENABLED_PAIRS), rejects Arbitrum-only ETH-USDT.
+        let mut sol = base_input();
+        sol.network = "Solana".to_string();
+        sol.wallet = "".to_string();
+        sol.rpc_primary = "https://api.mainnet-beta.solana.com".to_string();
+        sol.v3_trading_pair = "CBBTC-USDT".to_string();
+        sol.enabled_pairs =
+            "cbbtc-usdt, nvdax-usdt, spcx-usdt, ant-usdt, sol-usdt, cbbtc-usdt".to_string();
+        assert!(validate_and_save_settings(&path, &sol).is_ok());
+        assert_eq!(
+            EnvFile::load(&path).unwrap().get("ENABLED_PAIRS"),
+            Some("CBBTC-USDT,NVDAX-USDT,SPCX-USDT,ANT-USDT,SOL-USDT")
+        );
+
+        // Verified xStock pairs validate, normalize, dedupe; cho phép chọn nhiều cặp (không còn cap 5).
+        sol.enabled_pairs =
+            " aaplx-usdt, msftx-usdt, tslax-usdt, googlx-usdt, amznx-usdt, aaplx-usdt ".to_string();
+        assert!(validate_and_save_settings(&path, &sol).is_ok());
+        assert_eq!(
+            EnvFile::load(&path).unwrap().get("ENABLED_PAIRS"),
+            Some("AAPLX-USDT,MSFTX-USDT,TSLAX-USDT,GOOGLX-USDT,AMZNX-USDT")
+        );
+        sol.enabled_pairs = "AAPLX-USDT,MSFTX-USDT,TSLAX-USDT,GOOGLX-USDT,AMZNX-USDT,METAX-USDT"
+            .to_string();
+        assert!(validate_and_save_settings(&path, &sol).is_ok());
+        assert_eq!(
+            EnvFile::load(&path).unwrap().get("ENABLED_PAIRS"),
+            Some("AAPLX-USDT,MSFTX-USDT,TSLAX-USDT,GOOGLX-USDT,AMZNX-USDT,METAX-USDT")
+        );
+        // Toàn bộ 17 cặp Solana cùng lúc phải lưu được.
+        sol.enabled_pairs = SOLANA_ALLOWED_PAIRS.join(",");
+        assert!(validate_and_save_settings(&path, &sol).is_ok());
+        assert_eq!(
+            EnvFile::load(&path).unwrap().get("ENABLED_PAIRS"),
+            Some(SOLANA_ALLOWED_PAIRS.join(",").as_str())
+        );
+
+        sol.enabled_pairs = "SOL-USDT,ETH-USDT".to_string();
+        let err = validate_and_save_settings(&path, &sol).unwrap_err();
+        assert!(err.contains("không được phép trên mạng Solana"), "{err}");
+        assert_eq!(
+            EnvFile::load(&path).unwrap().get("ENABLED_PAIRS"),
+            Some(SOLANA_ALLOWED_PAIRS.join(",").as_str())
+        );
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn solana_allowlist_covers_all_verified_xstocks_without_rotation_cap() {
+        for pair in [
+            "CBBTC-USDT",
+            "NVDAX-USDT",
+            "SPCX-USDT",
+            "ANT-USDT",
+            "SOL-USDT",
+            "AAPLX-USDT",
+            "MSFTX-USDT",
+            "TSLAX-USDT",
+            "GOOGLX-USDT",
+            "AMZNX-USDT",
+            "METAX-USDT",
+            "SPYX-USDT",
+            "QQQX-USDT",
+            "COINX-USDT",
+            "MSTRX-USDT",
+            "GLDX-USDT",
+            "CRCLX-USDT",
+        ] {
+            assert!(SOLANA_ALLOWED_PAIRS.contains(&pair), "missing Solana pair {pair}");
+            assert_eq!(
+                validate_pair_for_network("Solana", pair).unwrap(),
+                pair,
+                "Solana pair {pair} rejected"
+            );
+        }
+        let all_sol = SOLANA_ALLOWED_PAIRS.join(",");
+        assert_eq!(
+            validate_enabled_pairs_for_network("Solana", &all_sol).unwrap().len(),
+            SOLANA_ALLOWED_PAIRS.len()
+        );
+        assert_eq!(
+            ARBITRUM_ALLOWED_PAIRS,
+            &["ETH-USDT", "BTC-USDT", "SOL-USDT", "ARB-USDT", "LINK-USDT"]
+        );
+    }
+
+    #[test]
+    fn test_load_settings_dto_pair_fallback_respects_network() {
+        let path = temp_env_path("dto_pair_network");
+        fs::write(
+            &path,
+            "NETWORK=Solana\nMODE=PAPER\nV3_TRADING_PAIR=ETH-USDT\n",
+        )
+        .unwrap();
+        let dto = load_settings_dto(&path);
+        assert_eq!(dto.network, "Solana");
+        assert_eq!(dto.v3_trading_pair, "CBBTC-USDT");
+
+        fs::write(
+            &path,
+            "NETWORK=Arbitrum One\nMODE=PAPER\nV3_TRADING_PAIR=CBBTC-USDT\n",
+        )
+        .unwrap();
+        let dto_arb = load_settings_dto(&path);
+        assert_eq!(dto_arb.v3_trading_pair, "ETH-USDT");
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }

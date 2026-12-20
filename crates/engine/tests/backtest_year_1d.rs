@@ -95,10 +95,23 @@ const FIXTURE_1D_LEGACY: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../build/p9/fixtures/candles_year_1d.json"
 );
+/// Bản lưu legacy dưới `bot_ban_moi/` (cùng sha256) sau khi restructure workspace.
+const FIXTURE_1D_V5_FALLBACK: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../bot_ban_moi/build/p9/fixtures/candles_year_1d.json"
+);
 const ENV_FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../argx/.env");
 const ENV_FILE_LEGACY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../argx/.env");
+const ENV_FILE_V5_FALLBACK: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../bot_ban_moi/argx/.env"
+);
 const ATH_ENV_FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../ath_bot/.env");
 const ATH_ENV_FILE_LEGACY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../ath_bot/.env");
+const ATH_ENV_FILE_V5_FALLBACK: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../bot_ban_moi/ath_bot/.env"
+);
 const REPORT_1D_DEFAULT: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../build/p9/backtest_year_1d.md"
@@ -106,6 +119,10 @@ const REPORT_1D_DEFAULT: &str = concat!(
 const REPORT_1D_LEGACY: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../build/p9/backtest_year_1d.md"
+);
+const REPORT_1D_V5_FALLBACK: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../bot_ban_moi/build/p9/backtest_year_1d.md"
 );
 
 /// sha256 của dataset 1 năm nến 1D mà đề bài chỉ định (BRIEF_BACKTEST_YEAR_1D.md §1: OKX `bar=1Dutc`,
@@ -149,8 +166,10 @@ fn fixture_path() -> String {
         rooted_path(custom)
     } else if std::path::Path::new(FIXTURE_1D_DEFAULT).is_file() {
         FIXTURE_1D_DEFAULT.to_string()
-    } else {
+    } else if std::path::Path::new(FIXTURE_1D_LEGACY).is_file() {
         FIXTURE_1D_LEGACY.to_string()
+    } else {
+        FIXTURE_1D_V5_FALLBACK.to_string()
     }
 }
 
@@ -160,6 +179,8 @@ fn report_path() -> String {
         rooted_path(custom)
     } else if std::path::Path::new(REPORT_1D_DEFAULT).parent().map_or(false, |p| p.is_dir()) {
         REPORT_1D_DEFAULT.to_string()
+    } else if std::path::Path::new(REPORT_1D_V5_FALLBACK).parent().map_or(false, |p| p.is_dir()) {
+        REPORT_1D_V5_FALLBACK.to_string()
     } else {
         REPORT_1D_LEGACY.to_string()
     }
@@ -525,6 +546,8 @@ fn load_bt_env() -> BtEnv {
         ATH_ENV_FILE_LEGACY,
         ENV_FILE,
         ENV_FILE_LEGACY,
+        ATH_ENV_FILE_V5_FALLBACK,
+        ENV_FILE_V5_FALLBACK,
     ];
     let mut chosen = ATH_ENV_FILE;
     for cand in candidates {
@@ -1857,7 +1880,7 @@ fn build_report(
     }
     let pin_note = if expect_sha256().is_some() {
         " (khớp ghim `ARGX_BT_EXPECT_SHA256` của lượt chạy này)"
-    } else if fpath == FIXTURE_1D_DEFAULT {
+    } else if fpath == FIXTURE_1D_DEFAULT || fpath == FIXTURE_1D_V5_FALLBACK {
         " (khớp ghim đề bài BRIEF_BACKTEST_YEAR_1D.md §1)"
     } else {
         " (KHÔNG ghim cho lượt này — `ARGX_BT_EXPECT_SHA256` trống)"
@@ -2505,10 +2528,15 @@ fn fixture_duoc_chi_dinh_khong_doi() {
             actual, exp,
             "fixture {path} lệch ARGX_BT_EXPECT_SHA256 (dữ liệu ĐỔI?) — không được tự ghi số mới"
         ),
-        None if path == FIXTURE_1D_DEFAULT || path == FIXTURE_1D_LEGACY => assert_eq!(
-            actual, FIXTURE_SHA256_1D,
-            "fixture 1D mặc định đã ĐỔI (không còn là dataset ghim ở đề bài)"
-        ),
+        None if path == FIXTURE_1D_DEFAULT
+            || path == FIXTURE_1D_LEGACY
+            || path == FIXTURE_1D_V5_FALLBACK =>
+        {
+            assert_eq!(
+                actual, FIXTURE_SHA256_1D,
+                "fixture 1D mặc định đã ĐỔI (không còn là dataset ghim ở đề bài)"
+            )
+        }
         None => {} // fixture tự chọn chưa ghim — báo cáo ghi rõ trạng thái "chưa ghim"
     }
     let (candles, meta) = load_fixture(&path);
@@ -2530,7 +2558,7 @@ fn fixture_duoc_chi_dinh_khong_doi() {
         meta["meta"]["source"].as_str().is_some(),
         "meta.source thiếu"
     );
-    if path == FIXTURE_1D_DEFAULT {
+    if path == FIXTURE_1D_DEFAULT || path == FIXTURE_1D_V5_FALLBACK {
         assert_eq!(meta["meta"]["count"].as_u64(), Some(799));
         // Timeframe + nguồn: đề bài đòi OKX `1Dutc` (bar=1D mở 00:00 UTC+8 sẽ lệch Kraken ~193 bps).
         assert_eq!(meta["meta"]["timeframe"].as_str(), Some("1D"));
@@ -2558,9 +2586,13 @@ fn backtest_chay_toan_bo_fixture_va_xuat_bao_cao() {
         );
         return;
     }
+    let fpath = fixture_path();
+    assert!(
+        std::path::Path::new(&fpath).is_file(),
+        "thiếu fixture {fpath}"
+    );
     let env = load_bt_env();
     let cost_mult = cost_mult_from_env();
-    let fpath = fixture_path();
     let (candles, meta) = load_fixture(&fpath);
     let n = candles.len();
     let tf = meta["meta"]["timeframe"]

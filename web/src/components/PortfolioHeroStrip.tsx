@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from 'react';
 import { describeFailure, resetPaperAccount, toFailure } from '../api';
+import { friendlyReason, regimeShort } from '../labels';
 import type { Poll } from '../poll';
 import type {
   ConfigSummaryPayload,
@@ -131,33 +132,41 @@ export function PortfolioHeroStrip({
     }
   };
 
+  const modeLabel = mode === 'LIVE' ? 'Tiền thật' : mode === 'DRY_RUN' ? 'Chạy thử' : 'Thử nghiệm';
+  const readyLabel = readiness?.liveReady ? 'Sẵn sàng' : rpcUp === true ? 'Kết nối tốt' : rpcUp === false ? 'Mất kết nối' : 'Đang kiểm tra';
+  const regimeLabel = activeRegime && activeRegime !== '—' ? regimeShort(activeRegime) : 'Đang theo dõi';
+  const positionSub = isCashShield
+    ? friendlyReason(v4?.reason, activeRegime)
+    : v4?.action === 'BUY'
+      ? 'Tín hiệu: sẵn sàng mở vị thế'
+      : v4?.action === 'EXIT'
+        ? 'Tín hiệu: cần thoát vị thế'
+        : friendlyReason(v4?.reason, activeRegime);
+
   return (
-    <section className="flex flex-col gap-2 mb-3 min-w-0" aria-label="Tổng quan tài sản và vị thế V4">
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 min-w-0">
-        {/* 1. Tổng Tài Sản & HWM */}
-        <div className="card p-3 flex flex-col justify-between gap-2 min-w-0">
-          <div className="flex items-center justify-between gap-2">
-            <span className="lbl m-0">Tổng Tài Sản</span>
-            <Pill tone={mode === 'LIVE' ? 'warn' : 'default'}>{mode}</Pill>
+    <section className="card hero-strip mb-3" aria-label="Tổng quan tài sản và vị thế">
+      <div className="hero-grid">
+        <div className="hero-cell">
+          <div className="hero-head">
+            <span className="lbl m-0">Tài sản</span>
+            <Pill tone={mode === 'LIVE' ? 'warn' : 'default'}>{modeLabel}</Pill>
           </div>
-          <div className="flex items-baseline justify-between gap-2 flex-wrap">
-            <span className="font-mono font-semibold text-xl tabular-nums text-[var(--text-primary)]">
-              {fmtUsd(equityUsd)}
-            </span>
+          <div className="hero-main-row">
+            <span className="hero-money tabular-nums">{fmtUsd(equityUsd)}</span>
             {mode === 'PAPER' && token !== '' ? (
               <Btn
                 small
                 disabled={resetting}
                 onClick={() => void handleReset()}
-                title={`Đặt lại tài khoản Paper (${activePair}) về $1,000.00`}
+                title={`Đặt lại tài khoản thử nghiệm (${activePair}) về $1,000.00`}
               >
                 {resetting ? 'Đang đặt lại…' : confirmReset ? 'Xác nhận ($1k)' : 'Đặt lại vốn'}
               </Btn>
             ) : null}
           </div>
-          <span className="text-xs font-mono tabular-nums text-[var(--text-muted)] truncate">
+          <span className="hero-sub tabular-nums">
             {peakEquityUsd !== null
-              ? `Peak ${fmtUsd(peakEquityUsd)} · DD ${drawdownPct !== null && Number.isFinite(drawdownPct) ? `-${Math.abs(drawdownPct).toFixed(2)}%` : '0.00%'}`
+              ? `Đỉnh ${fmtUsd(peakEquityUsd)} · Mức giảm ${drawdownPct !== null && Number.isFinite(drawdownPct) ? `${Math.abs(drawdownPct).toFixed(2)}%` : '0.00%'}`
               : pf?.cashUsd !== null && pf?.cashUsd !== undefined
                 ? `Tiền mặt: ${fmtUsd(pf.cashUsd)}`
                 : st?.deployableUsd !== null && st?.deployableUsd !== undefined
@@ -166,18 +175,15 @@ export function PortfolioHeroStrip({
           </span>
         </div>
 
-        {/* 2. Lợi nhuận (PnL) */}
-        <div className="card p-3 flex flex-col justify-between gap-2 min-w-0">
-          <div className="flex items-center justify-between gap-2">
-            <span className="lbl m-0">Lợi nhuận (PnL)</span>
+        <div className="hero-cell">
+          <div className="hero-head">
+            <span className="lbl m-0">Lãi / lỗ</span>
             <Pill tone={pnlUsd === null ? 'default' : pnlUsd > 0 ? 'ok' : pnlUsd < 0 ? 'bad' : 'default'}>
               {fmtSignedPct(pnlPct)}
             </Pill>
           </div>
-          <div className={`font-mono font-semibold text-xl tabular-nums ${pnlCls}`}>
-            {fmtSignedUsd(pnlUsd)}
-          </div>
-          <span className="text-xs font-mono tabular-nums text-[var(--text-muted)] truncate">
+          <div className={`hero-money tabular-nums ${pnlCls}`}>{fmtSignedUsd(pnlUsd)}</div>
+          <span className="hero-sub tabular-nums">
             {pf !== null
               ? `${activeCount} cặp mở · Đã dùng ${fmtUsd(pf.deployedUsd)} · Tiền mặt ${fmtUsd(pf.cashUsd)}`
               : st?.ledger?.trades !== null && st?.ledger?.trades !== undefined
@@ -186,67 +192,57 @@ export function PortfolioHeroStrip({
           </span>
         </div>
 
-        {/* 3. Vị thế hiện tại */}
-        <div className="card p-3 flex flex-col justify-between gap-2 min-w-0">
-          <div className="flex items-center justify-between gap-2">
-            <span className="lbl m-0">Vị thế hiện tại</span>
+        <div className="hero-cell">
+          <div className="hero-head">
+            <span className="lbl m-0">Vị thế</span>
             <Pill tone={posActive ? 'ok' : isCashShield ? 'warn' : 'default'}>
-              {posActive ? `LONG ${activePair.replace('-USDT', '')}` : isCashShield ? 'CASH SHIELD' : '100% USDT'}
+              {posActive ? `Đang giữ ${activePair.replace('-USDT', '')}` : isCashShield ? 'Phòng thủ' : 'Chờ tín hiệu'}
             </Pill>
           </div>
           {posActive ? (
             <>
-              <div className="flex items-baseline justify-between gap-2">
-                <span className="font-mono font-semibold text-base tabular-nums text-[var(--text-primary)]">
-                  Vào {fmtUsd(entryPx)}
-                </span>
+              <div className="hero-main-row">
+                <span className="hero-mid tabular-nums">Vào {fmtUsd(entryPx)}</span>
                 <span
-                  className={`font-mono text-xs font-semibold tabular-nums ${
+                  className={`text-[13px] font-semibold tabular-nums ${
                     unrealPct === null ? 'text-[var(--text-secondary)]' : unrealPct >= 0 ? 'ok-text' : 'bad-text'
                   }`}
                 >
                   {fmtSignedPct(unrealPct)}
                 </span>
               </div>
-              <span className="text-xs font-mono tabular-nums text-[var(--text-muted)] truncate">
-                SL {fmtUsd(hardSlPx)} · Chandelier {fmtUsd(chandelierPx)}
+              <span className="hero-sub tabular-nums">
+                Cắt lỗ {fmtUsd(hardSlPx)} · Chốt lời đuổi {fmtUsd(chandelierPx)}
               </span>
             </>
           ) : (
             <>
-              <div className="font-semibold text-sm text-[var(--text-primary)] truncate">
-                {isCashShield ? 'Khiên tiền mặt (100% USDT)' : `Chờ tín hiệu (${activeRegime})`}
+              <div className="hero-mid">
+                {isCashShield ? 'Đang giữ tiền mặt (100% USDT)' : `Chờ tín hiệu (${regimeLabel})`}
               </div>
-              <span className="text-xs text-[var(--text-muted)] truncate">
-                {v4?.action === 'BUY'
-                  ? 'Tín hiệu V4: Sẵn sàng mở vị thế'
-                  : v4?.action === 'EXIT'
-                    ? 'Tín hiệu V4: Cần thoát vị thế'
-                    : v4?.reason ?? 'Đứng ngoài bảo toàn vốn'}
-              </span>
+              <span className="hero-sub">{positionSub}</span>
             </>
           )}
         </div>
 
-        {/* 4. Chiến lược & Sẵn sàng */}
-        <div className="card p-3 flex flex-col justify-between gap-2 min-w-0">
-          <div className="flex items-center justify-between gap-2">
-            <span className="lbl m-0">Chiến lược &amp; Sẵn sàng</span>
+        <div className="hero-cell">
+          <div className="hero-head">
+            <span className="lbl m-0">Chiến lược</span>
             <Pill tone={readiness?.liveReady ? 'ok' : rpcUp === true ? 'default' : rpcUp === false ? 'bad' : 'default'}>
-              {readiness?.liveReady ? 'LIVE READY' : rpcUp === true ? 'RPC ONLINE' : rpcUp === false ? 'RPC OFFLINE' : 'ĐANG ĐO'}
+              {readyLabel}
             </Pill>
           </div>
-          <div className="font-mono font-semibold text-sm text-[var(--text-primary)] truncate">
+          <div className="hero-mid tabular-nums">
             {activePair} · {strategyVer}
           </div>
-          <span className="text-xs font-mono tabular-nums text-[var(--text-muted)] truncate">
-            σ* {targetVolPct.toFixed(0)}% · λK {kellyFraction.toFixed(2)} · Gas ${maxGasUsd.toFixed(3)}
+          <span className="hero-sub tabular-nums">
+            Rủi ro mục tiêu {targetVolPct.toFixed(0)}% · Kelly {kellyFraction.toFixed(2)} · Phí mạng tối đa ${maxGasUsd.toFixed(3)}
           </span>
         </div>
       </div>
 
       {resetMsg !== null ? (
-        <div className="text-xs text-[var(--accent)] px-1">{resetMsg}</div>
+        <div className="hero-sub text-[var(--accent)]">{resetMsg}</div>
       ) : null}
     </section>
   );

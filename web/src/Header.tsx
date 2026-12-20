@@ -188,6 +188,7 @@ export function Header({
 
   const h = health.data;
   const modeLabel = (mode && mode.trim() !== '' ? mode : 'PAPER').toUpperCase();
+  const connected = applied && unauthorized === null;
   const modeTone: PillTone = modeLabel === 'LIVE' ? 'warn' : 'default';
   const healthTone: PillTone = health.error !== null ? 'bad' : h === null ? 'default' : h.ok ? 'ok' : 'bad';
   const isHalted = halted === true || (haltStatus !== null && haltStatus.includes('HALTED') && halted !== false);
@@ -219,9 +220,11 @@ export function Header({
               tokenOut={tokenOut}
             />
           ) : null}
-          <Pill tone={modeTone} title={`Chế độ vận hành: ${modeLabel}`}>
-            {modeLabel === 'LIVE' ? 'Tiền thật (LIVE)' : 'Thử nghiệm (PAPER)'}
-          </Pill>
+          {connected ? (
+            <Pill tone={modeTone} title={`Chế độ vận hành: ${modeLabel}`}>
+              {modeLabel === 'LIVE' ? 'Tiền thật (LIVE)' : 'Thử nghiệm (PAPER)'}
+            </Pill>
+          ) : null}
           <Pill tone={healthTone} title={healthSummary}>
             {health.error !== null ? 'API LỖI' : h === null ? 'Đang nối…' : h.ok ? 'API OK' : 'API LỖI'}
           </Pill>
@@ -372,7 +375,7 @@ export function Header({
           <span className="text-xs text-[var(--text-secondary)]">
             {unauthorized !== null
               ? unauthorized
-              : 'Mở ATH-Bot.exe → bấm "Chép API Token" rồi dán vào đây.'}
+              : 'Mở ATH-Bot.exe → bấm "Mở Dashboard" để tự đăng nhập (hoặc "Chép mã đăng nhập" rồi dán vào đây).'}
           </span>
         </div>
       ) : null}

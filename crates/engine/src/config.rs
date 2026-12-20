@@ -2,6 +2,8 @@
 //!
 //! Đối chiếu oracle TS (bản đóng băng làm mốc vi sai ở P9-5):
 //! - `argx/src/config/schema.ts` — `MODE` là enum `DRY_RUN|PAPER|LIVE`, mặc định `DRY_RUN`, giá trị khác ⇒ reject.
+//!   **Khác TS có chủ ý** (spec `.zcode/rotation-spec.md` §5.3): thiếu/rỗng `MODE` ⇒ `PAPER` (không phải
+//!   `DRY_RUN`), và `LIVE` chỉ được xác nhận khi `LIVE_CONFIRM=CONFIRM_LIVE`. Giá trị tường minh vẫn được tôn trọng.
 //! - `argx/src/dashboard/gate.ts` — 3 luật cứng của dashboard: (1) chỉ bind loopback,
 //!   (2) token bắt buộc, (3) token chỉ nhận từ header `Authorization: Bearer`.
 //!
@@ -55,7 +57,15 @@ pub enum ConfigError {
     InvalidKillSwitch(String),
 }
 
-/// `MODE` (§134) — mirror `MODE = z.enum(['DRY_RUN','PAPER','LIVE']).default('DRY_RUN')`.
+/// Khoá biến môi trường xác nhận LIVE rõ ràng (spec §5.3): LIVE chỉ có hiệu lực khi giá trị đúng
+/// [`LIVE_CONFIRM_VALUE`] — thiếu/khoá khác ⇒ chưa xác nhận.
+pub const LIVE_CONFIRM_ENV: &str = "LIVE_CONFIRM";
+/// Giá trị duy nhất được coi là xác nhận LIVE.
+pub const LIVE_CONFIRM_VALUE: &str = "CONFIRM_LIVE";
+
+/// `MODE` (§134) — mirror `MODE = z.enum(['DRY_RUN','PAPER','LIVE'])`, nhưng **mặc định `PAPER`**
+/// (spec §5.3: "Giữ cứng mặc định `MODE=PAPER` khi khởi động nếu không có biến môi trường xác nhận
+/// Live rõ ràng" — khác oracle TS ở đúng điểm này, có chủ ý).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     DryRun,
@@ -64,11 +74,11 @@ pub enum Mode {
 }
 
 impl Mode {
-    /// Đọc `MODE`; thiếu/rỗng ⇒ `DRY_RUN` (mặc định an toàn, giống oracle); giá trị lạ ⇒ lỗi.
+    /// Đọc `MODE`; thiếu/rỗng ⇒ `PAPER` (không bao giờ mặc định sang LIVE hay DRY_RUN); giá trị lạ ⇒ lỗi.
     pub fn parse(raw: Option<&str>) -> Result<Self, ConfigError> {
         match raw.map(str::trim).filter(|s| !s.is_empty()) {
-            None | Some("DRY_RUN") => Ok(Mode::DryRun),
-            Some("PAPER") => Ok(Mode::Paper),
+            None | Some("PAPER") => Ok(Mode::Paper),
+            Some("DRY_RUN") => Ok(Mode::DryRun),
             Some("LIVE") => Ok(Mode::Live),
             Some(other) => Err(ConfigError::UnknownMode(other.to_string())),
         }
@@ -222,6 +232,14 @@ pub struct RuntimeConfig {
     pub kill_switch: bool,
     /// Mạng blockchain hoạt động (Arbitrum hoặc Solana — R4).
     pub network: Network,
+}
+
+/// `MODE=LIVE` chỉ là TỰ ĐỀ NGHỊ; LIVE được **xác nhận** duy nhất khi `LIVE_CONFIRM` đúng bằng
+/// [`LIVE_CONFIRM_VALUE`] (khoá thiếu/rỗng/lệch chữ ⇒ chưa xác nhận — fail-closed, spec §5.3).
+pub fn live_confirmed(env: &BTreeMap<String, String>) -> bool {
+    env.get(LIVE_CONFIRM_ENV)
+        .map(|v| v.trim() == LIVE_CONFIRM_VALUE)
+        .unwrap_or(false)
 }
 
 /// Tách `key=value` từ nội dung `.env`.
@@ -467,13 +485,32 @@ mod tests {
             .is_empty());
     }
 
+    /// Spec §5.3: thiếu/rỗng `MODE` ⇒ `PAPER` (KHÔNG phải `DRY_RUN` như oracle, và không bao giờ là LIVE);
+    /// giá trị tường minh vẫn được tôn trọng; giá trị lạ ⇒ từ chối.
     #[test]
-    fn mode_mac_dinh_dry_run_va_gia_tri_la_bi_tu_choi() {
+    fn mode_mac_dinh_paper_va_gia_tri_la_bi_tu_choi() {
         let thieu_mode = env_hop_le().replace("MODE=PAPER", "");
-        assert_eq!(load_from_env_text(&thieu_mode).unwrap().mode, Mode::DryRun);
+        assert_eq!(
+            load_from_env_text(&thieu_mode).unwrap().mode,
+            Mode::Paper,
+            "thiếu MODE ⇒ PAPER"
+        );
+        let mode_trong = env_hop_le().replace("MODE=PAPER", "MODE=   ");
+        assert_eq!(
+            load_from_env_text(&mode_trong).unwrap().mode,
+            Mode::Paper,
+            "MODE rỗng ⇒ PAPER"
+        );
         assert_eq!(
             load_from_env_text(&env_hop_le().replace("MODE=PAPER", "MODE=paper")).unwrap_err(),
             ConfigError::UnknownMode("paper".to_string())
+        );
+        assert_eq!(
+            load_from_env_text(&env_hop_le().replace("MODE=PAPER", "MODE=DRY_RUN"))
+                .unwrap()
+                .mode,
+            Mode::DryRun,
+            "MODE=DRY_RUN tường minh vẫn được tôn trọng"
         );
         assert_eq!(
             load_from_env_text(&env_hop_le().replace("MODE=PAPER", "MODE=LIVE"))
@@ -482,6 +519,30 @@ mod tests {
             Mode::Live
         );
         assert_eq!(Mode::DryRun.as_str(), "DRY_RUN");
+        assert_eq!(Mode::Paper.as_str(), "PAPER");
+        assert_eq!(Mode::Live.as_str(), "LIVE");
+    }
+
+    /// Spec §5.3: LIVE chỉ được XÁC NHẬN khi `LIVE_CONFIRM` đúng bằng `CONFIRM_LIVE`.
+    #[test]
+    fn live_chi_xac_nhan_khi_live_confirm_dung_chuoi() {
+        let map = |text: &str| parse_env(text);
+        assert!(
+            !live_confirmed(&map("")),
+            "thiếu LIVE_CONFIRM ⇒ chưa xác nhận LIVE"
+        );
+        for bad in [
+            "LIVE_CONFIRM=",
+            "LIVE_CONFIRM=yes",
+            "LIVE_CONFIRM=confirm_live",
+            "LIVE_CONFIRM=CONFIRM_LIVEX",
+            "EXECUTION_MODE=LIVE",
+            "MODE=LIVE",
+        ] {
+            assert!(!live_confirmed(&map(bad)), "{bad:?} không được coi là xác nhận LIVE");
+        }
+        assert!(live_confirmed(&map("LIVE_CONFIRM=CONFIRM_LIVE")));
+        assert!(live_confirmed(&map("LIVE_CONFIRM=  CONFIRM_LIVE  ")));
     }
 
     /// L12/§170: `KILL_SWITCH` là LUẬT CỨNG — thiếu khoá ⇒ `false` (chạy), `true`/`false` ⇒ đọc được,
@@ -529,12 +590,16 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires legacy argx/.env fixture (not present in V5 workspace)"]
     fn doc_duoc_env_that_cua_oracle() {
         // Đọc THẬT `argx/.env` (CHỈ ĐỌC) — parser phải nuốt được file thật, kể cả CRLF + comment cuối dòng.
         // Test này KHÔNG khoá giá trị (token/port có thể đổi) mà khoá BẤT BIẾN: cấu trúc đúng + nhất quán
         // với luật fail-closed. P9-0 đã phát hiện `DASHBOARD_AUTH_TOKEN` đang TRỐNG (xem notes_P9-0.md §8).
-        let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../argx/.env"))
-            .expect("argx/.env phải đọc được (chỉ đọc)");
+        // V5 workspace không còn thư mục legacy argx/; bỏ qua khi fixture vắng mặt.
+        let Ok(text) = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../argx/.env")) else {
+            eprintln!("skip doc_duoc_env_that_cua_oracle: legacy argx/.env fixture not present");
+            return;
+        };
         let map = parse_env(&text);
         assert_eq!(
             map.get("DASHBOARD_HOST").map(String::as_str),

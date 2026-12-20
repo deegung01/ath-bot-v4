@@ -8,24 +8,29 @@ import {
   fetchFleetInstances,
   fetchRuntimeConfig,
   fetchServiceInfo,
+  fetchV4PortfolioPresets,
   getApiBase,
   isAbort,
   setApiBase,
   toFailure,
   updateRuntimeConfig
 } from '../api';
+import { classifySector, mapBasketToNetwork } from '../basket';
 import {
   isSupportedPair,
-  SUPPORTED_TRADING_PAIRS,
   type SupportedTradingPair
 } from '../components/MarketScannerBar';
+import { pairsForNetwork } from '../pairMeta';
+import { BasketAdvisorBanner, SectorTag } from '../components/BasketAdvisor';
 import { Btn, Pill } from '../components/ui';
+import { useBasketAdvisor } from '../useBasketAdvisor';
 import type { Poll } from '../poll';
 import type {
   ConfigSummaryPayload,
   ExecutionReadinessPayload,
   FleetPayload,
   LicenseStatusPayload,
+  PortfolioPreset,
   RuntimeConfigPatch,
   ServiceInfoPayload
 } from '../types';
@@ -35,23 +40,27 @@ export interface ServiceCenterViewProps {
   readonly license: Poll<LicenseStatusPayload>;
   readonly onRefreshAll: () => void;
   readonly onBack: () => void;
+  /** Chế độ Đơn giản: ẩn các khối Cloud/Fleet/Hướng dẫn kỹ thuật. */
+  readonly lite?: boolean;
+  readonly network?: string | null;
 }
 
 const SUPABASE_SQL_SNIPPET = `CREATE TABLE IF NOT EXISTS public.pair_states (network TEXT NOT NULL, pair TEXT NOT NULL, state_json JSONB NOT NULL, updated_ms BIGINT NOT NULL, PRIMARY KEY (network, pair));
 CREATE TABLE IF NOT EXISTS public.orders (id TEXT PRIMARY KEY, client_order_id TEXT UNIQUE NOT NULL, network TEXT NOT NULL, pair TEXT NOT NULL, side TEXT NOT NULL, status TEXT NOT NULL, amount_in TEXT NOT NULL, min_amount_out TEXT NOT NULL, amount_out TEXT, tx_hash TEXT, fee_tier INTEGER, nonce BIGINT, last_valid_block_height BIGINT, error_code TEXT, error_message TEXT, created_ms BIGINT NOT NULL, updated_ms BIGINT NOT NULL);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_active_per_pair ON public.orders (network, pair) WHERE status IN ('CREATED','QUOTED','APPROVED','SIGNED','BROADCAST','CONFIRMING','UNKNOWN');
 CREATE TABLE IF NOT EXISTS public.runtime_config (key TEXT PRIMARY KEY, value_json JSONB NOT NULL, updated_ms BIGINT NOT NULL);
-CREATE TABLE IF NOT EXISTS public.wfo_runs (job_id TEXT PRIMARY KEY, pair TEXT NOT NULL, status TEXT NOT NULL, params_json JSONB NOT NULL, result_json JSONB, error TEXT, created_ms BIGINT NOT NULL, updated_ms BIGINT NOT NULL);
 CREATE TABLE IF NOT EXISTS public.trades (trade_id TEXT PRIMARY KEY, cycle_id TEXT, intent_id TEXT, tx_hash TEXT, side TEXT NOT NULL, at_ms BIGINT NOT NULL, amount_in TEXT, amount_out TEXT, amount_in_symbol TEXT, amount_out_symbol TEXT, fill_price_usd DOUBLE PRECISION, value_usd DOUBLE PRECISION, pool_fee_bps DOUBLE PRECISION, gas_usd DOUBLE PRECISION, realized_pnl_usd DOUBLE PRECISION, mode TEXT NOT NULL, note TEXT);
 CREATE TABLE IF NOT EXISTS public.bot_events (id BIGSERIAL PRIMARY KEY, at_ms BIGINT NOT NULL, event TEXT NOT NULL, payload JSONB NOT NULL DEFAULT '{}'::jsonb);
 CREATE TABLE IF NOT EXISTS public.bot_instances (instance_id TEXT PRIMARY KEY, license_key TEXT, name TEXT NOT NULL, deployment_mode TEXT NOT NULL, network TEXT NOT NULL, execution_mode TEXT NOT NULL DEFAULT 'PAPER', last_heartbeat_ms BIGINT, status TEXT NOT NULL DEFAULT 'IDLE', created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
-ALTER TABLE public.pair_states ENABLE ROW LEVEL SECURITY; ALTER TABLE public.orders ENABLE ROW LEVEL SECURITY; ALTER TABLE public.runtime_config ENABLE ROW LEVEL SECURITY; ALTER TABLE public.wfo_runs ENABLE ROW LEVEL SECURITY; ALTER TABLE public.trades ENABLE ROW LEVEL SECURITY; ALTER TABLE public.bot_events ENABLE ROW LEVEL SECURITY; ALTER TABLE public.bot_instances ENABLE ROW LEVEL SECURITY;`;
+ALTER TABLE public.pair_states ENABLE ROW LEVEL SECURITY; ALTER TABLE public.orders ENABLE ROW LEVEL SECURITY; ALTER TABLE public.runtime_config ENABLE ROW LEVEL SECURITY; ALTER TABLE public.trades ENABLE ROW LEVEL SECURITY; ALTER TABLE public.bot_events ENABLE ROW LEVEL SECURITY; ALTER TABLE public.bot_instances ENABLE ROW LEVEL SECURITY;`;
 
 export function ServiceCenterView({
   token,
   license,
   onRefreshAll,
-  onBack
+  onBack,
+  lite = false,
+  network = null
 }: ServiceCenterViewProps): ReactNode {
   const [endpointDraft, setEndpointDraft] = useState<string>(() => getApiBase());
   const [endpointMsg, setEndpointMsg] = useState<string | null>(null);
@@ -63,9 +72,7 @@ export function ServiceCenterView({
   const [configError, setConfigError] = useState<string | null>(null);
   const [hotSaving, setHotSaving] = useState(false);
   const [hotMsg, setHotMsg] = useState<string | null>(null);
-  const [hotStrategyVer, setHotStrategyVer] = useState<'V4' | 'V3' | 'V2'>('V4');
   const [hotPair, setHotPair] = useState<SupportedTradingPair>('CBBTC-USDT');
-  const [hotProfile, setHotProfile] = useState<'HYBRID' | 'TREND_ONLY' | 'RANGE_MR' | 'GRID'>('HYBRID');
   const [hotCapMode, setHotCapMode] = useState<'AUTO' | 'MANUAL'>('AUTO');
   const [hotTargetVol, setHotTargetVol] = useState<number>(18);
   const [hotTargetVolDraft, setHotTargetVolDraft] = useState<string>('18');
@@ -88,6 +95,8 @@ export function ServiceCenterView({
   const [fleetLoading, setFleetLoading] = useState(false);
   const [diagLoading, setDiagLoading] = useState(false);
   const [diagMsg, setDiagMsg] = useState<string | null>(null);
+  /** Rổ khuyến nghị của Pair Selection Advisor (GET /api/v4/portfolio/presets) — chỉ để map về cặp của mạng. */
+  const [recommended, setRecommended] = useState<{ token: string; preset: PortfolioPreset | null } | null>(null);
 
   const copySnippet = async (id: string, text: string): Promise<void> => {
     try {
@@ -176,19 +185,8 @@ export function ServiceCenterView({
   };
 
   const syncHotDraftFromSummary = (data: ConfigSummaryPayload): void => {
-    if (data.strategyVersion === 'V4' || data.strategyVersion === 'V3' || data.strategyVersion === 'V2') {
-      setHotStrategyVer(data.strategyVersion);
-    }
     if (typeof data.tradingPair === 'string' && isSupportedPair(data.tradingPair)) {
       setHotPair(data.tradingPair);
-    }
-    if (
-      data.strategyProfile === 'HYBRID' ||
-      data.strategyProfile === 'TREND_ONLY' ||
-      data.strategyProfile === 'RANGE_MR' ||
-      data.strategyProfile === 'GRID'
-    ) {
-      setHotProfile(data.strategyProfile);
     }
     if (data.capitalMode === 'AUTO' || data.capitalMode === 'MANUAL') {
       setHotCapMode(data.capitalMode);
@@ -263,9 +261,7 @@ export function ServiceCenterView({
     const nextTrailDistBps = commitTrailDistBps(hotTrailDistBpsDraft);
     const nextMaxGas = commitMaxGas(hotMaxGasDraft);
     const patch: RuntimeConfigPatch = {
-      strategyVersion: hotStrategyVer,
       tradingPair: hotPair,
-      strategyProfile: hotProfile,
       capitalMode: hotCapMode,
       targetVolPct: nextTargetVol,
       kellyFraction: nextKelly,
@@ -280,7 +276,7 @@ export function ServiceCenterView({
       const updated = await updateRuntimeConfig(token, patch, controller.signal);
       setConfigSummary(updated);
       syncHotDraftFromSummary(updated);
-      setHotMsg('Đã áp dụng & lưu cấu hình nóng V4 vào SQLite runtime_config (hiệu lực ngay).');
+      setHotMsg('Đã áp dụng & lưu cấu hình — hiệu lực ngay.');
       onRefreshAll();
     } catch (e) {
       setHotMsg(`Lỗi lưu cấu hình nóng: ${describeFailure(toFailure(e))}`);
@@ -304,6 +300,23 @@ export function ServiceCenterView({
 
   useEffect(() => {
     if (token !== '') loadFleet();
+  }, [token, endpointDraft]);
+
+  // Rổ khuyến nghị cho nút "Áp dụng rổ khuyến nghị". Server cũ (404) hay lỗi mạng ⇒ không có nút,
+  // mọi khối khác của trang vẫn chạy như cũ.
+  useEffect(() => {
+    if (token === '') return undefined;
+    const ac = new AbortController();
+    fetchV4PortfolioPresets(token, ac.signal)
+      .then((data): void => {
+        const preset =
+          data.presets.find((p) => p.id === data.default) ?? data.presets.find((p) => p.recommended) ?? null;
+        setRecommended({ token, preset });
+      })
+      .catch((e: unknown): void => {
+        if (isAbort(e)) return;
+      });
+    return () => ac.abort();
   }, [token, endpointDraft]);
 
   useEffect(() => {
@@ -363,6 +376,35 @@ export function ServiceCenterView({
 
   const lic = license.data;
   const activeTier = lic?.planTier ?? 'FULL';
+  const isSolana = String(network ?? configSummary?.network ?? '').toLowerCase().includes('solana');
+  const pairOptions = pairsForNetwork(configSummary?.network ?? network ?? '');
+
+  // Pair Selection Advisor cho cặp đang chọn (POST /evaluate-basket, debounce 300 ms trong hook).
+  const advisor = useBasketAdvisor(token, [hotPair]);
+  const recommendedPreset = recommended !== null && recommended.token === token ? recommended.preset : null;
+  const basketMapping =
+    recommendedPreset !== null ? mapBasketToNetwork(recommendedPreset.pairs, pairOptions.map((m) => m.pair)) : null;
+  const basketMainPair = basketMapping !== null ? (basketMapping.supported[0] ?? null) : null;
+  const basketNamesOnNetwork =
+    basketMapping !== null
+      ? basketMapping.supported
+          .map((m) => pairOptions.find((o) => o.pair === m.pair)?.ticker ?? m.pair)
+          .join(', ')
+      : '';
+  const advisorNote =
+    basketMapping !== null && recommendedPreset !== null
+      ? `Rổ khuyến nghị “${recommendedPreset.name}” trên mạng hiện tại có ${basketMapping.supported.length}/${recommendedPreset.pairs.length} mã giao dịch được${
+          basketNamesOnNetwork === '' ? '' : ` (${basketNamesOnNetwork})`
+        }. Live config lưu MỘT cặp chính — nút dưới chọn mã đầu của rổ, không tự lưu.`
+      : 'Live config lưu MỘT cặp chính; rổ đa mã (Crypto + Tech) dùng cho backtest xoay vòng ở màn Kiểm thử lịch sử.';
+  const applyRecommendedBasket = (): void => {
+    if (basketMainPair === null || !isSupportedPair(basketMainPair.pair)) return;
+    // Chỉ đổi bản nháp cặp chính (như bấm vào một cặp) — KHÔNG tự lưu; vẫn phải bấm “Áp dụng ngay”.
+    setHotPair(basketMainPair.pair);
+    setHotMsg(
+      `Đã chọn ${basketMainPair.pair} làm cặp chính (mã đầu của rổ khuyến nghị có trên mạng này) — bấm “Áp dụng ngay” để lưu.`
+    );
+  };
   const currentBase = getApiBase();
   const healthTarget = `${currentBase === '' ? 'https://<ten-service>.onrender.com' : currentBase}/health`;
   const renderEnvSnippet = [
@@ -379,12 +421,267 @@ export function ServiceCenterView({
     'CORS_ALLOWED_ORIGIN=*'
   ].join('\n');
 
+  const strategyInfo = (
+    <div className="svc-field">
+      <span className="svc-field-label">Chiến lược</span>
+      <div className="input svc-readonly">Chiến lược cố định: ATH V4 · Xoay vòng 1D (Crypto + Tech)</div>
+    </div>
+  );
+
+  const targetVolField = (
+    <label className="svc-field">
+      <span className="svc-field-label">Biến động mục tiêu σ* (%)</span>
+      <input
+        className="input font-mono"
+        type="number"
+        min={5}
+        max={50}
+        step={1}
+        value={hotTargetVolDraft}
+        onChange={(e) => setHotTargetVolDraft(e.target.value)}
+        onBlur={(e) => commitTargetVol(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') commitTargetVol(e.currentTarget.value);
+        }}
+      />
+    </label>
+  );
+
+  const kellyField = (
+    <label className="svc-field">
+      <span className="svc-field-label">Hệ số Kelly (λK)</span>
+      <input
+        className="input font-mono"
+        type="number"
+        min={0.05}
+        max={1.0}
+        step={0.05}
+        value={hotKellyDraft}
+        onChange={(e) => setHotKellyDraft(e.target.value)}
+        onBlur={(e) => commitKelly(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') commitKelly(e.currentTarget.value);
+        }}
+      />
+    </label>
+  );
+
+  const jitoField = isSolana ? (
+    <label className="svc-field">
+      <span className="svc-field-label">Solana Jito Bundle</span>
+      <select
+        className="input"
+        value={hotJito ? 'true' : 'false'}
+        onChange={(e) => setHotJito(e.target.value === 'true')}
+      >
+        <option value="false">TẮT (Standard RPC)</option>
+        <option value="true">BẬT (Jito MEV Tip)</option>
+      </select>
+    </label>
+  ) : null;
+
+  const capModeField = (
+    <label className="svc-field">
+      <span className="svc-field-label">Quản lý vốn</span>
+      <select
+        className="input"
+        value={hotCapMode}
+        onChange={(e) => setHotCapMode(e.target.value as 'AUTO' | 'MANUAL')}
+      >
+        <option value="AUTO">Tự động theo rủi ro</option>
+        <option value="MANUAL">Tự chọn tỷ lệ</option>
+      </select>
+    </label>
+  );
+
+  const sizeField = (
+    <label className="svc-field">
+      <span className="svc-field-label">
+        {hotCapMode === 'MANUAL' ? 'Cỡ lệnh (%) (5–95)' : 'Cỡ lệnh hiện tại'}
+      </span>
+      {hotCapMode === 'MANUAL' ? (
+        <input
+          className="input"
+          type="number"
+          min={5}
+          max={95}
+          value={hotSizePctDraft}
+          onChange={(e) => setHotSizePctDraft(e.target.value)}
+          onBlur={(e) => commitSizePct(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') commitSizePct(e.currentTarget.value);
+          }}
+        />
+      ) : (
+        <div className="input svc-readonly">
+          {configSummary?.effectiveOrderSizePct !== undefined
+            ? `AUTO (${configSummary.effectiveOrderSizePct.toFixed(0)}%)`
+            : 'AUTO'}
+        </div>
+      )}
+    </label>
+  );
+
+  const pairPickerBlock = (
+    <div className="svc-pairs">
+      <span className="svc-field-label">Cặp giao dịch chính</span>
+      <BasketAdvisorBanner
+        advisor={advisor}
+        onApplyRecommended={basketMainPair === null ? null : applyRecommendedBasket}
+        note={advisorNote}
+      />
+      <div className="pair-option-grid" role="group" aria-label="Chọn cặp giao dịch chính">
+        {pairOptions.map((m) => {
+          const selected = hotPair === m.pair;
+          return (
+            <button
+              key={m.pair}
+              type="button"
+              onClick={() => {
+                if (isSupportedPair(m.pair)) setHotPair(m.pair);
+              }}
+              className={`pair-option${selected ? ' selected' : ''}`}
+              aria-pressed={selected}
+            >
+              <span className="pair-option-dot" style={{ background: m.color }} />
+              <span className="pair-option-body">
+                <strong>
+                  {m.ticker} <SectorTag sector={classifySector(m.pair)} />
+                </strong>
+                <span>{m.name}</span>
+              </span>
+              {selected ? <span className="pair-option-check">✓</span> : null}
+            </button>
+          );
+        })}
+      </div>
+      <span className="svc-hint">Bấm “Áp dụng ngay” để lưu cặp và cấu hình.</span>
+    </div>
+  );
+
+  const riskFields = (
+    <>
+      <label className="svc-field">
+        <span className="svc-field-label">Hard SL (bps)</span>
+        <input
+          className="input"
+          type="number"
+          min={100}
+          max={1500}
+          value={hotSlBpsDraft}
+          onChange={(e) => setHotSlBpsDraft(e.target.value)}
+          onBlur={(e) => commitSlBps(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') commitSlBps(e.currentTarget.value);
+          }}
+        />
+      </label>
+      <label className="svc-field">
+        <span className="svc-field-label">Trail Activate (bps)</span>
+        <input
+          className="input"
+          type="number"
+          min={100}
+          max={2000}
+          value={hotTrailActBpsDraft}
+          onChange={(e) => setHotTrailActBpsDraft(e.target.value)}
+          onBlur={(e) => commitTrailActBps(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') commitTrailActBps(e.currentTarget.value);
+          }}
+        />
+      </label>
+      <label className="svc-field">
+        <span className="svc-field-label">Trail Distance (bps)</span>
+        <input
+          className="input"
+          type="number"
+          min={100}
+          max={1500}
+          value={hotTrailDistBpsDraft}
+          onChange={(e) => setHotTrailDistBpsDraft(e.target.value)}
+          onBlur={(e) => commitTrailDistBps(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') commitTrailDistBps(e.currentTarget.value);
+          }}
+        />
+      </label>
+      <label className="svc-field">
+        <span className="svc-field-label">Max Gas (USD)</span>
+        <input
+          className="input"
+          type="number"
+          step="0.005"
+          min={0.005}
+          max={1.0}
+          value={hotMaxGasDraft}
+          onChange={(e) => setHotMaxGasDraft(e.target.value)}
+          onBlur={(e) => commitMaxGas(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') commitMaxGas(e.currentTarget.value);
+          }}
+        />
+      </label>
+    </>
+  );
+
+  const techLine = configSummary ? (
+    <div className="svc-techline">
+      Slippage trần: {configSummary.maxSlippageBps} bps · Circuit Breaker: Khoá {configSummary.circuitBreakerLockH}h sau{' '}
+      {configSummary.circuitBreakerSlStreak} SL · DB {configSummary.supabaseEnabled ? 'BẬT' : 'TẮT'} · TG{' '}
+      {configSummary.telegramEnabled ? 'BẬT' : 'TẮT'}
+    </div>
+  ) : null;
+
+  const riskSummary = `Hard SL: -${(hotSlBps / 100).toFixed(2)}% · Chandelier Adaptive · Max Gas: $${hotMaxGas.toFixed(3)}`;
+
+  const readinessPill = (
+    <Pill tone={readiness ? (readiness.liveReady ? 'ok' : 'warn') : 'default'}>
+      {readiness ? (readiness.liveReady ? 'SẴN SÀNG LIVE' : `${readiness.mode} · CHƯA MỞ LIVE`) : 'CHƯA KIỂM TRA'}
+    </Pill>
+  );
+
+  const readinessBody = readiness ? (
+    <>
+      <div className="svc-readiness-grid">
+        {[
+          { k: 'RPC Online', ok: readiness.rpcOnline },
+          { k: 'Allowlist', ok: readiness.allowlistLoaded },
+          { k: 'Địa chỉ Ví', ok: readiness.walletConfigured },
+          { k: 'Private Key', ok: readiness.privateKeyPresent },
+          { k: 'LIVE_CONFIRM', ok: readiness.liveConfirmOk },
+          { k: 'Kill Switch mở', ok: !readiness.killSwitchHalted }
+        ].map((item) => (
+          <div key={item.k} className="svc-check">
+            <span className="svc-check-k">{item.k}</span>
+            <Pill tone={item.ok ? 'ok' : 'bad'}>{item.ok ? 'OK' : 'CHƯA'}</Pill>
+          </div>
+        ))}
+      </div>
+      {readiness.blockers.length > 0 ? (
+        <div className="svc-techline">Điểm chặn LIVE: {readiness.blockers.join(' · ')}</div>
+      ) : null}
+    </>
+  ) : (
+    <div className="svc-hint">
+      {token === ''
+        ? 'Nhập API Token để kiểm tra 6 chốt an toàn trước khi bật LIVE.'
+        : 'Đang đọc /api/execution/readiness…'}
+    </div>
+  );
+
+  const readinessBtn = (
+    <Btn kind="normal" small disabled={readinessLoading || token === ''} onClick={loadReadiness}>
+      {readinessLoading ? 'Đang kiểm tra…' : 'Kiểm tra lại'}
+    </Btn>
+  );
+
   return (
     <div className="flex flex-col gap-4 min-w-0">
       <div className="flex items-center justify-between gap-2 flex-wrap">
         <div className="flex items-center gap-3 flex-wrap">
           <h2 className="appendix-title m-0 p-0 border-0">
-            Cài đặt Bot &amp; Kết nối Cloud
+            {lite ? 'Cài đặt & An toàn' : 'Cài đặt Bot & Kết nối Cloud'}
           </h2>
           <Pill tone="ok">
             {activeTier} · {lic?.deploymentMode ?? serviceInfo?.deploymentMode ?? 'LOCAL'}
@@ -396,6 +693,7 @@ export function ServiceCenterView({
       </div>
 
       {/* Hàng 1: Kết nối Hybrid (Local <-> Cloud) */}
+      {lite ? null : (
       <section className="card flex flex-col gap-3 min-w-0" aria-label="Chuyển đổi Local và Cloud">
         <div className="flex items-center justify-between gap-2 flex-wrap">
           <h3 className="lbl m-0">Kết nối (Local Desktop ↔ Cloud Render)</h3>
@@ -436,21 +734,22 @@ export function ServiceCenterView({
         </div>
         {endpointMsg && <div className="text-xs text-[var(--accent)]">{endpointMsg}</div>}
       </section>
+      )}
 
       {/* Hàng 2: Cấu hình Bot hợp nhất (Xem & Áp dụng ngay) */}
-      <section className="card flex flex-col gap-3 min-w-0" aria-label="Cấu hình bot">
-        <div className="flex items-center justify-between gap-2 flex-wrap">
-          <div className="flex items-center gap-2 flex-wrap">
-            <h3 className="lbl m-0">Cấu hình Bot (Áp dụng ngay)</h3>
+      <section className="card svc-config flex flex-col gap-3 min-w-0" aria-label="Cấu hình bot">
+        <div className="svc-config-head">
+          <div className="svc-config-title">
+            <h3 className="svc-h3">Cấu hình Bot</h3>
             <Pill tone={configSummary ? 'ok' : token === '' ? 'warn' : 'bad'}>
               {configSummary
-                ? `${configSummary.network.toUpperCase()} · ${configSummary.mode} · ${configSummary.tradingPair ?? hotPair} · ${configSummary.strategyProfile ?? hotProfile}`
+                ? `${configSummary.network.toUpperCase()} · ${configSummary.mode} · ${configSummary.tradingPair ?? hotPair} · Xoay vòng 1D`
                 : token === ''
                   ? 'CHƯA NẠP TOKEN'
                   : 'CHƯA ĐỌC ĐƯỢC'}
             </Pill>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="svc-config-actions">
             <Btn kind="normal" small disabled={configLoading || token === ''} onClick={loadConfigSummary}>
               {configLoading ? 'Đang đọc…' : 'Đọc lại'}
             </Btn>
@@ -469,209 +768,68 @@ export function ServiceCenterView({
           <p className="msg err m-0">Không đọc được /api/config/summary: {configError}</p>
         )}
 
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
-          <label className="flex flex-col gap-1">
-            <span className="text-[var(--text-secondary)]">Phiên bản chiến lược</span>
-            <select
-              className="input"
-              value={hotStrategyVer}
-              onChange={(e) => setHotStrategyVer(e.target.value as 'V4' | 'V3' | 'V2')}
-            >
-              <option value="V4">V4 (Bayesian + Kelly)</option>
-              <option value="V3">V3 (3-Armor Legacy)</option>
-              <option value="V2">V2 (Legacy)</option>
-            </select>
-          </label>
-          <label className="flex flex-col gap-1">
-            <span className="text-[var(--text-secondary)]">Target Vol σ* (%)</span>
-            <input
-              className="input font-mono"
-              type="number"
-              min={5}
-              max={50}
-              step={1}
-              value={hotTargetVolDraft}
-              onChange={(e) => setHotTargetVolDraft(e.target.value)}
-              onBlur={(e) => commitTargetVol(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') commitTargetVol(e.currentTarget.value);
-              }}
-            />
-          </label>
-          <label className="flex flex-col gap-1">
-            <span className="text-[var(--text-secondary)]">Kelly Fraction λK</span>
-            <input
-              className="input font-mono"
-              type="number"
-              min={0.05}
-              max={1.0}
-              step={0.05}
-              value={hotKellyDraft}
-              onChange={(e) => setHotKellyDraft(e.target.value)}
-              onBlur={(e) => commitKelly(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') commitKelly(e.currentTarget.value);
-              }}
-            />
-          </label>
-          <label className="flex flex-col gap-1">
-            <span className="text-[var(--text-secondary)]">Solana Jito Bundle</span>
-            <select
-              className="input"
-              value={hotJito ? 'true' : 'false'}
-              onChange={(e) => setHotJito(e.target.value === 'true')}
-            >
-              <option value="false">TẮT (Standard RPC)</option>
-              <option value="true">BẬT (Jito MEV Tip)</option>
-            </select>
-          </label>
-          <label className="flex flex-col gap-1">
-            <span className="text-[var(--text-secondary)]">Cặp giao dịch</span>
-            <select
-              className="input"
-              value={hotPair}
-              onChange={(e) => {
-                if (isSupportedPair(e.target.value)) {
-                  setHotPair(e.target.value);
-                }
-              }}
-            >
-              {SUPPORTED_TRADING_PAIRS.map((p) => (
-                <option key={p} value={p}>
-                  {p}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label className="flex flex-col gap-1">
-            <span className="text-[var(--text-secondary)]">Profile</span>
-            <select
-              className="input"
-              value={hotProfile}
-              onChange={(e) => setHotProfile(e.target.value as 'HYBRID' | 'TREND_ONLY' | 'RANGE_MR' | 'GRID')}
-            >
-              <option value="HYBRID">HYBRID (Trend + MR)</option>
-              <option value="TREND_ONLY">TREND_ONLY (An toàn)</option>
-              <option value="RANGE_MR">RANGE_MR (Mean Rev)</option>
-              <option value="GRID">GRID (Lưới Sideway)</option>
-            </select>
-          </label>
-          <label className="flex flex-col gap-1">
-            <span className="text-[var(--text-secondary)]">Quản lý vốn</span>
-            <select
-              className="input"
-              value={hotCapMode}
-              onChange={(e) => setHotCapMode(e.target.value as 'AUTO' | 'MANUAL')}
-            >
-              <option value="AUTO">AUTO (Vol-Target + Kelly)</option>
-              <option value="MANUAL">MANUAL</option>
-            </select>
-          </label>
-          <label className="flex flex-col gap-1">
-            <span className="text-[var(--text-secondary)]">
-              {hotCapMode === 'MANUAL' ? 'Cỡ lệnh (%) (5–95)' : 'Cỡ lệnh hiện tại'}
-            </span>
-            {hotCapMode === 'MANUAL' ? (
-              <input
-                className="input"
-                type="number"
-                min={5}
-                max={95}
-                value={hotSizePctDraft}
-                onChange={(e) => setHotSizePctDraft(e.target.value)}
-                onBlur={(e) => commitSizePct(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') commitSizePct(e.currentTarget.value);
-                }}
-              />
-            ) : (
-              <div className="input flex items-center text-[var(--text-primary)] font-mono">
-                {configSummary?.effectiveOrderSizePct !== undefined
-                  ? `AUTO (${configSummary.effectiveOrderSizePct.toFixed(0)}%)`
-                  : 'AUTO (V4 Dynamic)'}
-              </div>
-            )}
-          </label>
-        </div>
-
-        <details className="rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-2.5 text-xs">
-          <summary className="cursor-pointer font-semibold text-[var(--text-secondary)] select-none">
-            Thông số rủi ro nâng cao (Hard SL: -{(hotSlBps / 100).toFixed(2)}% · {hotStrategyVer === 'V4' ? 'Chandelier Adaptive' : `Trail: +${(hotTrailActBps / 100).toFixed(2)}%/-${(hotTrailDistBps / 100).toFixed(2)}%`} · Max Gas: ${hotMaxGas.toFixed(3)})
-          </summary>
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 mt-3">
-            <label className="flex flex-col gap-1">
-              <span className="text-[var(--text-secondary)]">Hard SL (bps)</span>
-              <input
-                className="input"
-                type="number"
-                min={100}
-                max={1500}
-                value={hotSlBpsDraft}
-                onChange={(e) => setHotSlBpsDraft(e.target.value)}
-                onBlur={(e) => commitSlBps(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') commitSlBps(e.currentTarget.value);
-                }}
-              />
-            </label>
-            <label className="flex flex-col gap-1">
-              <span className="text-[var(--text-secondary)]">Trail Activate (bps)</span>
-              <input
-                className="input"
-                type="number"
-                min={100}
-                max={2000}
-                value={hotTrailActBpsDraft}
-                onChange={(e) => setHotTrailActBpsDraft(e.target.value)}
-                onBlur={(e) => commitTrailActBps(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') commitTrailActBps(e.currentTarget.value);
-                }}
-              />
-            </label>
-            <label className="flex flex-col gap-1">
-              <span className="text-[var(--text-secondary)]">Trail Distance (bps)</span>
-              <input
-                className="input"
-                type="number"
-                min={100}
-                max={1500}
-                value={hotTrailDistBpsDraft}
-                onChange={(e) => setHotTrailDistBpsDraft(e.target.value)}
-                onBlur={(e) => commitTrailDistBps(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') commitTrailDistBps(e.currentTarget.value);
-                }}
-              />
-            </label>
-            <label className="flex flex-col gap-1">
-              <span className="text-[var(--text-secondary)]">Max Gas (USD)</span>
-              <input
-                className="input"
-                type="number"
-                step="0.005"
-                min={0.005}
-                max={1.0}
-                value={hotMaxGasDraft}
-                onChange={(e) => setHotMaxGasDraft(e.target.value)}
-                onBlur={(e) => commitMaxGas(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') commitMaxGas(e.currentTarget.value);
-                }}
-              />
-            </label>
-          </div>
-          {configSummary && (
-            <div className="mt-2.5 text-xs text-[var(--text-muted)] font-mono">
-              Slippage trần: {configSummary.maxSlippageBps} bps · Circuit Breaker: Khoá {configSummary.circuitBreakerLockH}h sau {configSummary.circuitBreakerSlStreak} SL · DB {configSummary.supabaseEnabled ? 'BẬT' : 'TẮT'} · TG {configSummary.telegramEnabled ? 'BẬT' : 'TẮT'}
+        {lite ? (
+          <>
+            <div className="svc-grid svc-grid-3">
+              {strategyInfo}
+              {capModeField}
+              {sizeField}
             </div>
-          )}
-        </details>
+            {pairPickerBlock}
+            <details className="adv-details">
+              <summary>
+                <span className="adv-title">Nâng cao</span>
+                <span className="adv-hint">
+                  Vol · Kelly{isSolana ? ' · Jito' : ''} · ngưỡng rủi ro
+                </span>
+              </summary>
+              <div className="adv-body">
+                <div className="svc-grid svc-grid-2">
+                  {targetVolField}
+                  {kellyField}
+                  {jitoField}
+                </div>
+                <div className="svc-risk">
+                  <div className="svc-field-label">Ngưỡng rủi ro</div>
+                  <div className="svc-grid svc-grid-4">{riskFields}</div>
+                  {techLine}
+                </div>
+              </div>
+            </details>
+          </>
+        ) : (
+          <>
+            <div className="svc-grid svc-grid-4">
+              {strategyInfo}
+              {targetVolField}
+              {kellyField}
+              {jitoField}
+              {capModeField}
+              {sizeField}
+            </div>
+            {pairPickerBlock}
+            <details className="adv-details">
+              <summary>
+                <span className="adv-title">Ngưỡng rủi ro nâng cao</span>
+                <span className="adv-hint">{riskSummary}</span>
+              </summary>
+              <div className="adv-body">
+                <div className="svc-grid svc-grid-4">{riskFields}</div>
+                {techLine}
+              </div>
+            </details>
+          </>
+        )}
 
-        {hotMsg && <div className="text-xs text-[var(--accent)]">{hotMsg}</div>}
+        {hotMsg && (
+          <div className="svc-msg" role="status" aria-live="polite">
+            {hotMsg}
+          </div>
+        )}
       </section>
 
       {/* Hàng 3: Giám sát Từ xa & Hỗ trợ Diagnostics */}
+      {lite ? null : (
       <section className="card flex flex-col gap-3 min-w-0" aria-label="Giám sát dàn bot từ xa">
         <div className="flex items-center justify-between gap-2 flex-wrap">
           <div className="flex items-center gap-2 flex-wrap">
@@ -722,55 +880,35 @@ export function ServiceCenterView({
           </div>
         )}
       </section>
+      )}
 
       {/* Kiểm tra Sẵn sàng LIVE (Execution Readiness) */}
-      <section className="card flex flex-col gap-3 min-w-0" aria-label="Kiểm tra sẵn sàng LIVE">
-        <div className="flex items-center justify-between gap-2 flex-wrap">
-          <div className="flex items-center gap-2 flex-wrap">
-            <h3 className="lbl m-0">Kiểm tra Sẵn sàng LIVE (Execution Readiness)</h3>
-            <Pill tone={readiness ? (readiness.liveReady ? 'ok' : 'warn') : 'default'}>
-              {readiness ? (readiness.liveReady ? 'SẴN SÀNG LIVE' : `${readiness.mode} · CHƯA MỞ LIVE`) : 'CHƯA KIỂM TRA'}
-            </Pill>
+      {lite ? (
+        <details className="card svc-fold min-w-0">
+          <summary className="svc-fold-summary">
+            <span className="svc-h3">Kiểm tra Sẵn sàng LIVE</span>
+            {readinessPill}
+          </summary>
+          <div className="svc-fold-body">
+            <div className="svc-fold-actions">{readinessBtn}</div>
+            {readinessBody}
           </div>
-          <Btn kind="normal" small disabled={readinessLoading || token === ''} onClick={loadReadiness}>
-            {readinessLoading ? 'Đang kiểm tra…' : 'Kiểm tra lại'}
-          </Btn>
-        </div>
-
-        {readiness ? (
-          <>
-            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 text-xs">
-              {[
-                { k: 'RPC Online', ok: readiness.rpcOnline },
-                { k: 'Allowlist', ok: readiness.allowlistLoaded },
-                { k: 'Địa chỉ Ví', ok: readiness.walletConfigured },
-                { k: 'Private Key', ok: readiness.privateKeyPresent },
-                { k: 'LIVE_CONFIRM', ok: readiness.liveConfirmOk },
-                { k: 'Kill Switch mở', ok: !readiness.killSwitchHalted }
-              ].map((item) => (
-                <div
-                  key={item.k}
-                  className="p-2 rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] flex items-center justify-between gap-2"
-                >
-                  <span className="text-[var(--text-secondary)]">{item.k}</span>
-                  <Pill tone={item.ok ? 'ok' : 'bad'}>{item.ok ? 'OK' : 'CHƯA'}</Pill>
-                </div>
-              ))}
+        </details>
+      ) : (
+        <section className="card flex flex-col gap-3 min-w-0" aria-label="Kiểm tra sẵn sàng LIVE">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div className="flex items-center gap-2 flex-wrap">
+              <h3 className="lbl m-0">Kiểm tra Sẵn sàng LIVE (Execution Readiness)</h3>
+              {readinessPill}
             </div>
-            {readiness.blockers.length > 0 ? (
-              <div className="text-xs text-[var(--text-secondary)] font-mono">
-                Điểm chặn LIVE: {readiness.blockers.join(' · ')}
-              </div>
-            ) : null}
-          </>
-        ) : (
-          <div className="text-xs text-[var(--text-muted)]">
-            {token === '' ? 'Nhập API Token để kiểm tra 6 chốt an toàn trước khi bật LIVE.' : 'Đang đọc /api/execution/readiness…'}
+            {readinessBtn}
           </div>
-        )}
-      </section>
+          {readinessBody}
+        </section>
+      )}
 
       {/* Hàng 4: Bộ cài đặt Cloud Miễn phí 1-Click (Thu gọn mặc định) */}
+      {lite ? null : (
       <details className="card min-w-0">
         <summary className="cursor-pointer font-semibold text-xs text-[var(--text-secondary)] select-none">
           Hướng dẫn Tự cài Cloud Miễn phí 4 Bước (Supabase · Render · UptimeRobot · Vercel — 0đ/tháng)
@@ -780,7 +918,7 @@ export function ServiceCenterView({
             <div className="flex flex-col gap-1">
               <div className="font-semibold text-sm text-[var(--text-primary)]">1. Supabase Free</div>
               <p className="text-xs text-[var(--text-secondary)] m-0">
-                Lưu trạng thái V4 (`pair_states`, `orders`, `wfo_runs`, `runtime_config`) &amp; đồng bộ Local từ xa.
+                Lưu trạng thái V4 (`pair_states`, `orders`, `runtime_config`) &amp; đồng bộ Local từ xa.
               </p>
             </div>
             <Btn kind="normal" onClick={() => void copySnippet('sql', SUPABASE_SQL_SNIPPET)}>
@@ -825,6 +963,7 @@ export function ServiceCenterView({
           </div>
         </div>
       </details>
+      )}
     </div>
   );
 }

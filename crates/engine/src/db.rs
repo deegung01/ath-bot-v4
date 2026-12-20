@@ -26,6 +26,9 @@ pub const PRAGMA_CACHE_SIZE_KIB: i64 = -8_000;
 /// Trần số nến lưu trong `candles_cache` cho mỗi `(network_pair, tf)` (R3 / §2).
 pub const CANDLES_CACHE_MAX_BARS: usize = 20_000;
 
+/// Trần số nến 1D lưu trong `daily_candles_cache` cho mỗi `symbol` (>= 2,500 để đủ 5+ năm).
+pub const DAILY_CANDLES_CACHE_MAX_BARS: usize = 3_000;
+
 /// PRAGMA bắt buộc cho MỌI kết nối mới.
 pub fn apply_pragmas(conn: &Connection) -> rusqlite::Result<()> {
     // Khoá ngoại phải bật THỦ CÔNG trong SQLite; tắt = xoá dữ liệu mồ côi im lặng.
@@ -247,6 +250,19 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
           close        REAL NOT NULL,
           volume       REAL NOT NULL,
           PRIMARY KEY (network_pair, tf, ts)
+        ) WITHOUT ROWID;
+
+        -- Bộ nhớ đệm nến 1D UTC cho đa tài sản (Crypto/OKX + Tech/Yahoo), key theo symbol.
+        CREATE TABLE IF NOT EXISTS daily_candles_cache (
+          symbol     TEXT NOT NULL,
+          ts_utc     INTEGER NOT NULL,
+          open       REAL NOT NULL,
+          high       REAL NOT NULL,
+          low        REAL NOT NULL,
+          close      REAL NOT NULL,
+          volume     REAL NOT NULL,
+          updated_at INTEGER NOT NULL,
+          PRIMARY KEY (symbol, ts_utc)
         ) WITHOUT ROWID;
 
         -- Cấu hình runtime bền vững qua restart.
@@ -1034,6 +1050,124 @@ pub fn count_candles_cache(
     Ok(usize::try_from(n.max(0)).unwrap_or(0))
 }
 
+// ───────────────────────────── V4 DAILY CANDLES CACHE ──────────────────────────
+
+fn validate_daily_symbol(symbol: &str) -> rusqlite::Result<String> {
+    let sym = normalize_pair(symbol);
+    if sym.is_empty() {
+        return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "daily_candles_cache symbol must not be empty",
+            ),
+        )));
+    }
+    Ok(sym)
+}
+
+/// Upsert daily UTC OHLCV bars for `symbol`, evicting oldest bars beyond
+/// [`DAILY_CANDLES_CACHE_MAX_BARS`]. Returns the number of rows processed.
+pub fn upsert_daily_candles_cache(
+    conn: &Connection,
+    symbol: &str,
+    candles: &[CachedCandle],
+    updated_at_ms: i64,
+) -> rusqlite::Result<usize> {
+    let sym = validate_daily_symbol(symbol)?;
+    for c in candles {
+        validate_cached_candle(c)?;
+    }
+    conn.execute_batch("SAVEPOINT ath_daily_candles_upsert")?;
+    let res = (|| -> rusqlite::Result<usize> {
+        let mut count = 0usize;
+        {
+            let mut stmt = conn.prepare_cached(
+                "INSERT INTO daily_candles_cache \
+                   (symbol, ts_utc, open, high, low, close, volume, updated_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+                 ON CONFLICT(symbol, ts_utc) DO UPDATE SET \
+                   open = excluded.open, high = excluded.high, low = excluded.low, \
+                   close = excluded.close, volume = excluded.volume, \
+                   updated_at = excluded.updated_at",
+            )?;
+            for c in candles {
+                stmt.execute(rusqlite::params![
+                    sym,
+                    c.ts,
+                    c.open,
+                    c.high,
+                    c.low,
+                    c.close,
+                    c.volume,
+                    updated_at_ms
+                ])?;
+                count += 1;
+            }
+        }
+        conn.execute(
+            "DELETE FROM daily_candles_cache WHERE symbol = ?1 AND ts_utc NOT IN ( \
+               SELECT ts_utc FROM daily_candles_cache WHERE symbol = ?1 \
+               ORDER BY ts_utc DESC LIMIT ?2 \
+             )",
+            rusqlite::params![sym, DAILY_CANDLES_CACHE_MAX_BARS as i64],
+        )?;
+        Ok(count)
+    })();
+    match res {
+        Ok(n) => {
+            conn.execute_batch("RELEASE ath_daily_candles_upsert")?;
+            Ok(n)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch(
+                "ROLLBACK TO ath_daily_candles_upsert; RELEASE ath_daily_candles_upsert;",
+            );
+            Err(e)
+        }
+    }
+}
+
+/// Load the latest `limit` daily candles for `symbol`, ordered ascending by `ts`.
+pub fn load_daily_candles_cache(
+    conn: &Connection,
+    symbol: &str,
+    limit: usize,
+) -> rusqlite::Result<Vec<CachedCandle>> {
+    let sym = normalize_pair(symbol);
+    let lim = if limit == 0 {
+        DAILY_CANDLES_CACHE_MAX_BARS as i64
+    } else {
+        i64::try_from(limit).unwrap_or(DAILY_CANDLES_CACHE_MAX_BARS as i64)
+    };
+    let mut stmt = conn.prepare(
+        "SELECT ts_utc, open, high, low, close, volume FROM ( \
+           SELECT ts_utc, open, high, low, close, volume FROM daily_candles_cache \
+           WHERE symbol = ?1 ORDER BY ts_utc DESC LIMIT ?2 \
+         ) ORDER BY ts_utc ASC",
+    )?;
+    let rows = stmt.query_map(rusqlite::params![sym, lim], |row| {
+        Ok(CachedCandle {
+            ts: row.get(0)?,
+            open: row.get(1)?,
+            high: row.get(2)?,
+            low: row.get(3)?,
+            close: row.get(4)?,
+            volume: row.get(5)?,
+        })
+    })?;
+    rows.collect()
+}
+
+pub fn count_daily_candles_cache(conn: &Connection, symbol: &str) -> rusqlite::Result<usize> {
+    let sym = normalize_pair(symbol);
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM daily_candles_cache WHERE symbol = ?1",
+        rusqlite::params![sym],
+        |row| row.get(0),
+    )?;
+    Ok(usize::try_from(n.max(0)).unwrap_or(0))
+}
+
 // ───────────────────────────── V4 RUNTIME CONFIG ───────────────────────────────
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1764,6 +1898,104 @@ mod tests {
         assert_eq!(loaded.len(), CANDLES_CACHE_MAX_BARS);
         assert_eq!(loaded.first().unwrap().ts, 1_700_000_000 + 500 * 3600);
         assert_eq!(loaded.last().unwrap().ts, 1_700_000_000 + 20_499 * 3600);
+    }
+
+    #[test]
+    fn daily_candles_cache_roundtrip_without_rowid_sorting_and_cap() {
+        let conn = open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        // Idempotent migrate keeps existing rows/table intact.
+        migrate(&conn).unwrap();
+
+        let sql: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='daily_candles_cache'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(sql.to_ascii_uppercase().contains("WITHOUT ROWID"));
+        assert!(sql.to_ascii_uppercase().contains("PRIMARY KEY (SYMBOL, TS_UTC)")
+            || sql.to_ascii_uppercase().contains("PRIMARY KEY(SYMBOL, TS_UTC)")
+            || sql.to_ascii_uppercase().contains("PRIMARY KEY (symbol, ts_utc)")
+            || sql.to_ascii_uppercase().contains("PRIMARY KEY(symbol, ts_utc)"));
+        // Verify PRIMARY KEY columns via table_info pragma (robust to SQL whitespace).
+        let mut pk_cols: Vec<(i64, String)> = conn
+            .prepare("PRAGMA table_info(daily_candles_cache)")
+            .unwrap()
+            .query_map([], |r| Ok((r.get::<_, i64>(5)?, r.get::<_, String>(1)?)))
+            .unwrap()
+            .filter_map(|r| r.ok())
+            .filter(|(pk, _)| *pk > 0)
+            .collect();
+        pk_cols.sort_by_key(|(pk, _)| *pk);
+        assert_eq!(
+            pk_cols,
+            vec![(1, "symbol".to_string()), (2, "ts_utc".to_string())],
+            "PK(symbol, ts_utc)"
+        );
+
+        // Roundtrip out-of-order bars; loader sorts ascending; symbol normalized to uppercase.
+        let candles = vec![
+            CachedCandle { ts: 300, open: 110.0, high: 115.0, low: 105.0, close: 112.0, volume: 10.0 },
+            CachedCandle { ts: 100, open: 100.0, high: 105.0, low: 95.0, close: 102.0, volume: 11.0 },
+            CachedCandle { ts: 200, open: 102.0, high: 108.0, low: 101.0, close: 107.0, volume: 12.0 },
+        ];
+        assert_eq!(upsert_daily_candles_cache(&conn, "nvda", &candles, 1_700_000_000_000).unwrap(), 3);
+        let loaded = load_daily_candles_cache(&conn, "NVDA", 100).unwrap();
+        assert_eq!(loaded.len(), 3);
+        assert_eq!(loaded.iter().map(|c| c.ts).collect::<Vec<_>>(), vec![100, 200, 300]);
+        assert_eq!(loaded[0].close, 102.0);
+        assert_eq!(loaded[2].high, 115.0);
+        assert_eq!(count_daily_candles_cache(&conn, "NVDA").unwrap(), 3);
+
+        // Upsert conflict updates OHLCV + updated_at.
+        let update = vec![CachedCandle { ts: 200, open: 102.0, high: 109.0, low: 101.0, close: 108.5, volume: 13.0 }];
+        upsert_daily_candles_cache(&conn, "NVDA", &update, 1_700_000_999_000).unwrap();
+        let loaded = load_daily_candles_cache(&conn, "NVDA", 2).unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded.iter().map(|c| c.ts).collect::<Vec<_>>(), vec![200, 300]);
+        assert_eq!(loaded[0].close, 108.5);
+        let updated_at: i64 = conn
+            .query_row(
+                "SELECT updated_at FROM daily_candles_cache WHERE symbol='NVDA' AND ts_utc=200",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(updated_at, 1_700_000_999_000);
+
+        // Validation: bad candle and empty symbol rejected; other symbol isolated.
+        let bad = CachedCandle { ts: 1, open: f64::NAN, high: 1.0, low: 1.0, close: 1.0, volume: 1.0 };
+        assert!(upsert_daily_candles_cache(&conn, "NVDA", &[bad], 1).is_err());
+        assert!(upsert_daily_candles_cache(&conn, "   ", &candles, 1).is_err());
+        assert_eq!(load_daily_candles_cache(&conn, "BTC-USDT", 10).unwrap().len(), 0);
+
+        // Cap: 3,100 bars -> keep latest DAILY_CANDLES_CACHE_MAX_BARS (>= 2,500) sorted ascending.
+        let bulk: Vec<CachedCandle> = (1..=3_100i64)
+            .map(|i| CachedCandle {
+                ts: i,
+                open: 1.0,
+                high: 2.0,
+                low: 0.5,
+                close: 1.5,
+                volume: 1.0,
+            })
+            .collect();
+        assert_eq!(upsert_daily_candles_cache(&conn, "BTC-USDT", &bulk, 42).unwrap(), 3_100);
+        assert!(DAILY_CANDLES_CACHE_MAX_BARS >= 2_500);
+        assert_eq!(
+            count_daily_candles_cache(&conn, "BTC-USDT").unwrap(),
+            DAILY_CANDLES_CACHE_MAX_BARS
+        );
+        let all = load_daily_candles_cache(&conn, "BTC-USDT", 10_000).unwrap();
+        assert_eq!(all.len(), DAILY_CANDLES_CACHE_MAX_BARS);
+        assert_eq!(all.first().unwrap().ts, 101);
+        assert_eq!(all.last().unwrap().ts, 3_100);
+        let tail = load_daily_candles_cache(&conn, "BTC-USDT", 3).unwrap();
+        assert_eq!(tail.iter().map(|c| c.ts).collect::<Vec<_>>(), vec![3_098, 3_099, 3_100]);
+        // Existing NVDA rows untouched by BTC cap.
+        assert_eq!(count_daily_candles_cache(&conn, "NVDA").unwrap(), 3);
     }
 
     #[test]

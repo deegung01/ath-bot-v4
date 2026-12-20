@@ -1,0 +1,13 @@
+{
+  "initialUsd": 1000.0,
+  "finalUsd": 4316.329961666003,
+  "totalReturnPct": 331.6329961666003,
+  "aprPct": 35.22095650547554,
+  "maxDdPct": 15.6625893052874,
+  "sharpe": 1.5266985977144725,
+  "tradesCount": 335,
+  "rebalanceCount": 126,
+  "feesPaidUsd": 204.12107280909177
+}
+yearlyReturns={"2022":-7.0808625935326885,"2023":128.99688548437172,"2024":69.16161713919864,"2025":18.480954549055607,"2026":1.2114202345556047}
+equityCurvePoints=1770 tradesCount=335 rebalanceCount=126

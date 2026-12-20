@@ -19,6 +19,21 @@ const FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../build/p9/fixtures/candles_p9_5.json"
 );
+/// Bản lưu legacy dưới `bot_ban_moi/` (cùng sha256) sau khi restructure workspace.
+const FIXTURE_LEGACY: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../bot_ban_moi/build/p9/fixtures/candles_p9_5.json"
+);
+
+fn fixture_path() -> &'static str {
+    if std::path::Path::new(FIXTURE).is_file() {
+        FIXTURE
+    } else if std::path::Path::new(FIXTURE_LEGACY).is_file() {
+        FIXTURE_LEGACY
+    } else {
+        FIXTURE
+    }
+}
 
 /// sha256 của fixture (md5 `7f86af6971f9f751bc29fdffa6acf0ce`; xem notes_P9-5 §1).
 const FIXTURE_SHA256: &str = "1e256b84a9e4f8ad52511e38d9b8067819222490c083540ab18377815f90b24e";
@@ -66,7 +81,7 @@ fn sha256_file(path: &str) -> String {
 /// Bảng `cycle<TAB>field<TAB>value` — chạy MỘT lần cho cả file test.
 fn output() -> &'static str {
     static OUT: OnceLock<String> = OnceLock::new();
-    OUT.get_or_init(|| run_fixture(FIXTURE))
+    OUT.get_or_init(|| run_fixture(fixture_path()))
 }
 
 fn rows() -> &'static Vec<(String, String, String)> {
@@ -115,7 +130,7 @@ fn histogram(key: &str) -> String {
 
 #[test]
 fn fixture_la_nen_that_dong_bang_khong_doi() {
-    let p = FIXTURE;
+    let p = fixture_path();
     assert!(
         std::path::Path::new(p).is_file(),
         "thiếu fixture nến đóng băng: {p}"

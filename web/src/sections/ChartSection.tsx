@@ -35,7 +35,7 @@ export function ChartSection({
   return (
     <Section
       id="chart"
-      title="§3 Biểu đồ nến — Lightweight Charts Nội bộ (dữ liệu chi tiết)"
+      title="Biểu đồ nến (nội bộ)"
       subtitle="Nến ĐÃ ĐÓNG của bot từ /api/candles; lớp phủ V4 (EMA 168/480, Entry, Hard SL, Chandelier Stop); 100% /vendor nội bộ"
       poll={candles}
       what="dữ liệu nến (/api/candles)"
@@ -73,7 +73,7 @@ export function ChartSection({
                 : value(`so được ${c.comparison.compared} mốc · lệch tối đa ${c.comparison.maxDeviationBps.toFixed(2)} bps · không khớp ${c.comparison.unmatched}`, c.degraded ? 'warn' : 'good')
             }
           />
-          <Row k="cờ degraded (§114)" v={value(c.degraded ? 'DEGRADED — thiếu nguồn hoặc lệch quá trần' : 'ok — 2 nguồn trong trần', c.degraded ? 'warn' : 'good')} />
+          <Row k="cờ degraded" v={value(c.degraded ? 'DEGRADED — thiếu nguồn hoặc lệch quá trần' : 'ok — 2 nguồn trong trần', c.degraded ? 'warn' : 'good')} />
           <Row
             k="nến dùng để VẼ (đã sắp xếp + bỏ trùng mốc)"
             v={num(c.count, { digits: 0, suffix: ' nến', reason: 'chưa có nến nào để vẽ' })}

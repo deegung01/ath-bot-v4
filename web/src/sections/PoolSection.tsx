@@ -42,7 +42,7 @@ export function PoolSection({
   const candidates: readonly PoolCandidate[] = pool?.candidates ?? [];
 
   return (
-    <Section id="pool" title="§2 Pool hiện tại — vì sao được chọn" poll={market} what="khối pool (/api/market → pool)">
+    <Section id="pool" title="Pool hiện tại" poll={market} what="khối pool (/api/market → pool)">
       {pool === null ? null : (
         <>
           <Row

@@ -738,10 +738,9 @@ export interface ConfigSummaryPayload {
 }
 
 export interface RuntimeConfigPatch {
-  readonly strategyVersion?: 'V4' | 'V3' | 'V2';
+  readonly strategyVersion?: 'V4';
   readonly network?: 'Arbitrum One' | 'Solana';
   readonly tradingPair?: string;
-  readonly strategyProfile?: 'HYBRID' | 'TREND_ONLY' | 'RANGE_MR' | 'GRID';
   readonly capitalMode?: 'AUTO' | 'MANUAL';
   readonly orderSizePct?: number;
   readonly hardSlBps?: number;
@@ -909,11 +908,26 @@ export interface V4PortfolioPayload {
 
 export interface V4BacktestRequest {
   readonly pair?: string;
-  readonly bars?: number; // 100..=17520
+  readonly pairs?: readonly string[];
+  readonly bars?: number; // 100..=17520 (nến 1H) · nến 1D khi chạy xoay vòng (tối đa 1825 ≈ 5 năm)
   readonly initialCapitalUsd?: number;
   readonly targetVolPct?: number;
   readonly kellyFraction?: number;
   readonly profile?: string;
+  /* ── Multi-asset rotation 1D (rotation-spec §4.2 · `crates/api/src/v4_live.rs::BacktestRequest`) ── */
+  /** Id rổ cài sẵn (`CRYPTO_TECH_CORE` | `CRYPTO_TECH_EXPANDED` | `CRYPTO_4H_TREND_ONLY`); resolve `pairs` khi `pairs` rỗng. */
+  readonly preset?: string;
+  readonly allocationMode?: AllocationMode | string;
+  readonly strategyPreset?: StrategyPreset | string;
+  readonly rebalanceDays?: number;
+  readonly topK?: number;
+  readonly bufferK?: number;
+  readonly cryptoMaxSlots?: number;
+  readonly techMaxSlots?: number;
+  /** 0.05..1.0 — V4.2 mặc định 0.28. */
+  readonly portfolioTargetVol?: number;
+  /** V4.2 vùng đệm tỷ trọng 0.0..0.5 — mặc định 0.05 (API nhận camelCase/snake_case). */
+  readonly minWeightDelta?: number;
 }
 
 export interface V4BacktestMetrics {
@@ -925,11 +939,14 @@ export interface V4BacktestMetrics {
   readonly calmar: number | null;
   readonly sharpe: number | null;
   readonly profitFactor: number | null;
-  readonly winRatePct: number;
+  /** `null` ở payload xoay vòng 1D (rebalance không phải lệnh vào/thoát nên không có tỷ lệ thắng). */
+  readonly winRatePct: number | null;
   readonly tradesCount: number;
   readonly avgHoldHours: number | null;
   readonly feesPaidUsd: number;
   readonly buyHoldReturnPct: number;
+  /** Chỉ có ở payload xoay vòng 1D: số kỳ rebalance. */
+  readonly rebalanceCount?: number;
 }
 
 export interface V4BacktestPoint {
@@ -948,6 +965,7 @@ export interface V4RegimeAttributionItem {
 }
 
 export interface V4BacktestTrade {
+  readonly pair?: string;
   readonly entryTime: number;
   readonly exitTime: number;
   readonly entryPx: number;
@@ -961,13 +979,81 @@ export interface V4BacktestTrade {
   readonly reason: string;
 }
 
-export interface V4BacktestPayload {
+export interface V4BacktestPairResult {
   readonly pair: string;
+  readonly bars?: number;
+  readonly warmupReady?: boolean;
+  readonly warmupRequired?: number;
+  readonly degraded?: boolean;
+  readonly sources?: readonly string[];
+  readonly metrics: V4BacktestMetrics;
+}
+
+/**
+ * Một chân rebalance của backtest XOAY VÒNG 1D (`mode = "rotation"`): không phải lệnh vào/thoát
+ * nên KHÔNG có `exitTime`/`entryPx`/`netPnlUsd` — chỉ có chiều, danh nghĩa, chênh lệch tỷ trọng và phí.
+ */
+export interface V4RotationLeg {
+  readonly entryTime: number;
+  readonly notionalUsd: number;
+  readonly feeUsd: number;
+  readonly reason: string;
+  readonly symbol: string;
+  readonly pair?: string;
+  /** `BUY` | `SELL` (chân vào/tăng tỷ trọng hoặc giảm/thoát). */
+  readonly side: string;
+  /** Thay đổi tỷ trọng danh mục của chân này (phân số, vd 0.25 = +25%). */
+  readonly weightDelta: number;
+  readonly costUsd: number;
+}
+
+/** Lợi nhuận theo từng năm UTC của backtest xoay vòng 1D (`year` là chuỗi `"2024"`, `returnPct` là %). */
+export interface V4YearlyReturn {
+  readonly year: string;
+  readonly returnPct: number;
+}
+
+/** Một kỳ rebalance: thời điểm UTC (ms), số chân, tổng danh nghĩa quay vòng và phí của kỳ. */
+export interface V4RotationRebalance {
+  readonly ts: number;
+  readonly tradesCount: number;
+  readonly turnoverUsd: number;
+  readonly costUsd: number;
+}
+
+/** API echo lại cấu hình xoay vòng đã áp dụng (sau clamp/override) để UI hiện đúng nhãn. */
+export interface V4RotationConfigEcho {
+  readonly topK?: number;
+  readonly bufferK?: number;
+  readonly rebalanceDays?: number;
+  readonly cryptoMaxSlots?: number;
+  readonly techMaxSlots?: number;
+  readonly otherMaxSlots?: number;
+  readonly portfolioTargetVol?: number;
+  /** V4.2 vùng đệm tỷ trọng (phân số 0.0..0.5, vd 0.05 = 5%). */
+  readonly minWeightDelta?: number;
+  readonly breadthFullThreshold?: number;
+  readonly breadthFloor?: number;
+  readonly ddBrakeStart?: number;
+  readonly ddBrakeK?: number;
+  readonly ddBrakeFloor?: number;
+  readonly maxPortfolioDd?: number;
+  readonly costBpsPerSide?: number;
+}
+
+export interface V4BacktestPayload {
+  /** `rotation` = xoay vòng 1D đa tài sản (Crypto + Tech); `single`/`portfolio` chỉ còn là shape tương thích cũ. */
+  readonly mode?: 'single' | 'portfolio' | 'rotation';
+  readonly pair: string;
+  readonly pairs?: readonly string[];
+  readonly pairResults?: readonly V4BacktestPairResult[];
   readonly bars: number;
   readonly metrics: V4BacktestMetrics;
+  /** `drawdownPct` ≥ 0; `ts` là ms. Hình dạng giống nhau ở cả ba chế độ nên chart dùng chung. */
   readonly equityCurve: readonly V4BacktestPoint[];
   readonly regimeAttribution: readonly V4RegimeAttributionItem[];
-  readonly trades: readonly V4BacktestTrade[];
+  /** Lệnh 1H đã đóng (1H) HOẶC chân rebalance (xoay vòng 1D) — phân biệt bằng `'side' in leg`. */
+  readonly trades: readonly (V4BacktestTrade | V4RotationLeg)[];
   readonly timeframe?: string;
   readonly candlesLoaded?: number;
   readonly warmupRequired?: number;
@@ -975,6 +1061,93 @@ export interface V4BacktestPayload {
   readonly degraded?: boolean;
   readonly sources?: readonly string[];
   readonly notes?: readonly string[];
+  /* ── Chỉ có ở payload xoay vòng 1D (`build_rotation_backtest_response`) ── */
+  /** Id preset đã resolve (`null` khi request không gửi preset). */
+  readonly preset?: string | null;
+  readonly allocationMode?: string;
+  readonly strategyPreset?: string;
+  /** Mã thực tế có nến 1D (mã tải thất bại bị bỏ, kèm ghi chú trong `notes`). */
+  readonly symbols?: readonly string[];
+  readonly yearlyReturns?: readonly V4YearlyReturn[];
+  readonly rebalances?: readonly V4RotationRebalance[];
+  readonly config?: V4RotationConfigEcho;
+}
+
+/* ══════════════════════════════════════════════════════════════════════════════════════════════
+ * MULTI-ASSET ROTATION (CRYPTO + TECH) — PAIR SELECTION ADVISOR
+ * (`.zcode/rotation-spec.md` §2.2/§4.2 · `crates/engine/src/v4_basket.rs` · `crates/api/src/v4_live.rs`)
+ * ══════════════════════════════════════════════════════════════════════════════════════════════ */
+
+/** Nhóm tài sản: `#[serde(rename_all = "snake_case")] enum AssetSector`. */
+export type AssetSector = 'crypto' | 'tech' | 'other';
+
+/** Điểm cấu trúc rổ của Advisor. */
+export type BasketScore = 'optimal' | 'warning' | 'unbalanced';
+
+/** Số mã theo từng nhóm (`BasketCounts`, camelCase). */
+export interface BasketCounts {
+  readonly crypto: number;
+  readonly tech: number;
+  readonly other: number;
+  readonly total: number;
+}
+
+/** Một khuyến nghị có mã ổn định (`TOO_MANY_CRYPTO`, `TOO_FEW_TECH`, `CRYPTO_ONLY`, `BASKET_TOO_LARGE`, `BALANCED_BASKET`). */
+export interface BasketRecommendation {
+  readonly code: string;
+  /** `warning` | `info` | `optimal`. */
+  readonly level: string;
+  readonly message: string;
+}
+
+/** Cấu hình xoay vòng Advisor gợi ý cho mọi rổ (kèm trong `/presets` và `/evaluate-basket`). */
+export interface RotationConfigSuggestion {
+  readonly topK: number;
+  readonly bufferK: number;
+  readonly cryptoMaxSlots: number;
+  readonly techMaxSlots: number;
+  readonly rebalanceDays: number;
+  readonly portfolioTargetVol: number;
+  /** V4.2 vùng đệm tỷ trọng (phân số 0.0..0.5, mặc định 0.05); server cũ có thể không trả. */
+  readonly minWeightDelta?: number;
+}
+
+/** Thân của `POST /api/v4/portfolio/evaluate-basket` (gửi `{ pairs }`). */
+export interface BasketEvaluation {
+  readonly counts: BasketCounts;
+  readonly score: BasketScore | string;
+  readonly recommendations: readonly BasketRecommendation[];
+  readonly suggestedConfig?: RotationConfigSuggestion;
+}
+
+export type AllocationMode = 'equal_weight' | 'rotation';
+export type StrategyPreset = 'DONCHIAN_4H' | 'ROTATION_1D';
+
+/** Một rổ cài sẵn của `GET /api/v4/portfolio/presets` (không preset nào chứa GLD/SLV). */
+export interface PortfolioPreset {
+  readonly id: string;
+  readonly name: string;
+  readonly pairs: readonly string[];
+  readonly allocationMode: AllocationMode | string;
+  readonly strategyPreset: StrategyPreset | string;
+  readonly rebalanceDays: number;
+  readonly topK: number;
+  readonly bufferK: number;
+  /** Khóa `snake_case` theo nhóm: `{ crypto, tech, other }`. */
+  readonly sectorCaps: Readonly<Record<string, number>>;
+  readonly portfolioTargetVol: number;
+  /** V4.2 vùng đệm tỷ trọng (phân số 0.0..0.5, mặc định 0.05). */
+  readonly minWeightDelta?: number;
+  readonly summary: string;
+  readonly recommended: boolean;
+}
+
+/** Thân của `GET /api/v4/portfolio/presets`. */
+export interface V4PortfolioPresetsPayload {
+  /** Id preset mặc định khuyến nghị (`CRYPTO_TECH_CORE`). */
+  readonly default: string;
+  readonly presets: readonly PortfolioPreset[];
+  readonly suggestedConfig?: RotationConfigSuggestion;
 }
 
 export interface V4WfoStartRequest {

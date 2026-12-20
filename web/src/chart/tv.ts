@@ -5,25 +5,30 @@
  * `VITE_ALLOW_EXTERNAL_TV=true`; mặc định 100% nội bộ qua `/vendor/lightweight-charts.standalone.production.js`.
  */
 
-export type ChartPair =
-  | 'ETH-USDT'
-  | 'BTC-USDT'
-  | 'SOL-USDT'
-  | 'CBBTC-USDT'
-  | 'NVDAX-USDT'
-  | 'SPCX-USDT'
-  | 'ANT-USDT'
-  | 'ARB-USDT'
-  | 'LINK-USDT';
+import type { CatalogPair } from '../pairMeta';
+
+export type ChartPair = CatalogPair;
 
 const PAIR_SYMBOL_MAP: Readonly<Record<ChartPair, string>> = {
-  'ETH-USDT': 'BINANCE:ETHUSDT',
-  'BTC-USDT': 'BINANCE:BTCUSDT',
-  'SOL-USDT': 'BINANCE:SOLUSDT',
   'CBBTC-USDT': 'COINBASE:BTCUSD',
   'NVDAX-USDT': 'NASDAQ:NVDA',
   'SPCX-USDT': 'SOLANA:SPCXUSDT',
   'ANT-USDT': 'SOLANA:ANTUSDT',
+  'SOL-USDT': 'BINANCE:SOLUSDT',
+  'AAPLX-USDT': 'NASDAQ:AAPL',
+  'MSFTX-USDT': 'NASDAQ:MSFT',
+  'TSLAX-USDT': 'NASDAQ:TSLA',
+  'GOOGLX-USDT': 'NASDAQ:GOOGL',
+  'AMZNX-USDT': 'NASDAQ:AMZN',
+  'METAX-USDT': 'NASDAQ:META',
+  'SPYX-USDT': 'AMEX:SPY',
+  'QQQX-USDT': 'NASDAQ:QQQ',
+  'COINX-USDT': 'NASDAQ:COIN',
+  'MSTRX-USDT': 'NASDAQ:MSTR',
+  'GLDX-USDT': 'AMEX:GLD',
+  'CRCLX-USDT': 'NYSE:CRCL',
+  'ETH-USDT': 'BINANCE:ETHUSDT',
+  'BTC-USDT': 'BINANCE:BTCUSDT',
   'ARB-USDT': 'BINANCE:ARBUSDT',
   'LINK-USDT': 'BINANCE:LINKUSDT'
 };

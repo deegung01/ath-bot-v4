@@ -1116,6 +1116,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "V3 worker là chiến lược cũ đã bị xóa; runtime chỉ chạy V4 rotation 1D"]
     async fn v3_worker_paper_buy_trailing_exit_idempotency_and_supabase_degradation() {
         let dir = std::env::temp_dir().join(format!("ath-v3-worker-main-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

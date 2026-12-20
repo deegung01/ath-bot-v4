@@ -63,6 +63,78 @@
       "decimals": 8,
       "tradable": true,
       "pricing": "ant"
+    },
+    "AAPLX": {
+      "mint": "XsbEhLAtcf6HdfpFZ5xEMdqW8nfAvcsP5bdudRLJzJp",
+      "decimals": 8,
+      "tradable": true,
+      "pricing": "aaplx"
+    },
+    "MSFTX": {
+      "mint": "XspzcW1PRtgf6Wj92HCiZdjzKCyFekVD8P5Ueh3dRMX",
+      "decimals": 8,
+      "tradable": true,
+      "pricing": "msftx"
+    },
+    "TSLAX": {
+      "mint": "XsDoVfqeBukxuZHWhdvWHBhgEHjGNst4MLodqsJHzoB",
+      "decimals": 8,
+      "tradable": true,
+      "pricing": "tslax"
+    },
+    "GOOGLX": {
+      "mint": "XsCPL9dNWBMvFtTmwcCA5v3xWPSMEBCszbQdiLLq6aN",
+      "decimals": 8,
+      "tradable": true,
+      "pricing": "googlx"
+    },
+    "AMZNX": {
+      "mint": "Xs3eBt7uRfJX8QUs4suhyU8p2M6DoUDrJyWBa8LLZsg",
+      "decimals": 8,
+      "tradable": true,
+      "pricing": "amznx"
+    },
+    "METAX": {
+      "mint": "Xsa62P5mvPszXL1krVUnU5ar38bBSVcWAB6fmPCo5Zu",
+      "decimals": 8,
+      "tradable": true,
+      "pricing": "metax"
+    },
+    "SPYX": {
+      "mint": "XsoCS1TfEyfFhfvj8EtZ528L3CaKBDBRqRapnBbDF2W",
+      "decimals": 8,
+      "tradable": true,
+      "pricing": "spyx"
+    },
+    "QQQX": {
+      "mint": "Xs8S1uUs1zvS2p7iwtsG3b6fkhpvmwz4GYU3gWAmWHZ",
+      "decimals": 8,
+      "tradable": true,
+      "pricing": "qqqx"
+    },
+    "COINX": {
+      "mint": "Xs7ZdzSHLU9ftNJsii5fCeJhoRWSC32SQGzGQtePxNu",
+      "decimals": 8,
+      "tradable": true,
+      "pricing": "coinx"
+    },
+    "MSTRX": {
+      "mint": "XsP7xzNPvEHS1m6qfanPUGjNmdnmsLKEoNAnHjdxxyZ",
+      "decimals": 8,
+      "tradable": true,
+      "pricing": "mstrx"
+    },
+    "GLDX": {
+      "mint": "Xsv9hRk1z5ystj9MhnA7Lq4vjSsLwzL2nxrwmwtD3re",
+      "decimals": 8,
+      "tradable": true,
+      "pricing": "gldx"
+    },
+    "CRCLX": {
+      "mint": "XsueG8BtpquVJX9LVLLEGuViXUungE6WmK5YZ3p3bd1",
+      "decimals": 8,
+      "tradable": true,
+      "pricing": "crclx"
     }
   }
 }

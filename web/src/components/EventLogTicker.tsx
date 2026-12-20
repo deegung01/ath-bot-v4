@@ -151,6 +151,8 @@ export function EventLogTicker({
     { id: 'GATE', tone: 'amber' },
     { id: 'ALERT', tone: 'red' }
   ];
+  const filterLabel = (id: 'ALL' | EventTag): string =>
+    id === 'ALL' ? 'Tất cả' : id === 'DECISION' ? 'Quyết định' : id === 'FILL' ? 'Khớp lệnh' : id === 'GATE' ? 'Kiểm tra' : 'Cảnh báo';
 
   return (
     <section className="event-ticker-card min-w-0" aria-label="Nhật ký luồng sự kiện thời gian thực">
@@ -158,7 +160,7 @@ export function EventLogTicker({
         <div className="flex items-center gap-2">
           <span className="radar-dot" data-paused={paused ? 'true' : undefined} />
           <span className="font-semibold text-[var(--color-text-primary)] tracking-wider">
-            REAL-TIME EVENT TICKER
+            Nhật ký sự kiện
           </span>
           <span className="ticker-count">
             {filteredEvents.length} sự kiện
@@ -176,7 +178,7 @@ export function EventLogTicker({
               data-tone={b.tone}
               onClick={() => setFilter(b.id)}
             >
-              {b.id}
+              {filterLabel(b.id)}
             </button>
           ))}
 

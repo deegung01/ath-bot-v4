@@ -1,31 +1,14 @@
 import { useState, type ReactNode } from 'react';
 import { describeFailure, toFailure, updateRuntimeConfig } from '../api';
+import { regimeShort } from '../labels';
+import { PAIR_CATALOG, type CatalogPair } from '../pairMeta';
 import type { Poll } from '../poll';
 import type { MarketScannerPayload, ScannerPairItem, V4PortfolioPayload } from '../types';
 import { Btn, Pill, type PillTone } from './ui';
 
-export type SupportedTradingPair =
-  | 'ETH-USDT'
-  | 'BTC-USDT'
-  | 'SOL-USDT'
-  | 'CBBTC-USDT'
-  | 'NVDAX-USDT'
-  | 'SPCX-USDT'
-  | 'ANT-USDT'
-  | 'ARB-USDT'
-  | 'LINK-USDT';
+export type SupportedTradingPair = CatalogPair;
 
-export const SUPPORTED_TRADING_PAIRS: readonly SupportedTradingPair[] = [
-  'CBBTC-USDT',
-  'NVDAX-USDT',
-  'SPCX-USDT',
-  'ANT-USDT',
-  'SOL-USDT',
-  'ETH-USDT',
-  'BTC-USDT',
-  'ARB-USDT',
-  'LINK-USDT'
-];
+export const SUPPORTED_TRADING_PAIRS: readonly SupportedTradingPair[] = PAIR_CATALOG.map((m) => m.pair);
 
 export interface MarketScannerBarProps {
   readonly token: string;
@@ -99,12 +82,13 @@ export function MarketScannerBar({
     }
   };
 
-  const gridColsCls =
-    items.length >= 4 ? 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-4' : 'grid-cols-1 md:grid-cols-3';
-
   return (
-    <section className="flex flex-col gap-2 min-w-0 mb-3" aria-label="Bộ quét đa cặp trực tiếp">
-      <div className={`grid ${gridColsCls} gap-3 min-w-0`}>
+    <section className="card scanner-card mb-3" aria-label="Bộ quét đa cặp trực tiếp">
+      <div className="scanner-head">
+        <h2 className="lbl m-0">Cặp thị trường</h2>
+        <span className="src">Bấm một cặp để xem biểu đồ</span>
+      </div>
+      <div className="scanner-grid">
         {items.map((item) => {
           const pairKey = isSupportedPair(item.pair) ? item.pair : 'ETH-USDT';
           const isSelected = selectedPair === pairKey;
@@ -130,45 +114,41 @@ export function MarketScannerBar({
                   onSelectPair(pairKey);
                 }
               }}
-              className={`card p-3 flex flex-col gap-2 cursor-pointer transition-colors min-w-0 ${
-                isSelected
-                  ? 'border-[var(--accent)] bg-[var(--bg-elevated)]'
-                  : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-elevated)]'
-              }`}
+              className={`scanner-item${isSelected ? ' is-selected' : ''}`}
               aria-pressed={isSelected}
               title={`Xem biểu đồ nến ${item.pair}`}
             >
-              <div className="flex items-center justify-between gap-2 min-w-0">
+              <div className="scanner-item-head">
                 <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
                   <strong className="text-sm font-semibold text-[var(--text-primary)]">
                     {item.pair.replace('-USDT', '')}
                   </strong>
-                  <span className="text-xs text-[var(--text-muted)]">/USDT</span>
+                  <span className="text-[13px] text-[var(--text-muted)]">/USDT</span>
                   {isSelected ? <Pill tone="default">Biểu đồ</Pill> : null}
-                  {pState?.active ? <Pill tone="ok">LONG</Pill> : null}
+                  {pState?.active ? <Pill tone="ok">Đang giữ</Pill> : null}
                 </div>
-                <Pill tone={regimeTone(displayRegime)}>{displayRegime}</Pill>
+                <Pill tone={regimeTone(displayRegime)}>{regimeShort(displayRegime)}</Pill>
               </div>
 
-              <div className="flex items-baseline justify-between gap-2 min-w-0">
+              <div className="scanner-item-price">
                 <span className="font-mono font-semibold text-base tabular-nums text-[var(--text-primary)]">
                   {fmtPrice(item.priceUsd)}
                 </span>
-                <span className={`font-mono text-xs font-semibold tabular-nums ${changeCls}`}>
+                <span className={`font-mono text-[13px] font-semibold tabular-nums ${changeCls}`}>
                   {fmtChange(item.change24hPct)} (24h)
                 </span>
               </div>
 
-              <div className="flex items-center justify-between gap-2 pt-1 border-t border-[var(--border-subtle)] min-w-0">
-                <span className="text-xs font-mono text-[var(--text-muted)] truncate">
+              <div className="scanner-item-foot">
+                <span className="text-[13px] font-mono text-[var(--text-muted)]">
                   {item.low24h !== null && item.high24h !== null
-                    ? `L ${fmtPrice(item.low24h)} · H ${fmtPrice(item.high24h)}`
+                    ? `Thấp ${fmtPrice(item.low24h)} · Cao ${fmtPrice(item.high24h)}`
                     : token === ''
-                      ? 'Cần token để quét giá'
-                      : 'Đang tải 24h…'}
+                      ? 'Cần kết nối để quét giá'
+                      : 'Đang tải dữ liệu 24h…'}
                 </span>
                 {isActive ? (
-                  <Pill tone="ok">Đang chạy</Pill>
+                  <Pill tone="ok">Đang giao dịch</Pill>
                 ) : (
                   <span onClick={(e) => e.stopPropagation()}>
                     <Btn
@@ -177,7 +157,7 @@ export function MarketScannerBar({
                       onClick={() => void handleActivate(pairKey)}
                       title={`Chuyển bot sang giao dịch cặp ${pairKey}`}
                     >
-                      {activatingPair === pairKey ? 'Đang đổi…' : 'Chạy cặp này'}
+                      {activatingPair === pairKey ? 'Đang đổi…' : 'Chọn cặp này'}
                     </Btn>
                   </span>
                 )}
@@ -186,9 +166,7 @@ export function MarketScannerBar({
           );
         })}
       </div>
-      {actionMsg !== null ? (
-        <div className="text-xs text-[var(--accent)] px-1">{actionMsg}</div>
-      ) : null}
+      {actionMsg !== null ? <div className="text-[13px] text-[var(--accent)] px-1">{actionMsg}</div> : null}
     </section>
   );
 }

@@ -84,7 +84,7 @@ export function NotesSection({
     <Section
       id="notes"
       title="Ghi chú nguồn — vì sao có mọi giá trị “—”"
-      subtitle="gộp notes của /api/status + /api/market + /api/ledger (brief §2). Mỗi dòng là LÝ DO của (các) giá trị đang để trống; không có dòng nào nghĩa là mọi nguồn đều đọc được."
+      subtitle="Gộp ghi chú của /api/status, /api/market và /api/ledger. Mỗi dòng giải thích vì sao có giá trị đang để trống; không có dòng nào nghĩa là mọi nguồn đều đọc được."
       scroll
     >
       <table>

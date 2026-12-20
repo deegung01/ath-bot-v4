@@ -17,10 +17,10 @@
  * `/api/candles` 60 s hoặc ngay khi đổi `tf` · `/api/alerts` 15 s; tab ẩn ⇒ bộ đếm chung TẠM DỪNG (`poll.ts`).
  */
 
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 
 import { Header, type DashboardTab } from './Header';
-import { describeFailure, getApiBase } from './api';
+import { describeFailure, getApiBase, updateRuntimeConfig } from './api';
 import { CANDLE_BARS } from './chart/tv';
 import { DecisionCard } from './components/DecisionCard';
 import { EventLogTicker } from './components/EventLogTicker';
@@ -96,7 +96,7 @@ export default function App(): ReactNode {
   const [draft, setDraft] = useState('');
   const [token, setToken] = useState('');
   const [selectedNetwork, setSelectedNetwork] = useState<string | null>(null);
-  const [chartPair, setChartPair] = useState<SupportedTradingPair>('CBBTC-USDT');
+  const [chartPair, setChartPair] = useState<SupportedTradingPair | null>(null);
   const [tf, setTf] = useState('4H');
   const [range, setRange] = useState('today');
   const [activeTab, setActiveTab] = useState<DashboardTab>('overview');
@@ -105,7 +105,6 @@ export default function App(): ReactNode {
   const visible = useVisibility();
   const isOverview = activeTab === 'overview';
   const needsLiveMarket = isOverview || activeTab === 'telemetry';
-  const chartPairSyncedRef = useRef(false);
 
   const clearUrlHashIfPresent = (): void => {
     if (window.location.hash && window.location.hash !== '') {
@@ -160,16 +159,29 @@ export default function App(): ReactNode {
     LEDGER_POLL_MS,
     token
   );
+  // Đọc danh sách cặp/cấu hình trước để chọn đúng cặp mặc định theo runtime (không đoán cứng CBBTC-USDT).
+  const scanner = usePoll<MarketScannerPayload>(isOverview ? '/api/market/scanner' : null, ALERTS_POLL_MS, token);
+  const configSummary = usePoll<ConfigSummaryPayload>(
+    isOverview || activeTab === 'swap' ? '/api/config/summary' : null,
+    SLOW_META_POLL_MS,
+    token
+  );
+  const activePair = configSummary.data?.tradingPair ?? scanner.data?.activePair ?? 'ETH-USDT';
+  const pairReady = chartPair !== null || configSummary.data !== null || scanner.data !== null;
+  const effectivePair: SupportedTradingPair = chartPair ?? (isSupportedPair(activePair) ? activePair : 'ETH-USDT');
+
   const candles = usePoll<CandlesPayload>(
-    needsLiveMarket
-      ? `/api/candles?tf=${encodeURIComponent(tf)}&bars=${CANDLE_BARS}&pair=${encodeURIComponent(chartPair)}`
+    needsLiveMarket && pairReady
+      ? `/api/candles?tf=${encodeURIComponent(tf)}&bars=${CANDLE_BARS}&pair=${encodeURIComponent(effectivePair)}`
       : null,
     CANDLES_POLL_MS,
     token
   );
   const alerts = usePoll<AlertsPayload>(needsLiveMarket ? '/api/alerts' : null, ALERTS_POLL_MS, token);
   const v4Signal = usePoll<V4SignalPayload>(
-    needsLiveMarket || activeTab === 'swap' ? `/api/v4/signal?pair=${encodeURIComponent(chartPair)}` : null,
+    (needsLiveMarket || activeTab === 'swap') && pairReady
+      ? `/api/v4/signal?pair=${encodeURIComponent(effectivePair)}`
+      : null,
     MARKET_POLL_MS,
     token
   );
@@ -180,23 +192,7 @@ export default function App(): ReactNode {
     SLOW_META_POLL_MS,
     token
   );
-  const scanner = usePoll<MarketScannerPayload>(isOverview ? '/api/market/scanner' : null, ALERTS_POLL_MS, token);
-  const configSummary = usePoll<ConfigSummaryPayload>(
-    isOverview || activeTab === 'swap' ? '/api/config/summary' : null,
-    SLOW_META_POLL_MS,
-    token
-  );
   const readiness = usePoll<ExecutionReadinessPayload>(isOverview ? '/api/execution/readiness' : null, SLOW_META_POLL_MS, token);
-  const activePair = configSummary.data?.tradingPair ?? scanner.data?.activePair ?? 'ETH-USDT';
-
-  useEffect(() => {
-    if (chartPairSyncedRef.current) return;
-    const remotePair = configSummary.data?.tradingPair ?? scanner.data?.activePair;
-    if (typeof remotePair === 'string' && isSupportedPair(remotePair)) {
-      chartPairSyncedRef.current = true;
-      setChartPair(remotePair);
-    }
-  }, [configSummary.data, scanner.data]);
 
   const unauthorized = status.error !== null && status.error.status === 401 ? describeFailure(status.error) : null;
 
@@ -213,12 +209,40 @@ export default function App(): ReactNode {
     market.refresh();
     v4Signal.refresh();
   };
+  /** Đổi cặp bot đang giao dịch trực tiếp từ Tổng quan (PATCH runtime config). */
+  const setTradingPair = async (pair: SupportedTradingPair): Promise<void> => {
+    if (token === '') throw new Error('Chưa kết nối API token');
+    const controller = new AbortController();
+    await updateRuntimeConfig(token, { tradingPair: pair }, controller.signal);
+    setChartPair(pair);
+    configSummary.refresh();
+    scanner.refresh();
+    v4Portfolio.refresh();
+    v4Signal.refresh();
+    status.refresh();
+  };
 
   const modeLabel = (status.data?.mode ?? 'PAPER').toUpperCase();
   const isHalted = Boolean(status.data?.halted);
-  const netLabel = selectedNetwork ?? status.data?.network ?? market.data?.swap?.network ?? 'Solana';
-  const solReserveText =
-    typeof status.data?.solReserve === 'number' ? `${status.data.solReserve.toFixed(4)} SOL` : 'Bảo vệ 0.01 SOL';
+  const netRaw = String(
+    selectedNetwork ?? status.data?.network ?? configSummary.data?.network ?? market.data?.swap?.network ?? ''
+  ).toLowerCase();
+  const isSolana = netRaw.includes('solana');
+  const netLabel = isSolana ? 'Solana' : netRaw.includes('arb') ? 'Arbitrum One' : netRaw || '—';
+  const stratRaw = String(
+    configSummary.data?.strategyVersion ?? status.data?.strategyVersion ?? v4Signal.data?.strategyVersion ?? ''
+  ).toUpperCase();
+  const stratLabel = stratRaw === '' ? '' : stratRaw.startsWith('V') ? stratRaw : `V${stratRaw}`;
+  const brandSub = stratLabel === '' ? 'Quant Trading Engine' : `${stratLabel} · ${netLabel}`;
+  const networkFeeText = isSolana
+    ? typeof status.data?.solReserve === 'number'
+      ? `${status.data.solReserve.toFixed(4)} SOL`
+      : 'Bảo vệ 0.01 SOL'
+    : typeof status.data?.gasReserveUsd === 'number'
+      ? `$${status.data.gasReserveUsd.toFixed(3)}`
+      : typeof status.data?.gasGwei === 'number'
+        ? `${status.data.gasGwei.toFixed(2)} gwei`
+        : '—';
 
   return (
     <div className="v5-shell">
@@ -227,7 +251,7 @@ export default function App(): ReactNode {
           <div className="v5-brand-icon">A</div>
           <div>
             <div className="v5-brand-name">ATH Bot</div>
-            <div className="v5-brand-sub">Solana Quant V4.2</div>
+            <div className="v5-brand-sub">{brandSub}</div>
           </div>
         </div>
 
@@ -306,7 +330,7 @@ export default function App(): ReactNode {
         <button
           type="button"
           className="v5-nav-btn"
-          style={{ borderColor: 'rgba(255,255,255,0.08)', justifyContent: 'center' }}
+          style={{ borderColor: 'var(--border-default)', justifyContent: 'center' }}
           onClick={() => {
             const nextPro = !proMode;
             setProMode(nextPro);
@@ -320,22 +344,24 @@ export default function App(): ReactNode {
 
         <div className="v5-side-meta">
           <div className="v5-status-row">
-            <span className={`v5-dot${isHalted ? ' paused' : health.error ? ' bad' : ''}`} />
-            <span>{isHalted ? 'Đã dừng khẩn cấp' : health.error ? 'Mất kết nối' : 'Đang chạy tự động'}</span>
+            <span className={`v5-dot${token === '' ? ' off' : isHalted ? ' paused' : health.error ? ' bad' : ''}`} />
+            <span>
+              {token === '' ? 'Chưa kết nối' : isHalted ? 'Đã dừng khẩn cấp' : health.error ? 'Mất kết nối' : 'Đang chạy tự động'}
+            </span>
           </div>
           <div className="v5-side-kv">
             <span>Chế độ</span>
-            <strong style={{ color: modeLabel === 'LIVE' ? '#f59e0b' : '#10b981' }}>
-              {modeLabel === 'LIVE' ? 'Tiền thật (LIVE)' : 'Thử nghiệm'}
+            <strong style={{ color: token === '' ? 'var(--text-muted)' : modeLabel === 'LIVE' ? 'var(--semantic-warning)' : 'var(--semantic-success)' }}>
+              {token === '' ? '—' : modeLabel === 'LIVE' ? 'Tiền thật (LIVE)' : 'Thử nghiệm'}
             </strong>
           </div>
           <div className="v5-side-kv">
             <span>Mạng</span>
-            <strong>{netLabel}</strong>
+            <strong>{token === '' ? '—' : netLabel}</strong>
           </div>
           <div className="v5-side-kv">
             <span>Phí mạng</span>
-            <strong>{solReserveText}</strong>
+            <strong>{token === '' ? '—' : networkFeeText}</strong>
           </div>
         </div>
       </aside>
@@ -409,11 +435,11 @@ export default function App(): ReactNode {
               Chào mừng đến với ATH Bot
             </h2>
             <p className="text-sm m-0 text-[var(--text-secondary)]">
-              Để bảo vệ tài khoản của bạn, Dashboard chỉ hiển thị dữ liệu sau khi bạn dán mã kết nối từ ứng dụng <strong>ATH-Bot.exe</strong>:
+              Để bảo vệ tài khoản của bạn, Dashboard cần mã kết nối từ ứng dụng <strong>ATH-Bot.exe</strong>:
             </p>
             <ol className="text-sm m-0 pl-5 flex flex-col gap-1.5 text-[var(--text-primary)]">
-              <li>Mở cửa sổ <strong>ATH-Bot.exe</strong> trên máy tính và bấm nút <strong>&quot;Chép API Token&quot;</strong>.</li>
-              <li>Dán mã vừa chép vào ô <strong>Kết nối API</strong> ở thanh trên cùng, rồi bấm <strong>Áp dụng</strong>.</li>
+              <li>Mở <strong>ATH-Bot.exe</strong> và bấm <strong>&quot;Mở Dashboard&quot;</strong> — app tự đăng nhập, không cần dán mã.</li>
+              <li>Nếu mở Dashboard thủ công bằng trình duyệt: bấm <strong>&quot;Chép mã đăng nhập&quot;</strong> trong ATH-Bot.exe, dán vào ô <strong>Kết nối API</strong> ở trên rồi bấm <strong>Áp dụng</strong>.</li>
             </ol>
             <p className="text-xs m-0 text-[var(--text-muted)]">
               Mặc định bot chạy ở chế độ <strong>Thử nghiệm (PAPER)</strong> — hoàn toàn an toàn, không dùng tiền thật.
@@ -430,15 +456,16 @@ export default function App(): ReactNode {
             v4Portfolio={v4Portfolio}
             v4Signal={v4Signal}
             scanner={scanner}
-            chartPair={chartPair}
+            chartPair={effectivePair}
             activePair={activePair}
+            strategyVersion={configSummary.data?.strategyVersion ?? status.data?.strategyVersion ?? null}
             tf={tf}
             nowMs={nowMs}
             onSelectPair={(p) => {
-              chartPairSyncedRef.current = true;
               setChartPair(p);
             }}
             onTfChange={setTf}
+            onSetTradingPair={setTradingPair}
           />
         )}
 
@@ -464,14 +491,12 @@ export default function App(): ReactNode {
               token={token}
               scanner={scanner}
               v4Portfolio={v4Portfolio}
-              selectedPair={chartPair}
+              selectedPair={effectivePair}
               activePair={activePair}
               onSelectPair={(p) => {
-                chartPairSyncedRef.current = true;
                 setChartPair(p);
               }}
               onActivated={(pair) => {
-                chartPairSyncedRef.current = true;
                 setChartPair(pair);
                 scanner.refresh();
                 configSummary.refresh();
@@ -487,19 +512,16 @@ export default function App(): ReactNode {
                   <div className="flex items-center justify-between gap-2 flex-wrap min-w-0">
                     <div className="flex items-center gap-2 flex-wrap min-w-0">
                       <h2 className="lbl m-0">
-                        {chartPair.replace('-', ' / ')} · {tf}
+                        {effectivePair.replace('-', ' / ')} · {tf}
                       </h2>
-                      <Pill tone={activePair === chartPair ? 'ok' : 'default'}>
-                        {activePair === chartPair ? 'Cặp đang chạy' : 'Xem trước'}
+                      <Pill tone={activePair === effectivePair ? 'ok' : 'default'}>
+                        {activePair === effectivePair ? 'Cặp đang chạy' : 'Xem trước'}
                       </Pill>
                     </div>
-                    {proMode ? (
-                      <Pill title="Chiến lược V4.2 · Trend-Rider 4H">V4.2 · Trend-Rider</Pill>
-                    ) : null}
                   </div>
                   <TradingViewWrapper
                     compact
-                    pair={chartPair}
+                    pair={effectivePair}
                     candles={candles}
                     tf={tf}
                     onTfChange={setTf}
@@ -530,7 +552,7 @@ export default function App(): ReactNode {
 
               <aside className="col" aria-label="Tài khoản và sổ lệnh giao dịch">
                 {proMode ? (
-                  <>
+                  <section className="card pro-side-stack" aria-label="Cấu hình nhanh và tài khoản">
                     <QuickPresetsCard
                       token={token}
                       configSummary={configSummary.data}
@@ -550,7 +572,7 @@ export default function App(): ReactNode {
                       nowMs={nowMs}
                       onRefresh={refreshStatus}
                     />
-                  </>
+                  </section>
                 ) : null}
                 <TradesTable poll={ledger} orders={orders} range={range} onRangeChange={setRange} nowMs={nowMs} />
               </aside>
@@ -575,26 +597,27 @@ export default function App(): ReactNode {
           />
         )}
 
-        {/* TAB 3: KỸ THUẬT / TELEMETRY — Giữ nguyên 100% 11 khối neo id và Event Log Ticker */}
+        {/* TAB 3: KỸ THUẬT / TELEMETRY — gọn theo từng mục có thể mở */}
         {activeTab === 'telemetry' && (
           <>
-            <div className="flex items-center justify-between gap-md flex-wrap mb-sm min-w-0">
-              <div className="flex items-center gap-3 flex-wrap">
-                <h2 className="appendix-title m-0 p-0 border-0">
-                  Chẩn đoán Hệ thống &amp; Telemetry (Chi tiết kỹ thuật)
-                </h2>
-                <TelegramWidget token={token} nowMs={nowMs} />
+            <div className="flex items-start justify-between gap-3 flex-wrap min-w-0">
+              <div className="min-w-0">
+                <h2 className="appendix-title m-0 p-0 border-0">Kỹ thuật (Telemetry)</h2>
+                <p className="s m-0">Số liệu chẩn đoán chi tiết — bấm từng mục để mở. Dữ liệu chỉ đọc từ máy này.</p>
               </div>
-              <Btn
-                small
-                onClick={() => {
-                  clearUrlHashIfPresent();
-                  setActiveTab('overview');
-                  window.scrollTo({ top: 0, behavior: 'smooth' });
-                }}
-              >
-                ← Quay lại Tổng quan
-              </Btn>
+              <div className="flex items-center gap-2 flex-wrap">
+                <TelegramWidget token={token} nowMs={nowMs} />
+                <Btn
+                  small
+                  onClick={() => {
+                    clearUrlHashIfPresent();
+                    setActiveTab('overview');
+                    window.scrollTo({ top: 0, behavior: 'smooth' });
+                  }}
+                >
+                  ← Quay lại Tổng quan
+                </Btn>
+              </div>
             </div>
             <EventLogTicker
               token={token}
@@ -603,26 +626,61 @@ export default function App(): ReactNode {
               alerts={alerts}
               nowMs={nowMs}
             />
-            <div className="dash">
-              <StatusSection poll={status} nowMs={nowMs} />
-              <LatencySection market={market} status={status} nowMs={nowMs} />
-              <PoolSection market={market} explorerBase={ledger.data?.explorer ?? null} />
-              <PricesSection market={market} />
-              <VolumeSection market={market} />
-              <LiquiditySection market={market} />
-              <ChartSection candles={candles} tf={tf} onTfChange={setTf} pair={chartPair} v4Signal={v4Signal} />
-              <SwapSection market={market} />
-              <LedgerSection poll={ledger} range={range} onRangeChange={setRange} nowMs={nowMs} />
-              <AlertsSection alerts={alerts} status={status} />
-              <NotesSection status={status} market={market} ledger={ledger} />
+            <div className="tele-grid">
+              <details className="tele-fold">
+                <summary><span>Trạng thái vận hành</span><span className="tele-hint">Chế độ, tài khoản, gas, cầu dao an toàn</span></summary>
+                <StatusSection poll={status} nowMs={nowMs} />
+              </details>
+              <details className="tele-fold">
+                <summary><span>Độ trễ &amp; tuổi báo giá</span><span className="tele-hint">RPC, nguồn OKX / Kraken, độ tươi của quote</span></summary>
+                <LatencySection market={market} status={status} nowMs={nowMs} />
+              </details>
+              <details className="tele-fold">
+                <summary><span>Pool hiện tại</span><span className="tele-hint">Cặp token, lựa chọn pool, phí</span></summary>
+                <PoolSection market={market} explorerBase={ledger.data?.explorer ?? null} />
+              </details>
+              <details className="tele-fold">
+                <summary><span>Giá tham chiếu &amp; nguồn</span><span className="tele-hint">Giá OKX / Kraken, độ lệch, giá pool</span></summary>
+                <PricesSection market={market} />
+              </details>
+              <details className="tele-fold">
+                <summary><span>Khối lượng 24h</span><span className="tele-hint">Volume nến 1H đã đóng</span></summary>
+                <VolumeSection market={market} />
+              </details>
+              <details className="tele-fold">
+                <summary><span>Thanh khoản pool</span><span className="tele-hint">TVL spot và độ sâu thanh khoản</span></summary>
+                <LiquiditySection market={market} />
+              </details>
+              <details className="tele-fold">
+                <summary><span>Biểu đồ nến</span><span className="tele-hint">Lightweight Charts nội bộ</span></summary>
+                <ChartSection candles={candles} tf={tf} onTfChange={setTf} pair={effectivePair} v4Signal={v4Signal} />
+              </details>
+              <details className="tele-fold">
+                <summary><span>Chi tiết một lệnh swap</span><span className="tele-hint">Mô hình chi phí từng bước</span></summary>
+                <SwapSection market={market} />
+              </details>
+              <details className="tele-fold">
+                <summary><span>Sổ lệnh</span><span className="tele-hint">Dữ liệu SQLite chỉ-đọc</span></summary>
+                <LedgerSection poll={ledger} range={range} onRangeChange={setRange} nowMs={nowMs} />
+              </details>
+              <details className="tele-fold">
+                <summary><span>Cảnh báo</span><span className="tele-hint">Báo cáo lượt chạy gần nhất</span></summary>
+                <AlertsSection alerts={alerts} status={status} />
+              </details>
+              <details className="tele-fold">
+                <summary><span>Ghi chú nguồn</span><span className="tele-hint">Vì sao có giá trị “—”</span></summary>
+                <NotesSection status={status} market={market} ledger={ledger} />
+              </details>
             </div>
           </>
         )}
 
-        {/* TAB 4: MÔ PHỎNG V4 (BACKTEST, PURGED WFO & WHAT-IF SIMULATOR) */}
+        {/* TAB 4: MÔ PHỎNG V4 (BACKTEST LỊCH SỬ) */}
         {activeTab === 'simulator' && (
           <V4SimulatorView
             token={token}
+            defaultPair={activePair}
+            network={status.data?.network ?? configSummary.data?.network ?? null}
             onBack={() => {
               clearUrlHashIfPresent();
               setActiveTab('overview');
@@ -636,6 +694,8 @@ export default function App(): ReactNode {
           <ServiceCenterView
             token={token}
             license={license}
+            lite={!proMode}
+            network={status.data?.network ?? null}
             onRefreshAll={() => {
               health.refresh();
               status.refresh();

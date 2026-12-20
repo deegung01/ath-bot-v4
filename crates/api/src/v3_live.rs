@@ -1,6 +1,7 @@
-//! `GET /api/v3/signal` & `GET /api/v3/backtest` — Live V3 Tactical Signal & Historical Backtest.
+//! `GET /api/v3/signal` & `GET /api/v3/backtest` — route V3 legacy đã ngừng phục vụ công khai.
 //!
-//! Non-mutating read preview for Dashboard (both Local SQLite & Cloud Supabase).
+//! Chiến lược V3 cũ đã bị xóa khỏi API; mọi request đã xác thực nhận 410 `strategy_retired`.
+//! Signal/backtest canonical dùng `GET /api/v4/signal` và `POST /api/v4/backtest`.
 
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
@@ -17,6 +18,7 @@ use crate::app::{ok_json, require_token, AppState};
 use crate::supabase::SupabaseConfig;
 
 #[derive(Debug, Deserialize)]
+#[allow(dead_code)]
 pub struct BacktestQuery {
     pub bars: Option<String>,
     pub equity: Option<String>,
@@ -51,32 +53,10 @@ pub async fn v3_signal_handler(
     if let Some(reject) = require_token(&state, &headers) {
         return reject;
     }
-
-    let ov = state.runtime_v3.read().await.clone();
-    let cache_key = format!(
-        "{}:{}:{}:{:.2}:{:.0}:{:.0}:{:.0}:{:.3}",
-        ov.trading_pair,
-        ov.strategy_profile.as_str(),
-        match ov.capital_mode {
-            engine::v3_engine::CapitalMode::Auto => "AUTO",
-            engine::v3_engine::CapitalMode::Manual => "MANUAL",
-        },
-        ov.order_size_pct,
-        ov.hard_sl_bps,
-        ov.trail_activate_bps,
-        ov.trail_distance_bps,
-        ov.max_gas_usd,
-    );
-    let state_for_build = state.clone();
-    crate::app::serve_cached(&state, &state.cache.v3_signal, cache_key, move || async move {
-        let payload: Value = tokio::task::spawn_blocking(move || build_v3_signal(&state_for_build))
-            .await
-            .unwrap_or_else(|e| json!({ "error": "v3_signal_join_err", "detail": e.to_string() }));
-        Ok(payload)
-    })
-    .await
+    crate::v4_live::strategy_retired_gone_response()
 }
 
+#[allow(dead_code)]
 fn build_v3_signal(state: &AppState) -> Value {
     let overrides = state.runtime_v3.blocking_read().clone();
     let mut cfg = V3Config::from_env(&state.env);
@@ -327,71 +307,19 @@ fn build_v3_signal(state: &AppState) -> Value {
     })
 }
 
-/// `GET /api/v3/backtest?bars=1000&equity=1000&capitalMode=AUTO` (`bars` clamped `100..=1500`, `equity` clamped `10.0..=1_000_000.0`).
+/// `GET /api/v3/backtest` — route V3 legacy đã ngừng phục vụ công khai (410 `strategy_retired`).
 pub async fn v3_backtest_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Query(query): Query<BacktestQuery>,
+    Query(_query): Query<BacktestQuery>,
 ) -> Response {
     if let Some(reject) = require_token(&state, &headers) {
         return reject;
     }
-
-    let bars = query
-        .bars
-        .as_deref()
-        .and_then(|raw| raw.trim().parse::<usize>().ok())
-        .unwrap_or(1000)
-        .clamp(100, 17_520);
-
-    let equity = query
-        .equity
-        .as_deref()
-        .and_then(|raw| raw.trim().parse::<f64>().ok())
-        .filter(|v| v.is_finite())
-        .unwrap_or(1_000.0)
-        .clamp(10.0, 1_000_000.0);
-
-    let capital_mode_override = query.capital_mode.as_deref().and_then(|raw| {
-        let trimmed = raw.trim();
-        if trimmed.eq_ignore_ascii_case("AUTO") {
-            Some(engine::v3_engine::CapitalMode::Auto)
-        } else if trimmed.eq_ignore_ascii_case("MANUAL") {
-            Some(engine::v3_engine::CapitalMode::Manual)
-        } else {
-            None
-        }
-    });
-
-    let strategy_profile_override = query
-        .strategy_profile
-        .as_deref()
-        .and_then(engine::v3_engine::StrategyProfile::from_str);
-
-    let pair_override = query
-        .pair
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| crate::feeds::normalize_trading_pair(s).0.to_string());
-
-    let state_clone = state.clone();
-    let payload = crate::app::blocking("v3-backtest", move || {
-        build_v3_backtest(
-            &state_clone,
-            bars,
-            equity,
-            capital_mode_override,
-            pair_override,
-            strategy_profile_override,
-        )
-    })
-    .await
-    .unwrap_or_else(|e| json!({ "error": "v3_backtest_join_err", "detail": e }));
-
-    ok_json(payload)
+    crate::v4_live::strategy_retired_gone_response()
 }
 
+#[allow(dead_code)]
 pub fn build_v3_backtest(
     state: &AppState,
     bars: usize,
@@ -525,7 +453,18 @@ fn build_market_scanner(state: &AppState) -> Value {
         .map(|pair_str| {
             let pair = pair_str.as_str();
             let active = pair == active_pair;
-            match state.feeds.consensus_candles_for_pair(pair, "1H", 26, cap_bps) {
+            // Cặp xStock không phải active: chỉ đọc cache SQLite (không gọi GeckoTerminal)
+            // để scanner không đốt hết quota 5 req/phút của /api/candles cặp đang chạy.
+            let candle_res = if !active && crate::feeds::is_dex_only_pair(pair) {
+                state
+                    .feeds
+                    .consensus_candles_cached_only(&db_path, &net_str, pair, "1H", 26, now_ms)
+            } else {
+                state
+                    .feeds
+                    .consensus_candles_cached(&db_path, &net_str, pair, "1H", 26, cap_bps, now_ms)
+            };
+            match candle_res {
                 Ok(res) if !res.candles.is_empty() => {
                     let mut candles = res.candles;
                     candles.sort_by_key(|c| c.ts_ms);
@@ -614,15 +553,24 @@ fn build_market_scanner(state: &AppState) -> Value {
                     })
                 }
                 _ => {
-                    let mid_px = state
-                        .feeds
-                        .pair_consensus_mid(pair, cap_bps, now_ms)
-                        .price
-                        .filter(|p| p.is_finite() && *p > 0.0);
+                    // DEX-only pairs: 1 request DexScreener cho cả giá + %24h (không chạm GeckoTerminal).
+                    let (price_usd, change_24h_pct) = if crate::feeds::is_dex_only_pair(pair) {
+                        match state.feeds.dexscreener_snapshot_for_pair(pair) {
+                            Some((px, ch)) => (Some(px), ch),
+                            None => (None, None),
+                        }
+                    } else {
+                        let mid_px = state
+                            .feeds
+                            .pair_consensus_mid(pair, cap_bps, now_ms)
+                            .price
+                            .filter(|p| p.is_finite() && *p > 0.0);
+                        (mid_px, None)
+                    };
                     json!({
                         "pair": pair,
-                        "priceUsd": mid_px,
-                        "change24hPct": Value::Null,
+                        "priceUsd": price_usd,
+                        "change24hPct": change_24h_pct,
                         "high24h": Value::Null,
                         "low24h": Value::Null,
                         "regime": if is_v4 { "BEAR_SHIELD" } else { "SIDEWAY" },
@@ -849,10 +797,15 @@ pub async fn paper_reset_handler(
             );
             let _ = engine::db::set_runtime_config(
                 &conn,
-                "v4_portfolio_peak_equity_usd",
+                crate::v4_worker::PORTFOLIO_PEAK_KEY,
                 &format!("{eq:.6}"),
                 now_ms,
             );
+            // Reset DD-halt / re-arm + equity-history (vol-targeting) để chu kỳ paper mới bắt đầu sạch.
+            let _ = engine::db::delete_runtime_config(&conn, crate::v4_worker::PORTFOLIO_EQUITY_HISTORY_KEY);
+            let _ = engine::db::delete_runtime_config(&conn, crate::v4_worker::PORTFOLIO_DD_HALTED_SINCE_KEY);
+            let _ = engine::db::delete_runtime_config(&conn, crate::v4_worker::PORTFOLIO_DD_REARM_STREAK_KEY);
+            let _ = engine::db::delete_runtime_config(&conn, crate::v4_worker::PORTFOLIO_DD_REARM_LAST_DAY_KEY);
             engine::db::save_pair_state(&conn, net.as_str(), canonical_pair, &new_v4_state, now_ms)
                 .map_err(|e| format!("paper_reset_save_pair_state: {e}"))?;
             let _ = conn.execute("DELETE FROM trades WHERE mode = 'PAPER'", []);
@@ -1029,32 +982,6 @@ mod tests {
         let _ = handle.join();
     }
 
-    fn uptrend_and_trailing_candles() -> Vec<(i64, f64, f64, f64, f64)> {
-        let hour_ms: i64 = 3_600_000;
-        let start_ts: i64 = 1_760_000_000_000;
-        let mut out = Vec::with_capacity(518);
-        let mut c = 2_000.0_f64;
-        for i in 0..510usize {
-            let step = if i < 498 { 0.15 } else { 0.50 };
-            if i > 0 {
-                c += step;
-            }
-            out.push((start_ts + (i as i64) * hour_ms, c - 0.5, c + 1.0, c + 0.1, c));
-        }
-        let last_c = c;
-        let entry_c = last_c + 1.5;
-        out.push((start_ts + 510 * hour_ms, last_c - 2.0, last_c + 3.0, last_c - 4.8, entry_c));
-        let mut peak_h = entry_c;
-        for step in 1..=6i64 {
-            let rc = entry_c * (1.0 + step as f64 * 0.015);
-            peak_h = rc + 5.0;
-            out.push((start_ts + (510 + step) * hour_ms, rc - 5.0, peak_h, rc - 6.0, rc));
-        }
-        let stop_hit = peak_h * 0.965;
-        out.push((start_ts + 517 * hour_ms, peak_h - 10.0, peak_h - 5.0, stop_hit, stop_hit + 5.0));
-        out
-    }
-
     async fn call_route(app: axum::Router, uri: &str, auth: Option<&str>) -> (StatusCode, Value) {
         let mut builder = HttpRequest::builder().uri(uri);
         if let Some(a) = auth {
@@ -1085,123 +1012,60 @@ mod tests {
             assert_eq!(st_bad, StatusCode::UNAUTHORIZED, "{route}");
             let (st_q, _) = call_route(app.clone(), &format!("{route}?token={}", state.token), None).await;
             assert_eq!(st_q, StatusCode::UNAUTHORIZED, "{route}");
-            let (st_ok, _) = call_route(app.clone(), route, Some(&bearer)).await;
-            assert_eq!(st_ok, StatusCode::OK, "{route}");
+        }
+        let (st_ok, _) = call_route(app.clone(), "/api/telegram/status", Some(&bearer)).await;
+        assert_eq!(st_ok, StatusCode::OK);
+        for route in ["/api/v3/signal", "/api/v3/backtest"] {
+            let (st_retired, body) = call_route(app.clone(), route, Some(&bearer)).await;
+            assert_eq!(st_retired, StatusCode::GONE, "{route}");
+            assert_eq!(body["error"], "strategy_retired", "{route}");
+            assert_eq!(body["message"], crate::v4_live::STRATEGY_RETIRED_MESSAGE, "{route}");
         }
     }
 
     #[tokio::test]
-    async fn v3_backtest_under_505_bars_returns_buy_hold_and_warmup_note() {
-        let hour_ms: i64 = 3_600_000;
-        let candles: Vec<(i64, f64, f64, f64, f64)> = (0..120i64)
-            .map(|i| {
-                let c = 2_000.0 + i as f64 * 2.0;
-                (1_760_000_000_000 + i * hour_ms, c - 1.0, c + 2.0, c - 2.0, c)
-            })
-            .collect();
-        let (base_url, handle) = spawn_mock_candle_server(candles);
-
-        let mut state = test_state();
-        let mut env = (*state.env).clone();
-        env.insert("OKX_API_BASE".to_string(), base_url.clone());
-        env.insert("KRAKEN_API_BASE".to_string(), base_url.clone());
-        state.feeds = Arc::new(crate::feeds::Feeds::from_env_map(&env).unwrap());
-        state.env = Arc::new(env);
-
+    async fn v3_backtest_route_is_retired_with_strategy_retired() {
+        let state = test_state();
         let app = router(state.clone());
         let bearer = format!("Bearer {}", state.token);
+
         let (status, body) = call_route(app, "/api/v3/backtest?bars=1000", Some(&bearer)).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["strategyVersion"], "V3");
-        assert_eq!(body["timeframe"], "1H");
-        assert_eq!(body["candlesLoaded"], 120);
-        assert_eq!(body["warmupRequired"], 505);
-        assert_eq!(body["warmupReady"], false);
-        assert_eq!(body["trades"].as_array().unwrap().len(), 0);
-        assert_eq!(body["summary"]["finalEquityUsd"], body["summary"]["initialEquityUsd"]);
-        assert!(body["summary"]["buyHoldFinalUsd"].as_f64().unwrap() > 1_000.0);
-        assert!(!body["notes"].as_array().unwrap().is_empty());
-
-        stop_mock_server(&base_url, handle);
+        assert_eq!(status, StatusCode::GONE);
+        assert_eq!(body["error"], "strategy_retired");
+        assert_eq!(body["message"], crate::v4_live::STRATEGY_RETIRED_MESSAGE);
     }
 
     #[tokio::test]
-    async fn v3_backtest_full_run_and_bars_clamping() {
-        let candles = uptrend_and_trailing_candles();
-        let (base_url, handle) = spawn_mock_candle_server(candles);
-
-        let mut state = test_state();
-        let mut env = (*state.env).clone();
-        env.insert("OKX_API_BASE".to_string(), base_url.clone());
-        env.insert("KRAKEN_API_BASE".to_string(), base_url.clone());
-        state.feeds = Arc::new(crate::feeds::Feeds::from_env_map(&env).unwrap());
-        state.env = Arc::new(env);
-
+    async fn v3_backtest_retired_for_all_legacy_strategy_profiles() {
+        let state = test_state();
         let app = router(state.clone());
         let bearer = format!("Bearer {}", state.token);
 
-        // Full >=505 bars run with invalid bars fallback (defaults to 1000)
-        let (status, body) = call_route(app.clone(), "/api/v3/backtest?bars=invalid", Some(&bearer)).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["warmupReady"], true);
-        assert_eq!(body["candlesLoaded"], 518);
-        assert!(body["summary"]["totalTrades"].as_u64().unwrap() >= 1);
-        assert!(body["summary"]["winRatePct"].as_f64().unwrap() > 0.0);
-        assert!(body["summary"]["profitFactor"].as_f64().unwrap() > 0.0);
-        assert_eq!(body["trades"][0]["reason"], "TRAILING_STOP");
-        assert!(body["equityCurve"][510]["ema168"].as_f64().unwrap() > 0.0);
-        assert!(body["equityCurve"][510]["ema480"].as_f64().unwrap() > 0.0);
-
-        // ?bars=10 clamps up to 100
-        let (st_min, b_min) = call_route(app.clone(), "/api/v3/backtest?bars=10", Some(&bearer)).await;
-        assert_eq!(st_min, StatusCode::OK);
-        assert_eq!(b_min["candlesLoaded"], 100);
-        assert_eq!(b_min["warmupReady"], false);
-
-        // ?bars=9999 clamps to <=1500
-        let (st_max, b_max) = call_route(app, "/api/v3/backtest?bars=9999", Some(&bearer)).await;
-        assert_eq!(st_max, StatusCode::OK);
-        assert_eq!(b_max["candlesLoaded"], 518);
-
-        stop_mock_server(&base_url, handle);
+        for profile in ["HYBRID", "TREND_ONLY", "RANGE_MR", "GRID"] {
+            let uri = format!("/api/v3/backtest?bars=1000&strategyProfile={profile}");
+            let (status, body) = call_route(app.clone(), &uri, Some(&bearer)).await;
+            assert_eq!(status, StatusCode::GONE, "{profile}");
+            assert_eq!(body["error"], "strategy_retired", "{profile}");
+        }
     }
 
     #[tokio::test]
-    async fn v3_backtest_accepts_equity_and_capital_mode_params() {
-        let candles = uptrend_and_trailing_candles();
-        let (base_url, handle) = spawn_mock_candle_server(candles);
-
-        let mut state = test_state();
-        let mut env = (*state.env).clone();
-        env.insert("OKX_API_BASE".to_string(), base_url.clone());
-        env.insert("KRAKEN_API_BASE".to_string(), base_url.clone());
-        state.feeds = Arc::new(crate::feeds::Feeds::from_env_map(&env).unwrap());
-        state.env = Arc::new(env);
-
+    async fn v3_backtest_retired_regardless_of_query_params() {
+        let state = test_state();
         let app = router(state.clone());
         let bearer = format!("Bearer {}", state.token);
 
-        let (st, body) = call_route(
-            app.clone(),
+        for uri in [
+            "/api/v3/backtest?bars=invalid",
+            "/api/v3/backtest?bars=10",
+            "/api/v3/backtest?bars=9999",
             "/api/v3/backtest?bars=600&equity=10000&capitalMode=AUTO",
-            Some(&bearer),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-        assert_eq!(body["capitalMode"], "AUTO");
-        assert_eq!(body["summary"]["initialEquityUsd"], 10_000.0);
-
-        let (st_clamped, body_clamped) = call_route(
-            app,
             "/api/v3/backtest?bars=600&equity=5&capitalMode=MANUAL",
-            Some(&bearer),
-        )
-        .await;
-        assert_eq!(st_clamped, StatusCode::OK);
-        assert_eq!(body_clamped["capitalMode"], "MANUAL");
-        assert_eq!(body_clamped["summary"]["initialEquityUsd"], 10.0);
-
-        stop_mock_server(&base_url, handle);
+        ] {
+            let (status, body) = call_route(app.clone(), uri, Some(&bearer)).await;
+            assert_eq!(status, StatusCode::GONE, "{uri}");
+            assert_eq!(body["error"], "strategy_retired", "{uri}");
+        }
     }
 
     #[tokio::test]
@@ -1213,11 +1077,15 @@ mod tests {
             })
             .collect();
         let (base_url, handle) = spawn_mock_candle_server(candles);
+        let dir = std::env::temp_dir().join(format!("ath-scanner-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
 
         let mut state = test_state();
         let mut env = (*state.env).clone();
         env.insert("OKX_API_BASE".to_string(), base_url.clone());
         env.insert("KRAKEN_API_BASE".to_string(), base_url.clone());
+        env.insert("DATA_DIR".to_string(), dir.join("data").display().to_string());
         state.feeds = Arc::new(crate::feeds::Feeds::from_env_map(&env).unwrap());
         state.env = Arc::new(env);
 
@@ -1241,6 +1109,7 @@ mod tests {
         assert_eq!(pairs[2]["pair"], "SOL-USDT");
 
         stop_mock_server(&base_url, handle);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

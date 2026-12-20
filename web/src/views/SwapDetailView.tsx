@@ -104,20 +104,25 @@ export function SwapDetailView({ market, explorerBase, network, v4Signal = null,
 
   return (
     <div className="max-w-[1440px] mx-auto w-full flex flex-col gap-4">
-      {/* Tiêu đề trang + trạng thái mô phỏng + badge mạng + nút điều hướng */}
-      <div className="flex flex-wrap gap-3 items-center justify-between">
-        <div className="flex items-center gap-3 flex-wrap">
+      {/* Tiêu đề trang + trạng thái + nút quay lại */}
+      <div className="flex flex-col gap-2 min-w-0">
+        <div className="flex items-center justify-between gap-3 flex-wrap">
           <h1 className="m-0 text-2xl font-bold tracking-tight text-[var(--color-text-primary)]">
             Chi tiết một lệnh swap
           </h1>
+          <Btn small onClick={onBack} title="Quay lại màn hình Tổng quan">
+            ← Quay lại Tổng quan
+          </Btn>
+        </div>
+        <div className="flex items-center gap-2 flex-wrap">
           <span className={`pill ${simInfo.tone === 'default' ? '' : simInfo.tone}`}>
             {simInfo.text}
           </span>
           <span className="pill">
-            {isSolana ? 'Solana Mainnet (ed25519)' : 'Arbitrum One L2 (EVM)'}
+            {isSolana ? 'Solana Mainnet' : 'Arbitrum One'}
           </span>
           <span className="pill">
-            {stratVersion} · σ* {targetVolPct}% · λK {kellyFraction}
+            {stratVersion} · Rủi ro {targetVolPct}% · Kelly {kellyFraction}
           </span>
           {s?.activeOrderStatus ? (
             <span className={`pill ${s.activeOrderStatus === 'CONFIRMED' ? 'ok' : s.activeOrderStatus === 'FAILED' || s.activeOrderStatus === 'REVERTED' || s.activeOrderStatus === 'EXPIRED' ? 'bad' : 'warn'}`}>
@@ -127,12 +132,7 @@ export function SwapDetailView({ market, explorerBase, network, v4Signal = null,
           <Btn small onClick={market.refresh} disabled={market.loading} title="Đọc lại /api/market ngay bây giờ">
             {market.loading ? 'Đang đọc…' : 'Đọc lại'}
           </Btn>
-        </div>
-        <div className="flex items-center gap-3 flex-wrap">
           <span className="src">Mọi số hạng đều có nhãn + nguồn; thiếu thì hiện “—” kèm lý do</span>
-          <Btn small onClick={onBack} title="Quay lại màn hình Tổng quan">
-            ← Quay lại Tổng quan
-          </Btn>
         </div>
       </div>
 
@@ -141,8 +141,8 @@ export function SwapDetailView({ market, explorerBase, network, v4Signal = null,
         {/* CỘT TRÁI (1.5fr): Thẻ Mô hình chi phí */}
         <section className="card wrap" aria-label="Mô hình chi phí swap">
           <div className="flex items-center justify-between gap-md mb-2 flex-wrap">
-            <p className="lbl m-0">Ma trận mô hình chi phí swap &amp; kinh tế giao dịch</p>
-            <span className="src">Mô hình: {s?.costModel || 'V4 unified economics'}</span>
+            <p className="lbl m-0">Bảng chi tiết chi phí swap</p>
+            <span className="src">Cách tính: phí pool + phí mạng + trượt giá (vào và ra)</span>
           </div>
 
           {/* Thanh phân bổ cấu thành chi phí trực quan (Visual Cost Breakdown Bar) */}
@@ -179,8 +179,8 @@ export function SwapDetailView({ market, explorerBase, network, v4Signal = null,
             </div>
           ) : !s.available ? (
             <>
-              <p className="msg err mb-3">
-                Bảng chi tiết swap để TRỐNG — lý do từ API: {s.reason ?? 'chưa dựng được lệnh swap'}
+              <p className="msg mb-3">
+                Chưa có báo giá swap để dựng bảng chi phí. Bot sẽ tự cập nhật khi đủ dữ liệu thị trường an toàn.
               </p>
               <table>
                 <thead>
@@ -193,16 +193,22 @@ export function SwapDetailView({ market, explorerBase, network, v4Signal = null,
                 <tbody>
                   <tr>
                     <td colSpan={3} className="src py-6 px-2 text-center whitespace-normal break-words">
-                      chưa dựng được lệnh swap ⇒ KHÔNG bịa số nào (kể cả 0). Khi có pool + cỡ lệnh + gas, bảng này sẽ hiển thị đầy đủ các hạng mục.
+                      Bảng chi tiết sẽ hiển thị đầy đủ khi có báo giá pool, cỡ lệnh và phí mạng. Chưa có dữ liệu thì không hiển thị số ước đoán.
                     </td>
                   </tr>
                 </tbody>
               </table>
+              <details className="details-disclosure">
+                <summary>Chi tiết kỹ thuật cho người vận hành</summary>
+                <div className="details-disclosure-body">
+                  <p className="s m-0">{s.reason ?? 'Chưa dựng được lệnh swap.'}</p>
+                </div>
+              </details>
             </>
           ) : (
             <>
               <div className="vscroll">
-                <table>
+                <table className="swap-cost-table">
                 <thead>
                   <tr>
                     <th>Hạng mục</th>
@@ -225,39 +231,39 @@ export function SwapDetailView({ market, explorerBase, network, v4Signal = null,
                   <tr>
                     <td>Lượng vào → ước nhận</td>
                     <td className="n">{`${formattedIn} → ${formattedOut}`}</td>
-                    <td className="src">quote ({isSolana ? 'Jupiter v6' : 'QuoterV2'})</td>
+                    <td className="src">Báo giá pool</td>
                   </tr>
                   <tr>
                     <td>Nhận tối thiểu</td>
                     <td className="n">{minOut}</td>
-                    <td className="src">amountOut × (1 − dung sai trượt)</td>
+                    <td className="src">Sau khi trừ dung sai trượt giá</td>
                   </tr>
                   <tr>
-                    <td>Cỡ lệnh (notionalUsd)</td>
+                    <td>Cỡ lệnh (USD)</td>
                     <td className="n">{s.notionalUsd !== null ? `$${s.notionalUsd.toFixed(2)}` : '—'}</td>
-                    <td className="src">{s.notionalSource || 'config'}</td>
+                    <td className="src">{s.notionalSource && s.notionalSource.includes('MIN_ORDER_USD') ? 'Cỡ lệnh tối thiểu trong cấu hình' : (s.notionalSource || 'Cấu hình')}</td>
                   </tr>
                   <tr>
-                    <td>Decimals vào / ra</td>
+                    <td>Số chữ số thập phân vào / ra</td>
                     <td className="n">{`${s.decimalsIn ?? '—'} / ${s.decimalsOut ?? '—'}`}</td>
-                    <td className="src">allowlist token mint/contract</td>
+                    <td className="src">Danh sách token được phép</td>
                   </tr>
                   <tr>
-                    <td>Định cỡ V4 (Final / Vol×)</td>
+                    <td>Tỷ trọng theo rủi ro</td>
                     <td className="n">
                       {kellySizePct !== null ? `${kellySizePct.toFixed(1)}%` : '—'}
                       {volTargetMult !== null ? ` · ×${volTargetMult.toFixed(2)}` : ''}
                     </td>
-                    <td className="src">v4_sizing (σ* {targetVolPct}% · λK {kellyFraction})</td>
+                    <td className="src">Rủi ro mục tiêu {targetVolPct}% · Kelly {kellyFraction}</td>
                   </tr>
                   {s.activeOrderId || s.activeOrderStatus ? (
                     <tr>
-                      <td>Order FSM</td>
+                      <td>Trạng thái lệnh</td>
                       <td className="n">
                         {s.activeOrderStatus ?? '—'}
                         {s.activeOrderId ? ` (${shortAddrText(s.activeOrderId)})` : ''}
                       </td>
-                      <td className="src">SQLite orders (12-state FSM)</td>
+                      <td className="src">Sổ lệnh nội bộ</td>
                     </tr>
                   ) : null}
 
@@ -270,22 +276,22 @@ export function SwapDetailView({ market, explorerBase, network, v4Signal = null,
                   <tr>
                     <td>Phí pool</td>
                     <td className="n">{s.poolFeeBps !== null ? `${s.poolFeeBps.toFixed(2)} bps` : '—'}</td>
-                    <td className="src">quote (fee tier / AMM pool)</td>
+                    <td className="src">Báo giá pool</td>
                   </tr>
                   <tr>
                     <td>Trượt giá / price impact</td>
                     <td className="n">{s.priceImpactBps !== null ? `${s.priceImpactBps.toFixed(2)} bps` : '—'}</td>
-                    <td className="src">Độ trượt giá thực tế so với mid-market</td>
+                    <td className="src">Chênh lệch so với giá thị trường</td>
                   </tr>
                   <tr>
                     <td>Dung sai trượt (dùng / trần)</td>
                     <td className="n">{`${s.slippageBps ?? '—'} / ${s.maxSlippageBps ?? '—'} bps`}</td>
-                    <td className="src">DEFAULT_SLIPPAGE_BPS / MAX_SLIPPAGE_BPS</td>
+                    <td className="src">Ngưỡng trượt giá đã đặt</td>
                   </tr>
                   <tr>
                     <td>Lệch feed vs quote</td>
                     <td className="n">{s.feedQuoteDeviationBps !== null ? `${s.feedQuoteDeviationBps.toFixed(2)} bps` : '—'}</td>
-                    <td className="src">Bảo vệ lệch giá: so sánh với trần an toàn</td>
+                    <td className="src">Chênh lệch giá tham chiếu so với báo giá</td>
                   </tr>
 
                   {/* NHÓM 3: CHI PHÍ THỰC THI MẠNG ĐA MẠNG ĐỘNG */}
@@ -299,25 +305,25 @@ export function SwapDetailView({ market, explorerBase, network, v4Signal = null,
                       <tr>
                         <td>Phí cơ sở Solana (Base Fee)</td>
                         <td className="n text-[var(--color-trading-green)]">5,000 lamports (0.000005 SOL)</td>
-                        <td className="src">Đặc thù giao thức Solana (5,000 lamports / signature)</td>
+                        <td className="src">Phí cơ bản mỗi chữ ký giao dịch</td>
                       </tr>
                       <tr>
-                        <td>Priority Fee &amp; Compute Units (Solana)</td>
+                        <td>Phí ưu tiên &amp; Compute Units</td>
                         <td className="n">
                           {s.gasUsd !== null ? `$${s.gasUsd.toFixed(6)}` : '—'}
                           {s.gasUnits ? ` · ${s.gasUnits} CU` : ''}
                         </td>
-                        <td className="src">ComputeBudget::setComputeUnitPrice (micro-lamports)</td>
+                        <td className="src">Phí ưu tiên theo Compute Unit</td>
                       </tr>
                       <tr>
                         <td>Jito Bundle &amp; Block Height Expiry</td>
                         <td className="n">
                           {jitoEnabled
                             ? `BẬT${s.jitoTipLamports !== null && s.jitoTipLamports !== undefined ? ` · ${s.jitoTipLamports} lamports` : ''}`
-                            : 'TẮT (Standard RPC)'}
-                          {s.lastValidBlockHeight !== null && s.lastValidBlockHeight !== undefined ? ` · BH ${s.lastValidBlockHeight}` : ''}
+                            : 'TẮT (RPC thường)'}
+                          {s.lastValidBlockHeight !== null && s.lastValidBlockHeight !== undefined ? ` · Khối ${s.lastValidBlockHeight}` : ''}
                         </td>
-                        <td className="src">SOLANA_JITO_ENABLED · lastValidBlockHeight</td>
+                        <td className="src">Cấu hình Jito · hạn khối</td>
                       </tr>
                     </>
                   ) : (
@@ -325,18 +331,18 @@ export function SwapDetailView({ market, explorerBase, network, v4Signal = null,
                       <tr>
                         <td>Phí gas L2 (Arbitrum)</td>
                         <td className="n">{s.gasUsd !== null ? `$${s.gasUsd.toFixed(6)}` : '—'}</td>
-                        <td className="src">chain/gas.ts, đã gồm overhead giao dịch</td>
+                        <td className="src">Phí mạng ước tính (đã gồm phụ phí giao dịch)</td>
                       </tr>
                       <tr>
-                        <td>Phí L1 Calldata (Arbitrum, USD)</td>
+                        <td>Phí dữ liệu L1 (Arbitrum, USD)</td>
                         <td className="n">{s.l1FeeUsd !== null ? `$${s.l1FeeUsd.toFixed(8)}` : '—'}</td>
-                        <td className="src">ArbGasInfo precompile (chỉ ĐỌC)</td>
+                        <td className="src">Phí dữ liệu L1 (chỉ đọc)</td>
                       </tr>
                       {s.l1BaseFeeWei ? (
                         <tr>
-                          <td>L1 Base Fee Estimate (Wei)</td>
+                          <td>Ước tính phí cơ sở L1 (Wei)</td>
                           <td className="n">{s.l1BaseFeeWei} wei</td>
-                          <td className="src">ArbGasInfo.getL1BaseFeeEstimate()</td>
+                          <td className="src">Ước tính phí L1</td>
                         </tr>
                       ) : null}
                     </>
@@ -344,12 +350,12 @@ export function SwapDetailView({ market, explorerBase, network, v4Signal = null,
                   <tr>
                     <td>Phí mạng theo bps cỡ lệnh</td>
                     <td className="n">{s.gasBps !== null ? `${s.gasBps.toFixed(2)} bps` : '—'}</td>
-                    <td className="src">chain/gas.ts + notional</td>
+                    <td className="src">Phí mạng chia theo cỡ lệnh</td>
                   </tr>
                   <tr>
                     <td>Đơn vị thực thi (Units / Gas)</td>
                     <td className="n">{s.gasUnits ?? '—'}</td>
-                    <td className="src">{isSolana ? 'Compute Units (CU limit)' : 'L2 Gas limit (QuoterV2)'}</td>
+                    <td className="src">{isSolana ? 'Compute Units' : 'Giới hạn gas L2'}</td>
                   </tr>
 
                   {/* NHÓM 4: CHỈ TIÊU LỢI NHUẬN & HÒA VỐN */}
@@ -359,34 +365,34 @@ export function SwapDetailView({ market, explorerBase, network, v4Signal = null,
                     </td>
                   </tr>
                   <tr>
-                    <td>requiredTargetBps (ngưỡng cần)</td>
+                    <td>Lợi nhuận tối thiểu cần</td>
                     <td className="n">{s.requiredTargetBps !== null ? `${s.requiredTargetBps.toFixed(1)} bps` : '—'}</td>
-                    <td className="src">strategy/economics.ts (hòa vốn + buffer)</td>
+                    <td className="src">Ngưỡng hoà vốn + biên an toàn</td>
                   </tr>
                   <tr>
-                    <td>plannedTargetBps (kế hoạch)</td>
+                    <td>Lợi nhuận kế hoạch</td>
                     <td className="n">{s.plannedTargetBps !== null ? `${s.plannedTargetBps.toFixed(1)} bps` : '—'}</td>
-                    <td className="src">{s.plannedTargetSource ?? 'Chưa có nến/ATR nên không tính được biên độ lưới'}</td>
+                    <td className="src">{s.plannedTargetSource ?? 'Chưa có dữ liệu biến động để tính'}</td>
                   </tr>
                   <tr>
-                    <td>Tổng chi phí vòng lệnh (Total Cost)</td>
+                    <td>Tổng chi phí vòng lệnh</td>
                     <td className="n font-bold">
                       {s.totalCostBps !== null ? `${s.totalCostBps.toFixed(2)} bps` : '—'}
                       {s.totalCostUsd !== null ? ` · $${s.totalCostUsd.toFixed(6)}` : ''}
                     </td>
-                    <td className="src">roundTripCostBps × cỡ lệnh</td>
+                    <td className="src">Tổng chi phí vào + ra</td>
                   </tr>
                   <tr>
-                    <td>PnL ròng dự kiến (USD)</td>
+                    <td>Lãi ròng dự kiến (USD)</td>
                     <td className={`n font-bold ${s.expectedNetPnlUsd !== null && s.expectedNetPnlUsd > 0 ? 'text-[var(--color-trading-green)]' : s.expectedNetPnlUsd !== null && s.expectedNetPnlUsd < 0 ? 'text-[var(--color-trading-red)]' : ''}`}>
                       {s.expectedNetPnlUsd !== null ? signed(s.expectedNetPnlUsd, '—', ' USD', 6).text : '—'}
                     </td>
-                    <td className="src">(plannedTargetBps − totalCostBps) × cỡ lệnh</td>
+                    <td className="src">Lợi nhuận kế hoạch trừ tổng chi phí</td>
                   </tr>
                   <tr>
                     <td>Mô hình chi phí đang dùng</td>
-                    <td className="n">{s.costModel || '—'}</td>
-                    <td className="src">Mô hình kinh tế giao dịch thống nhất</td>
+                    <td className="n">Mô hình chuẩn</td>
+                    <td className="src">{s.costModel ? 'Phí pool + phí mạng + trượt giá' : '—'}</td>
                   </tr>
                 </tbody>
               </table>
@@ -405,7 +411,7 @@ export function SwapDetailView({ market, explorerBase, network, v4Signal = null,
                   </strong>
                 </span>
                 <span className="src">
-                  Nguồn: {s.source || '/api/market'}
+                  Nguồn: báo giá pool + phí mạng từ máy này
                   {m?.generatedAtMs ? ` · đọc cách đây ${Math.max(0, nowMs - m.generatedAtMs)} ms` : ''}
                 </span>
               </div>
@@ -470,19 +476,19 @@ export function SwapDetailView({ market, explorerBase, network, v4Signal = null,
           </section>
 
           {/* Thẻ 2: Ứng viên theo fee tier */}
-          <section className="card wrap" aria-label="Ứng viên theo fee tier">
+          <section className="card wrap" aria-label="Báo giá theo mức phí pool">
             <div className="flex items-center justify-between gap-md mb-2 flex-wrap">
-              <p className="lbl m-0">Ứng viên theo fee tier / AMM pool</p>
-              <span className="text-xs font-mono text-[var(--text-muted)]">
+              <p className="lbl m-0">Báo giá theo mức phí pool</p>
+              <span className="text-[13px] font-mono text-[var(--text-muted)]">
                 {isSolana ? 'Solscan' : 'Arbiscan'}
               </span>
             </div>
             <table>
               <thead>
                 <tr>
-                  <th>Fee</th>
+                  <th>Mức phí</th>
                   <th className="text-right">Bps</th>
-                  <th>Pool / Address</th>
+                  <th>Pool / Địa chỉ</th>
                 </tr>
               </thead>
               <tbody>
@@ -526,15 +532,15 @@ export function SwapDetailView({ market, explorerBase, network, v4Signal = null,
               </tbody>
             </table>
             <p className="src mt-3">
-              Xếp hạng theo giá trị RÒNG sau gas (netOutRaw), bằng nhau thì fee thấp hơn.
+              Xếp hạng theo giá trị nhận ròng sau phí mạng; bằng nhau thì ưu tiên phí pool thấp hơn.
             </p>
           </section>
         </div>
       </div>
 
       {notes.length > 0 ? (
-        <section className="card p-4">
-          <p className="lbl mb-1.5">Ghi chú kỹ thuật</p>
+        <details className="card p-4">
+          <summary className="lbl mb-1.5 cursor-pointer">Ghi chú kỹ thuật cho người vận hành</summary>
           <ul className="m-0 pl-5">
             {notes.map((note, idx) => (
               <li key={idx} className="src leading-relaxed">
@@ -542,7 +548,7 @@ export function SwapDetailView({ market, explorerBase, network, v4Signal = null,
               </li>
             ))}
           </ul>
-        </section>
+        </details>
       ) : null}
     </div>
   );

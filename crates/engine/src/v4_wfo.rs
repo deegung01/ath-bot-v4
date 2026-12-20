@@ -57,8 +57,8 @@ impl Default for V4WfoConfig {
 pub struct V4WfoTrialParams {
     pub target_vol_pct: f64,
     pub trail_activate_bps: f64,
-    pub mr_pb_max: f64,
-    pub mr_adx_max: f64,
+    pub sl_atr_mult: f64,
+    pub chandelier_atr_mult: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -236,10 +236,10 @@ pub fn build_sobol_trials(num_trials: usize) -> Vec<V4WfoTrialParams> {
     for i in 0..n {
         let u = sobol_4d(i);
         out.push(V4WfoTrialParams {
-            target_vol_pct: 16.0 + 5.0 * u[0],        // [16.0, 21.0], center 18.5
-            trail_activate_bps: 220.0 + 90.0 * u[1],  // [220.0, 310.0], center 265.0
-            mr_pb_max: -0.95 + 0.30 * u[2],           // [-0.95, -0.65], center -0.80
-            mr_adx_max: 22.0 + 10.0 * u[3],           // [22.0, 32.0], center 27.0
+            target_vol_pct: 15.0 + 7.0 * u[0],          // [15.0, 22.0], center 18.5
+            trail_activate_bps: 220.0 + 200.0 * u[1],   // [220.0, 420.0], center 320.0
+            sl_atr_mult: 2.2 + 1.2 * u[2],              // [2.2, 3.4], center 2.8
+            chandelier_atr_mult: 2.0 + 1.6 * u[3],      // [2.0, 3.6], center 2.8
         });
     }
     out
@@ -591,8 +591,8 @@ fn evaluate_fold(
     for (t_idx, p) in trials.iter().enumerate() {
         let mut s_cfg = *base_strat_cfg;
         s_cfg.trail_activate_bps = p.trail_activate_bps;
-        s_cfg.mr_pb_max = p.mr_pb_max;
-        s_cfg.mr_adx_max = p.mr_adx_max;
+        s_cfg.sl_atr_mult = p.sl_atr_mult;
+        s_cfg.chandelier_atr_mult = p.chandelier_atr_mult;
 
         let mut z_cfg = *base_sizing_cfg;
         z_cfg.target_vol = p.target_vol_pct / 100.0;
@@ -626,8 +626,8 @@ fn evaluate_fold(
         let p = trials[0];
         let mut s_cfg = *base_strat_cfg;
         s_cfg.trail_activate_bps = p.trail_activate_bps;
-        s_cfg.mr_pb_max = p.mr_pb_max;
-        s_cfg.mr_adx_max = p.mr_adx_max;
+        s_cfg.sl_atr_mult = p.sl_atr_mult;
+        s_cfg.chandelier_atr_mult = p.chandelier_atr_mult;
         let mut z_cfg = *base_sizing_cfg;
         z_cfg.target_vol = p.target_vol_pct / 100.0;
         let is_out = run_v4_window(
@@ -647,8 +647,8 @@ fn evaluate_fold(
     let sel = trials[best_idx];
     let mut sel_s_cfg = *base_strat_cfg;
     sel_s_cfg.trail_activate_bps = sel.trail_activate_bps;
-    sel_s_cfg.mr_pb_max = sel.mr_pb_max;
-    sel_s_cfg.mr_adx_max = sel.mr_adx_max;
+    sel_s_cfg.sl_atr_mult = sel.sl_atr_mult;
+    sel_s_cfg.chandelier_atr_mult = sel.chandelier_atr_mult;
     let mut sel_z_cfg = *base_sizing_cfg;
     sel_z_cfg.target_vol = sel.target_vol_pct / 100.0;
 
@@ -731,12 +731,14 @@ mod tests {
         let pts = build_sobol_trials(32);
         assert_eq!(pts.len(), 32);
         assert!((pts[0].target_vol_pct - 18.5).abs() < 1e-12);
-        assert!((pts[0].trail_activate_bps - 265.0).abs() < 1e-12);
+        assert!((pts[0].trail_activate_bps - 320.0).abs() < 1e-12);
+        assert!((pts[0].sl_atr_mult - 2.8).abs() < 1e-12);
+        assert!((pts[0].chandelier_atr_mult - 2.8).abs() < 1e-12);
         for p in &pts {
-            assert!((16.0..=21.0).contains(&p.target_vol_pct));
-            assert!((220.0..=310.0).contains(&p.trail_activate_bps));
-            assert!((-0.95..=-0.65).contains(&p.mr_pb_max));
-            assert!((22.0..=32.0).contains(&p.mr_adx_max));
+            assert!((15.0..=22.0).contains(&p.target_vol_pct));
+            assert!((220.0..=420.0).contains(&p.trail_activate_bps));
+            assert!((2.2..=3.4).contains(&p.sl_atr_mult));
+            assert!((2.0..=3.6).contains(&p.chandelier_atr_mult));
         }
         assert_eq!(pts, build_sobol_trials(32));
     }

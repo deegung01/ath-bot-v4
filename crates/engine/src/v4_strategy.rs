@@ -64,8 +64,8 @@ impl Default for V4StrategyConfig {
             mr_p_vol_max: 0.76,
             mr_pb_max: -0.80,
             mr_adx_max: 31.0,
-            mr_ema480_floor_mult: 0.84,
-            mr_shield_ema480_mult: 0.83,
+            mr_ema480_floor_mult: 0.97,
+            mr_shield_ema480_mult: 0.95,
             mr_tp_bps: 225.0,
             mr_sl_cap_bps: 175.0,
             mr_max_hold_bars: 48,
@@ -457,8 +457,8 @@ impl V4Strategy {
                 }
             }
 
-            // 3. Regime Shield exit
-            if reg.is_defensive()
+            // 3. Regime Shield exit (chỉ cắt khi rơi vào BearShield, không cắt nhầm lúc VolExpansion)
+            if reg == V4Regime::BearShield
                 && (!pos.is_range_mr || bar.close < f.ema_480 * self.strat_cfg.mr_shield_ema480_mult)
             {
                 self.position = Some(pos);

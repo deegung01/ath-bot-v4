@@ -2,7 +2,7 @@
 //!
 //! Uses a 4-state Gaussian-Logit observation model combined with a persistent Markov
 //! transition matrix ($T_{ii} = 0.92$), 1-bar defensive override (`VOL_EXPANSION` / `BEAR_SHIELD`),
-//! and $\ge 4$-bar offensive dwell hysteresis to eliminate binary flip-flopping.
+//! and $\ge 2$-bar offensive dwell hysteresis to eliminate binary flip-flopping.
 
 use serde::{Deserialize, Serialize};
 
@@ -79,7 +79,7 @@ const TRANSITION: [[f64; 4]; 4] = [
 ];
 
 const REGIME_FILTER_WARMUP_BARS: usize = 400;
-const OFFENSIVE_DWELL_BARS: u32 = 4;
+const OFFENSIVE_DWELL_BARS: u32 = 2;
 const DEFENSIVE_OVERRIDE_PROB: f64 = 0.52;
 
 #[derive(Debug, Clone)]
@@ -121,11 +121,13 @@ impl V4RegimeFilter {
         }
 
         let delta_di = (f.plus_di_14 - f.minus_di_14) / 25.0;
-        let r_1h = if f.open > 0.0 {
-            (f.high - f.low).max(0.0) / f.open
+        let down_bar = f.close < f.open;
+        let down_range = if f.open > 0.0 && down_bar {
+            (f.open - f.close) / f.open
         } else {
             0.0
         };
+        let bearish_vol_ctx = down_bar || f.close < f.ema_168;
 
         let ind_c_gt_480 = if f.close > f.ema_480 { 0.7 } else { -0.8 };
         let ind_4h_up = if f.ema_4h_fast > f.ema_4h_slow {
@@ -133,23 +135,24 @@ impl V4RegimeFilter {
         } else {
             -0.4
         };
+        let vol_pen = if bearish_vol_ctx {
+            3.0 * (f.p_vol_505 - 0.85).max(0.0)
+        } else {
+            0.0
+        };
+
         let l_trend = 1.6 * f.z_trend
             + 120.0 * f.ema_480_slope_24h
             + 0.8 * delta_di
             + ind_c_gt_480
             + ind_4h_up
-            - 3.0 * (f.p_vol_505 - 0.82).max(0.0);
+            - vol_pen;
 
-        let ind_range_floor = if f.close >= 0.96 * f.ema_480 {
+        // Khóa cửa hậu bắt dao rơi: chỉ cho phép RangeMr khi giá còn gần/trên EMA480
+        let ind_range_floor = if f.close >= 0.97 * f.ema_480 {
             0.5
-        } else if f.chop_24 >= 52.0
-            && f.p_vol_505 <= 0.76
-            && f.close >= 0.84 * f.ema_480
-            && f.z_trend >= -0.56
-        {
-            1.8
         } else {
-            -1.3
+            -1.8
         };
         let l_range = 1.3 * ((f.chop_24 - 50.0) / 8.0)
             + 0.9 * (1.0 - f.z_trend.abs() / 0.55).max(0.0)
@@ -157,25 +160,18 @@ impl V4RegimeFilter {
             + ind_range_floor
             - 3.5 * (f.p_vol_505 - 0.78).max(0.0);
 
-        let l_vol = 6.0 * (f.p_vol_505 - 0.82)
-            + 2.5 * (f.atr_14_pct - 1.6).max(0.0)
-            + 50.0 * (r_1h - 0.028).max(0.0)
-            + 0.6 * (f.v_ratio - 2.2).max(0.0)
-            - 0.2;
-
-        let ind_bear_c = if f.close < 0.99 * f.ema_480 {
-            if f.chop_24 >= 52.0
-                && f.p_vol_505 <= 0.76
-                && f.close >= 0.84 * f.ema_480
-                && f.z_trend >= -0.56
-            {
-                -0.6
-            } else {
-                0.9
-            }
+        // Chỉ kích hoạt VolExpansion phòng thủ khi biến động đi kèm áp lực bán
+        let l_vol = if bearish_vol_ctx {
+            6.0 * (f.p_vol_505 - 0.85)
+                + 2.5 * (f.atr_14_pct - 1.8).max(0.0)
+                + 60.0 * (down_range - 0.025).max(0.0)
+                + 0.6 * (f.v_ratio - 2.2).max(0.0)
+                - 0.2
         } else {
-            -0.6
+            -2.0
         };
+
+        let ind_bear_c = if f.close < 0.99 * f.ema_480 { 0.9 } else { -0.6 };
         let ind_1d_dn = if f.ema_1d_20 < f.ema_1d_20_prev {
             0.5
         } else {
@@ -317,32 +313,27 @@ mod tests {
     }
 
     #[test]
-    fn regime_filter_requires_4_bar_offensive_dwell_and_1_bar_defensive_override() {
+    fn regime_filter_requires_2_bar_offensive_dwell_and_1_bar_defensive_override() {
         let mut rf = V4RegimeFilter::new();
         let bull = base_features(505);
 
-        // Bars 1..3 of bull evidence must stay in BearShield (4-bar offensive dwell)
-        for step in 1..=3 {
-            let out = rf.step(&bull);
-            assert_eq!(
-                out.regime,
-                V4Regime::BearShield,
-                "bar {step} should not prematurely enter TrendUp"
-            );
-        }
-        // Bar 4 transitions into TrendUp
-        let out4 = rf.step(&bull);
-        assert_eq!(out4.regime, V4Regime::TrendUp);
-        assert!((out4.probs.trend_up + out4.probs.range_mr + out4.probs.vol_expansion + out4.probs.bear_shield - 1.0).abs() < 1e-9);
+        // Bar 1 of bull evidence must stay in BearShield (2-bar offensive dwell)
+        let out1 = rf.step(&bull);
+        assert_eq!(out1.regime, V4Regime::BearShield, "bar 1 should not prematurely enter TrendUp");
+        // Bar 2 transitions into TrendUp
+        let out2 = rf.step(&bull);
+        assert_eq!(out2.regime, V4Regime::TrendUp);
+        assert!((out2.probs.trend_up + out2.probs.range_mr + out2.probs.vol_expansion + out2.probs.bear_shield - 1.0).abs() < 1e-9);
 
-        // Single severe shock bar triggers immediate 1-bar defensive override
+        // Single severe RED shock bar triggers immediate 1-bar defensive override
         let mut shock = bull;
+        shock.open = 2000.0;
+        shock.close = 1950.0; // nến đỏ mạnh dưới EMA168
         shock.p_vol_505 = 0.99;
         shock.atr_14_pct = 3.5;
         shock.high = 2200.0;
         shock.low = 1900.0;
         shock.v_ratio = 5.0;
-        // Step twice if Markov prior was 0.92 on TrendUp so posterior flips cleanly, or check p_def
         let mut shifted = false;
         for _ in 0..3 {
             let o = rf.step(&shock);
@@ -353,5 +344,33 @@ mod tests {
             }
         }
         assert!(shifted, "shock should rapidly trigger defensive override");
+    }
+
+    #[test]
+    fn green_expansion_bar_does_not_trigger_vol_expansion() {
+        let mut rf = V4RegimeFilter::new();
+        // Warm up past regime filter warmup
+        let mut bull = base_features(505);
+        for _ in 0..4 {
+            rf.step(&bull);
+        }
+        // Green breakout bar with high volatility/volume but no bearish pressure
+        let mut green_shock = bull;
+        green_shock.open = 2000.0;
+        green_shock.close = 2070.0;
+        green_shock.high = 2080.0;
+        green_shock.low = 1995.0;
+        green_shock.ema_168 = 1990.0;
+        green_shock.p_vol_505 = 0.95;
+        green_shock.atr_14_pct = 3.0;
+        green_shock.v_ratio = 5.0;
+        for _ in 0..5 {
+            let out = rf.step(&green_shock);
+            assert_ne!(
+                out.regime,
+                V4Regime::VolExpansion,
+                "green expansion bar (close > open, close > ema168) must not trigger VolExpansion"
+            );
+        }
     }
 }

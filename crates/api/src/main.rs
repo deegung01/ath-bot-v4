@@ -105,6 +105,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     let config: RuntimeConfig = config::load_from_env_text(&text)?;
     let env = Arc::new(config::parse_env(&text));
+    if config.mode == config::Mode::Live && !config::live_confirmed(&env) {
+        // Spec rotation §5.3: LIVE chỉ có hiệu lực khi có biến xác nhận rõ ràng. Thiếu `LIVE_CONFIRM`
+        // ⇒ worker KHÔNG dựng ngữ cảnh ký/phát (mọi lệnh bị `LIVE_GUARD_BLOCKED`) — nói rõ chứ không im.
+        tracing::warn!(
+            "MODE=LIVE nhưng LIVE_CONFIRM != CONFIRM_LIVE — chưa xác nhận Live: bot KHÔNG ký/phát lệnh nào (fail-closed)"
+        );
+    }
 
     // Thư mục chứa `.env` = mốc giải đường dẫn tương đối trong `.env` (`DATA_DIR=./data` ⇒ `<base>/data`).
     let base_dir = if cloud_mode && !env_path.exists() {

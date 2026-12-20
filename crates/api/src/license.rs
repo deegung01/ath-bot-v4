@@ -587,7 +587,8 @@ pub async fn config_runtime_get_handler(
     ok_json(build_config_summary(&state, &overrides))
 }
 
-/// `POST /api/config/runtime` — update runtime V4/V3 parameters with safety bounds validation & SQLite persistence.
+/// `POST /api/config/runtime` — update runtime V4 parameters with safety bounds validation & SQLite persistence.
+/// Chiến lược cũ (`strategyVersion` V3/V2, `strategyProfile` HYBRID/TREND_ONLY/RANGE_MR/GRID) bị từ chối 400 `strategy_retired`.
 pub async fn config_runtime_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -602,11 +603,12 @@ pub async fn config_runtime_handler(
     if let Some(ref ver_raw) = patch.strategy_version {
         let up = ver_raw.trim().to_ascii_uppercase();
         match up.as_str() {
-            "V3" | "V4" => next.strategy_version = up,
+            "V4" => next.strategy_version = up,
+            "V3" | "V2" => return crate::v4_live::strategy_retired_response(),
             _ => {
                 return bad_request(
                     "invalid_runtime_config",
-                    "strategyVersion chỉ hỗ trợ V3 hoặc V4",
+                    "strategyVersion chỉ hỗ trợ V4",
                 );
             }
         }
@@ -628,26 +630,31 @@ pub async fn config_runtime_handler(
         let (canonical, _, _) = crate::feeds::normalize_trading_pair(pair_raw.trim());
         match canonical {
             "ETH-USDT" | "BTC-USDT" | "SOL-USDT" | "CBBTC-USDT" | "NVDAX-USDT" | "SPCX-USDT"
-            | "ANT-USDT" | "ARB-USDT" | "LINK-USDT" => next.trading_pair = canonical.to_string(),
+            | "ANT-USDT" | "AAPLX-USDT" | "MSFTX-USDT" | "TSLAX-USDT" | "GOOGLX-USDT"
+            | "AMZNX-USDT" | "METAX-USDT" | "SPYX-USDT" | "QQQX-USDT" | "COINX-USDT"
+            | "MSTRX-USDT" | "GLDX-USDT" | "CRCLX-USDT" | "ARB-USDT" | "LINK-USDT" => {
+                next.trading_pair = canonical.to_string()
+            }
             _ => {
                 return bad_request(
                     "invalid_runtime_config",
-                    "tradingPair chỉ hỗ trợ ETH-USDT, BTC-USDT, SOL-USDT, CBBTC-USDT, NVDAX-USDT, SPCX-USDT, ANT-USDT, ARB-USDT hoặc LINK-USDT",
+                    "tradingPair chỉ hỗ trợ ETH-USDT, BTC-USDT, SOL-USDT, CBBTC-USDT, NVDAX-USDT, SPCX-USDT, ANT-USDT, AAPLX-USDT, MSFTX-USDT, TSLAX-USDT, GOOGLX-USDT, AMZNX-USDT, METAX-USDT, SPYX-USDT, QQQX-USDT, COINX-USDT, MSTRX-USDT, GLDX-USDT, CRCLX-USDT, ARB-USDT hoặc LINK-USDT",
                 )
             }
         }
     }
     if let Some(ref sp_raw) = patch.strategy_profile {
         let up = sp_raw.trim().to_ascii_uppercase();
-        if let Some(sp) = engine::v3_engine::StrategyProfile::from_str(&up) {
-            next.strategy_profile = sp;
-            next.strategy_profile_label = sp.as_str().to_string();
-        } else {
-            return bad_request(
-                "invalid_runtime_config",
-                "strategyProfile chỉ hỗ trợ HYBRID, TREND_ONLY, RANGE_MR hoặc GRID",
-            );
+        if matches!(
+            up.as_str(),
+            "HYBRID" | "TREND_ONLY" | "RANGE_MR" | "GRID" | "SPOT_GRID" | "V2" | "V3"
+        ) {
+            return crate::v4_live::strategy_retired_response();
         }
+        return bad_request(
+            "invalid_runtime_config",
+            "strategyProfile đã bị xóa — dùng ROTATION_1D hoặc DONCHIAN_4H",
+        );
     }
     if let Some(ref cm_raw) = patch.capital_mode {
         let up = cm_raw.trim().to_ascii_uppercase();
@@ -914,7 +921,36 @@ mod tests {
             .unwrap();
         assert_eq!(bad_vol.status(), StatusCode::BAD_REQUEST);
 
-        // Valid V4 + RANGE_MR + Solana + Jito update -> 200 and persisted in SQLite
+        // Retired strategy version/profile are rejected with 400 strategy_retired.
+        for retired_body in [
+            r#"{"strategyVersion":"V3"}"#,
+            r#"{"strategyVersion":"V2"}"#,
+            r#"{"strategyProfile":"HYBRID"}"#,
+            r#"{"strategyProfile":"TREND_ONLY"}"#,
+            r#"{"strategyProfile":"RANGE_MR"}"#,
+            r#"{"strategyProfile":"GRID"}"#,
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    HttpRequest::builder()
+                        .method("POST")
+                        .uri("/api/config/runtime")
+                        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(retired_body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{retired_body}");
+            let retired: Value =
+                serde_json::from_slice(&to_bytes(resp.into_body(), 1024 * 1024).await.unwrap())
+                    .unwrap();
+            assert_eq!(retired["error"], "strategy_retired", "{retired_body}");
+        }
+
+        // Valid V4 + Solana + Jito update -> 200 and persisted in SQLite
         let ok_resp = app
             .clone()
             .oneshot(
@@ -924,7 +960,7 @@ mod tests {
                     .header(header::AUTHORIZATION, format!("Bearer {token}"))
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
-                        r#"{"strategyVersion":"V4","network":"solana","tradingPair":"SOL-USDT","strategyProfile":"RANGE_MR","capitalMode":"MANUAL","orderSizePct":50,"hardSlBps":400,"targetVolPct":22.0,"kellyFraction":0.45,"solanaJitoEnabled":true}"#,
+                        r#"{"strategyVersion":"V4","network":"solana","tradingPair":"SOL-USDT","capitalMode":"MANUAL","orderSizePct":50,"hardSlBps":400,"targetVolPct":22.0,"kellyFraction":0.45,"solanaJitoEnabled":true}"#,
                     ))
                     .unwrap(),
             )
@@ -937,7 +973,7 @@ mod tests {
         assert_eq!(body["strategyVersion"], "V4");
         assert_eq!(body["network"], "solana");
         assert_eq!(body["tradingPair"], "SOL-USDT");
-        assert_eq!(body["strategyProfile"], "RANGE_MR");
+        assert_eq!(body["strategyProfile"], "HYBRID");
         assert_eq!(body["capitalMode"], "MANUAL");
         assert_eq!(body["orderSizePct"], json!(50.0));
         assert_eq!(body["effectiveOrderSizePct"], json!(50.0));
@@ -948,6 +984,7 @@ mod tests {
 
         // GET /api/config/runtime returns current config
         let get_resp = app
+            .clone()
             .oneshot(
                 HttpRequest::builder()
                     .method("GET")
@@ -963,16 +1000,37 @@ mod tests {
             serde_json::from_slice(&to_bytes(get_resp.into_body(), 1024 * 1024).await.unwrap())
                 .unwrap();
         assert_eq!(get_body["tradingPair"], "SOL-USDT");
-        assert_eq!(get_body["strategyProfile"], "RANGE_MR");
+        assert_eq!(get_body["strategyProfile"], "HYBRID");
 
         // Reload from SQLite overrides .env defaults
         let reloaded = crate::app::V3RuntimeOverrides::load_with_sqlite(&state.env, &state.db_path());
         assert_eq!(reloaded.network, "solana");
         assert_eq!(reloaded.trading_pair, "SOL-USDT");
-        assert_eq!(reloaded.strategy_profile, engine::v3_engine::StrategyProfile::RangeMr);
-        assert_eq!(reloaded.strategy_profile_label, "RANGE_MR");
+        assert_eq!(reloaded.strategy_profile, engine::v3_engine::StrategyProfile::Hybrid);
+        assert_eq!(reloaded.strategy_profile_label, "HYBRID");
         assert!((reloaded.target_vol_pct - 22.0).abs() < 1e-9);
         assert!(reloaded.solana_jito_enabled);
+
+        // Verified xStock pair accepted on Solana and persisted + reloaded.
+        let ok_xstock = app
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/config/runtime")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"network":"solana","tradingPair":" aaplx-usdt "}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_xstock.status(), StatusCode::OK);
+        let xs_body: Value =
+            serde_json::from_slice(&to_bytes(ok_xstock.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(xs_body["tradingPair"], "AAPLX-USDT");
+        let reloaded_x = crate::app::V3RuntimeOverrides::load_with_sqlite(&state.env, &state.db_path());
+        assert_eq!(reloaded_x.trading_pair, "AAPLX-USDT");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

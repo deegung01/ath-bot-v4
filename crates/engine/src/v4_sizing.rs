@@ -4,7 +4,7 @@
 //! `dd_ratio >= 0.10` peak erasure) by combining:
 //! 1. Continuous Volatility Targeting ($\sigma_{target} = 0.185$)
 //! 2. Bayesian-Shrunk Fractional Kelly ($\alpha_0 = 18, \beta_0 = 22, b_0 = 1.60, \lambda_K = 0.35, n_{shrink} = 40$, min position $5\%$)
-//! 3. Smooth exponential Drawdown Heat-Decay $m_{dd}(DD_t) = \max(0.25, \exp(-24 \cdot DD_t))$
+//! 3. Smooth exponential Drawdown Heat-Decay $m_{dd}(DD_t) = \max(0.25, \exp(-8 \cdot DD_t))$
 //! 4. Direct integration with `crate::economics::required_target_bps`.
 
 use serde::{Deserialize, Serialize};
@@ -50,7 +50,7 @@ impl Default for V4SizingConfig {
             kelly_fraction: 0.35,
             kelly_payoff_shrink_n: 40.0,
             kelly_ref_sl: 0.035,
-            dd_heat_k: 24.0,
+            dd_heat_k: 8.0,
             dd_heat_floor: 0.25,
             max_position_pct: 0.90,
             min_position_pct: 0.05,
@@ -268,7 +268,10 @@ mod tests {
         );
         assert_eq!(out_dd.peak_equity_usd, 1_000.0);
         assert!((out_dd.drawdown_pct - 6.0).abs() < 1e-9);
-        assert!(out_dd.dd_heat_mult < 0.30 && out_dd.dd_heat_mult >= 0.18);
+        // exp(-8 * 0.06) ≈ 0.6188 at 6% drawdown
+        let expected_heat = (-8.0_f64 * 0.06).exp();
+        assert!((out_dd.dd_heat_mult - expected_heat).abs() < 1e-6);
+        assert!(out_dd.dd_heat_mult > 0.55 && out_dd.dd_heat_mult < 0.70);
         assert!(out_dd.final_size_pct < out_1000.final_size_pct);
 
         // Tiny account where gas kills edge fails economics gate cleanly

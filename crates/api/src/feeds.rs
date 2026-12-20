@@ -9,6 +9,12 @@
 //!  - **KHÔNG rò bí mật**: chỉ có URL công khai của 2 sàn; không token, không RPC.
 //!  - Mọi hàm parse là **THUẦN** (nhận `serde_json::Value`) ⇒ test được KHÔNG cần mạng.
 //!
+//! Nâng cấp multi-asset (spec `.zcode/rotation-spec.md` §4.1/§5): thêm nguồn nến **1D UTC** read-only
+//! cho backtest rotation — Crypto qua OKX `bar=1Dutc` (`/market/candles` + `/market/history-candles`
+//! phân trang `after`), Tech qua Yahoo Finance chart (`range=5y&interval=1d`, timeout 10s, retry 2 lần
+//! backoff luỹ thừa, header User-Agent) — cache SQLite `daily_candles_cache`, warm-hit 0 HTTP call,
+//! chỉ tải delta khi cache cũ, đánh dấu stale theo ngưỡng Crypto > 36h / Tech > 5 ngày.
+//!
 //! Khác oracle TS có chủ ý (ghi rõ để P9-5 đối chiếu vi sai không kết luận sai):
 //!  - `getConsensusMid` của TS **ném** khi lệch quá trần. Ở đây [`consensus_mid`] **không ném**: nó trả
 //!    giá tham chiếu + `degraded = true` + `notes` để dashboard HIỆN được cả 2 giá và khoảng cách tới
@@ -17,9 +23,13 @@
 //!  - HTTP client là `reqwest::blocking` và **chỉ được gọi từ một luồng OS riêng** (`std::thread`), không
 //!    bao giờ từ trong runtime tokio của Axum (bài học P9-3 §5: `block_on` lồng nhau ⇒ panic).
 
+use std::collections::BTreeMap;
+use std::path::Path;
 use std::time::Duration;
 
 use serde_json::Value;
+
+use engine::v4_basket::AssetSector;
 
 /// Base URL công khai của 2 sàn.
 pub const OKX_BASE: &str = "https://www.okx.com";
@@ -28,9 +38,89 @@ pub const KRAKEN_BASE: &str = "https://api.kraken.com";
 /// OKX trả tối đa **300** dòng mỗi lần gọi (đo ở oracle 2026-10-08: xin `limit=400` → nhận 300).
 pub const OKX_MAX_ROWS_PER_REQUEST: usize = 300;
 
+/// OKX `/market/history-candles` chỉ nhận tối đa **100** dòng/trang (tài liệu OKX) — dùng limit này
+/// cho mọi trang lịch sử để không bị từ chối tham số.
+pub const OKX_HISTORY_MAX_ROWS: usize = 100;
+
 /// Số nến ĐÃ ĐÓNG tối thiểu mỗi khung (V3: 505 nến 1H để tính EMA480 + độ dốc 24h + nến hiện tại).
 #[allow(dead_code)]
 pub const MIN_HISTORY_BARS: usize = 505;
+
+/// Base URL công khai của Yahoo Finance chart (chỉ ĐỌC, không cần API key) — nguồn nến 1D cho Tech.
+pub const YAHOO_BASE: &str = "https://query1.finance.yahoo.com";
+
+/// Độ dài một ngày UTC (ms) — lưới nến 1D của multi-asset rotation.
+pub const DAY_MS: i64 = 86_400_000;
+
+/// Số nến 1D mặc định cho backtest 5 năm (~1,825 ngày UTC).
+pub const DAILY_BARS_5Y: usize = 1_825;
+
+/// Trần số nến 1D tải về mỗi symbol trong một lần gọi (đủ 5 năm + dư đệm cho forward-fill).
+pub const DAILY_FETCH_MAX_BARS: usize = 1_900;
+
+/// Crypto bị coi là STALE khi nến 1D cuối cũ hơn 36h (spec §5.3).
+pub const DAILY_STALE_CRYPTO_MS: i64 = 36 * 3_600_000;
+
+/// Tech/Other bị coi là STALE khi nến 1D cuối cũ hơn 5 ngày lịch (spec §5.3).
+pub const DAILY_STALE_TECH_DAYS: i64 = 5;
+
+/// Timeout HTTP cho nguồn nến 1D (Yahoo/OKX daily) — spec §4.1.
+pub const DAILY_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Số lần THỬ LẠI tối đa (ngoài lần đầu) cho request nến 1D — spec §4.1.
+pub const DAILY_MAX_RETRIES: u32 = 2;
+
+/// Backoff luỹ thừa cơ sở giữa các lần thử lại (500ms → 1000ms).
+pub const DAILY_RETRY_BASE_MS: u64 = 500;
+
+/// Số kết nối tải nến song song tối đa (spec §5.1 — Intel N6000 / 4GB RAM): KHÔNG spawn toàn bộ request
+/// của 11–20+ mã cùng lúc.
+pub const FETCH_MAX_CONCURRENCY: usize = 3;
+
+/// Stagger 150–250ms (xác định theo thứ tự mã) giữa các lần BẮT ĐẦU tải nến — dùng cho cả backtest
+/// rotation (song song có giới hạn) lẫn vòng lặp live (tuần tự).
+pub fn fetch_stagger_ms(index: usize) -> u64 {
+    150 + (index * 37 % 101) as u64
+}
+
+/// Chạy `f(index, item)` cho từng item với **tối đa `max_concurrent` việc đang chạy** và các lần BẮT ĐẦU
+/// cách nhau [`fetch_stagger_ms`] (spec §5.1). Kết quả trả ĐÚNG theo thứ tự item; lỗi của một item nằm
+/// trong `R` của nó (không làm đổ item khác). `Err` chỉ khi việc nặng bị huỷ/panic (join lỗi).
+///
+/// Permit được giữ tới khi future của `f` kết thúc ⇒ `f` PHẢI trả future chỉ hoàn thành khi việc nặng
+/// xong (vd `spawn_blocking(..)` rồi `await` JoinHandle) để giới hạn có ý nghĩa.
+pub async fn run_bounded_staggered<T, R, F, Fut>(
+    items: Vec<T>,
+    max_concurrent: usize,
+    f: F,
+) -> Result<Vec<R>, String>
+where
+    T: Send + 'static,
+    R: Send + 'static,
+    F: Fn(usize, T) -> Fut,
+    Fut: std::future::Future<Output = R> + Send + 'static,
+{
+    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(max_concurrent.max(1)));
+    let mut handles = Vec::with_capacity(items.len());
+    for (index, item) in items.into_iter().enumerate() {
+        let permit = semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|e| format!("FETCH_SEMAPHORE: {e}"))?;
+        tokio::time::sleep(Duration::from_millis(fetch_stagger_ms(index))).await;
+        let fut = f(index, item);
+        handles.push(tokio::spawn(async move {
+            let _permit = permit;
+            fut.await
+        }));
+    }
+    let mut out = Vec::with_capacity(handles.len());
+    for handle in handles {
+        out.push(handle.await.map_err(|e| format!("FETCH_JOIN: {e}"))?);
+    }
+    Ok(out)
+}
 
 /// Một lần đọc ticker: `ts_ms` là **dấu thời gian của GIÁ** — OKX trả `ts` của SÀN (ms) ⇒ đó là tuổi
 /// quote THẬT (`bây giờ − ts_ms`); Kraken KHÔNG trả dấu thời gian ⇒ `ts_ms` = đồng hồ của MÁY NÀY lúc
@@ -75,20 +165,70 @@ pub fn normalize_trading_pair(pair: &str) -> (&'static str, &'static str, &'stat
         "NVDAX-USDT" | "NVDAXUSDT" | "NVDAX-USDC" => ("NVDAX-USDT", "NVDAX-USDT", "NVDAXUSDT"),
         "SPCX-USDT" | "SPCXUSDT" | "SPCX-USDC" => ("SPCX-USDT", "SPCX-USDT", "SPCXUSDT"),
         "ANT-USDT" | "ANTUSDT" | "ANT-USDC" => ("ANT-USDT", "ANT-USDT", "ANTUSDT"),
+        "AAPLX-USDT" | "AAPLXUSDT" | "AAPLX-USDC" => ("AAPLX-USDT", "AAPLX-USDT", "AAPLXUSDT"),
+        "MSFTX-USDT" | "MSFTXUSDT" | "MSFTX-USDC" => ("MSFTX-USDT", "MSFTX-USDT", "MSFTXUSDT"),
+        "TSLAX-USDT" | "TSLAXUSDT" | "TSLAX-USDC" => ("TSLAX-USDT", "TSLAX-USDT", "TSLAXUSDT"),
+        "GOOGLX-USDT" | "GOOGLXUSDT" | "GOOGLX-USDC" => {
+            ("GOOGLX-USDT", "GOOGLX-USDT", "GOOGLXUSDT")
+        }
+        "AMZNX-USDT" | "AMZNXUSDT" | "AMZNX-USDC" => ("AMZNX-USDT", "AMZNX-USDT", "AMZNXUSDT"),
+        "METAX-USDT" | "METAXUSDT" | "METAX-USDC" => ("METAX-USDT", "METAX-USDT", "METAXUSDT"),
+        "SPYX-USDT" | "SPYXUSDT" | "SPYX-USDC" => ("SPYX-USDT", "SPYX-USDT", "SPYXUSDT"),
+        "QQQX-USDT" | "QQQXUSDT" | "QQQX-USDC" => ("QQQX-USDT", "QQQX-USDT", "QQQXUSDT"),
+        "COINX-USDT" | "COINXUSDT" | "COINX-USDC" => ("COINX-USDT", "COINX-USDT", "COINXUSDT"),
+        "MSTRX-USDT" | "MSTRXUSDT" | "MSTRX-USDC" => ("MSTRX-USDT", "MSTRX-USDT", "MSTRXUSDT"),
+        "GLDX-USDT" | "GLDXUSDT" | "GLDX-USDC" => ("GLDX-USDT", "GLDX-USDT", "GLDXUSDT"),
+        "CRCLX-USDT" | "CRCLXUSDT" | "CRCLX-USDC" => ("CRCLX-USDT", "CRCLX-USDT", "CRCLXUSDT"),
         "ARB-USDT" | "ARBUSDT" => ("ARB-USDT", "ARB-USDT", "ARBUSDT"),
         "LINK-USDT" | "LINKUSDT" => ("LINK-USDT", "LINK-USDT", "LINKUSDT"),
         _ => ("ETH-USDT", "ETH-USDT", "ETHUSDT"),
     }
 }
 
+/// Cặp chỉ có trên DEX Solana (xStock / tokenized equity) — CEX OKX/Kraken không niêm yết nên
+/// nến phải lấy qua GeckoTerminal (hạn mức thấp), tránh gọi khi cache SQLite đã có dữ liệu.
+pub fn is_dex_only_pair(pair: &str) -> bool {
+    matches!(
+        normalize_trading_pair(pair).0,
+        "NVDAX-USDT"
+            | "SPCX-USDT"
+            | "ANT-USDT"
+            | "AAPLX-USDT"
+            | "MSFTX-USDT"
+            | "TSLAX-USDT"
+            | "GOOGLX-USDT"
+            | "AMZNX-USDT"
+            | "METAX-USDT"
+            | "SPYX-USDT"
+            | "QQQX-USDT"
+            | "COINX-USDT"
+            | "MSTRX-USDT"
+            | "GLDX-USDT"
+            | "CRCLX-USDT"
+    )
+}
+
 /// Ánh xạ cặp Solana sang SPL Mint đã xác minh (dùng cho nguồn giá DEX on-chain fallback).
 pub fn solana_mint_for_pair(pair: &str) -> Option<&'static str> {
     let (canonical, _, _) = normalize_trading_pair(pair);
     match canonical {
+        "SOL-USDT" => Some("So11111111111111111111111111111111111111112"),
         "CBBTC-USDT" => Some("cbbtcf3aa214zXHbiAZQwf4122FBYbraNdFqgw4iMij"),
         "NVDAX-USDT" => Some("Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh"),
         "SPCX-USDT" => Some("SPCXxcqXj6e5dJDVNovHN8744zkbhM2bYudU45BimGb"),
         "ANT-USDT" => Some("ANTBTZQ1EUuTxUs3tfeampxdqTWPHmwyJmcWj4xoAyNe"),
+        "AAPLX-USDT" => Some("XsbEhLAtcf6HdfpFZ5xEMdqW8nfAvcsP5bdudRLJzJp"),
+        "MSFTX-USDT" => Some("XspzcW1PRtgf6Wj92HCiZdjzKCyFekVD8P5Ueh3dRMX"),
+        "TSLAX-USDT" => Some("XsDoVfqeBukxuZHWhdvWHBhgEHjGNst4MLodqsJHzoB"),
+        "GOOGLX-USDT" => Some("XsCPL9dNWBMvFtTmwcCA5v3xWPSMEBCszbQdiLLq6aN"),
+        "AMZNX-USDT" => Some("Xs3eBt7uRfJX8QUs4suhyU8p2M6DoUDrJyWBa8LLZsg"),
+        "METAX-USDT" => Some("Xsa62P5mvPszXL1krVUnU5ar38bBSVcWAB6fmPCo5Zu"),
+        "SPYX-USDT" => Some("XsoCS1TfEyfFhfvj8EtZ528L3CaKBDBRqRapnBbDF2W"),
+        "QQQX-USDT" => Some("Xs8S1uUs1zvS2p7iwtsG3b6fkhpvmwz4GYU3gWAmWHZ"),
+        "COINX-USDT" => Some("Xs7ZdzSHLU9ftNJsii5fCeJhoRWSC32SQGzGQtePxNu"),
+        "MSTRX-USDT" => Some("XsP7xzNPvEHS1m6qfanPUGjNmdnmsLKEoNAnHjdxxyZ"),
+        "GLDX-USDT" => Some("Xsv9hRk1z5ystj9MhnA7Lq4vjSsLwzL2nxrwmwtD3re"),
+        "CRCLX-USDT" => Some("XsueG8BtpquVJX9LVLLEGuViXUungE6WmK5YZ3p3bd1"),
         _ => None,
     }
 }
@@ -366,6 +506,17 @@ pub struct Feeds {
     client: std::sync::OnceLock<Result<reqwest::blocking::Client, String>>,
     okx_base_override: Option<String>,
     kraken_base_override: Option<String>,
+    /// Override base Yahoo Finance (`YAHOO_API_BASE` trong `.env`) — dùng cho test/offline fixture.
+    yahoo_base_override: Option<String>,
+    /// Client riêng cho nến 1D: timeout 10s + retry 2 lần (spec §4.1), dựng lười như `client`.
+    daily_client: std::sync::OnceLock<Result<reqwest::blocking::Client, String>>,
+    /// Cache pool address GeckoTerminal/DexScreener theo mint — tránh gọi /pools lặp lại mỗi lần lấy nến.
+    gecko_pool_cache: std::sync::Mutex<std::collections::HashMap<String, String>>,
+    /// Mốc hết cooldown sau HTTP 429 gần nhất của GeckoTerminal (tránh dội request khi đang bị rate-limit).
+    gecko_cooldown_until: std::sync::Mutex<Option<std::time::Instant>>,
+    /// Khoá `network:pair:tf` đã thử tải nhưng lịch sử trả về ít hơn yêu cầu (token mới) — để warm-hit
+    /// không gọi lại nguồn mỗi lượt poll cho tới khi dữ liệu cache cũ (`>= 2 * tf`).
+    candle_exhausted: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 impl std::fmt::Debug for Feeds {
@@ -399,6 +550,11 @@ impl Feeds {
             client: std::sync::OnceLock::new(),
             okx_base_override: None,
             kraken_base_override: None,
+            yahoo_base_override: None,
+            daily_client: std::sync::OnceLock::new(),
+            gecko_pool_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            gecko_cooldown_until: std::sync::Mutex::new(None),
+            candle_exhausted: std::sync::Mutex::new(std::collections::HashSet::new()),
         })
     }
 
@@ -413,7 +569,31 @@ impl Feeds {
             client: std::sync::OnceLock::new(),
             okx_base_override: pick("OKX_API_BASE"),
             kraken_base_override: pick("KRAKEN_API_BASE"),
+            yahoo_base_override: pick("YAHOO_API_BASE"),
+            daily_client: std::sync::OnceLock::new(),
+            gecko_pool_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            gecko_cooldown_until: std::sync::Mutex::new(None),
+            candle_exhausted: std::sync::Mutex::new(std::collections::HashSet::new()),
         })
+    }
+
+    fn yahoo_base(&self) -> String {
+        resolve_feed_base(self.yahoo_base_override.as_deref(), "YAHOO_API_BASE", YAHOO_BASE)
+    }
+
+    /// Client dùng chung cho nến 1D (timeout 10s, User-Agent riêng, dựng lười — xem `client`).
+    fn daily_client(&self) -> Result<&reqwest::blocking::Client, String> {
+        match self.daily_client.get_or_init(|| {
+            reqwest::blocking::Client::builder()
+                .timeout(DAILY_HTTP_TIMEOUT)
+                .connect_timeout(Duration::from_secs(5))
+                .user_agent("Mozilla/5.0 (compatible; ath-bot-dashboard/0.1; +read-only)")
+                .build()
+                .map_err(|e| format!("DAILY_CLIENT_ERROR: {e}"))
+        }) {
+            Ok(client) => Ok(client),
+            Err(error) => Err(error.clone()),
+        }
     }
 
     fn okx_base(&self) -> String {
@@ -455,6 +635,109 @@ impl Feeds {
         response
             .json::<Value>()
             .map_err(|e| format!("FEED_JSON: {e}"))
+    }
+
+    fn gecko_cooldown_remaining(&self) -> Option<Duration> {
+        let until = self
+            .gecko_cooldown_until
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)?;
+        let now = std::time::Instant::now();
+        (until > now).then(|| until - now)
+    }
+
+    fn gecko_rate_limited(&self) -> bool {
+        self.gecko_cooldown_remaining().is_some()
+    }
+
+    fn gecko_mark_cooldown(&self, secs: u64) {
+        if let Ok(mut guard) = self.gecko_cooldown_until.lock() {
+            *guard = Some(std::time::Instant::now() + Duration::from_secs(secs.clamp(1, 300)));
+        }
+    }
+
+    fn gecko_mark_cooldown_for(&self, wait: Duration) {
+        if let Ok(mut guard) = self.gecko_cooldown_until.lock() {
+            let wait = wait.clamp(Duration::from_secs(1), Duration::from_secs(65));
+            *guard = Some(std::time::Instant::now() + wait);
+        }
+    }
+
+    /// GET JSON cho GeckoTerminal: khi 429 (public API ~5 request/phút/IP) thì tôn trọng
+    /// `Retry-After` nếu có, còn `Retry-After: 0`/thiếu ⇒ chờ 60 giây (cửa sổ sliding 1 phút) rồi
+    /// thử lại MỘT lần; đồng thời đặt cooldown toàn cục để các request khác không dội thêm.
+    fn gecko_get_json(&self, url: &str) -> Result<Value, String> {
+        let mut retries_left = 1usize;
+        loop {
+            if let Some(remaining) = self.gecko_cooldown_remaining() {
+                if retries_left == 0 {
+                    return Err("GECKOTERMINAL_RATE_LIMITED".to_string());
+                }
+                retries_left -= 1;
+                let wait = remaining.min(Duration::from_secs(65));
+                tracing::debug!(wait_ms = wait.as_millis() as u64, "geckoterminal cooldown wait before retry");
+                std::thread::sleep(wait);
+            }
+            let response = self
+                .client()?
+                .get(url)
+                .header("accept", "application/json")
+                .send()
+                .map_err(|e| format!("FEED_TRANSPORT: {e}"))?;
+            let status = response.status();
+            if status.as_u16() == 429 {
+                let header_secs = response
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .unwrap_or(0);
+                let wait = if header_secs > 0 {
+                    Duration::from_secs(header_secs)
+                } else {
+                    Duration::from_secs(60)
+                };
+                self.gecko_mark_cooldown_for(wait);
+                if retries_left == 0 {
+                    return Err("FEED_HTTP_429".to_string());
+                }
+                retries_left -= 1;
+                let wait = wait.clamp(Duration::from_secs(1), Duration::from_secs(65));
+                tracing::debug!(wait_ms = wait.as_millis() as u64, "geckoterminal 429 — waiting before retry");
+                std::thread::sleep(wait);
+                continue;
+            }
+            if !status.is_success() {
+                return Err(format!("FEED_HTTP_{}", status.as_u16()));
+            }
+            return response
+                .json::<Value>()
+                .map_err(|e| format!("FEED_JSON: {e}"));
+        }
+    }
+
+    fn remember_gecko_pool(&self, mint: &str, addr: &str) {
+        if let Ok(mut cache) = self.gecko_pool_cache.lock() {
+            cache.insert(mint.to_string(), addr.to_string());
+        }
+    }
+
+    fn candle_history_exhausted(&self, key: &str) -> bool {
+        self.candle_exhausted
+            .lock()
+            .ok()
+            .is_some_and(|set| set.contains(key))
+    }
+
+    fn set_candle_history_exhausted(&self, key: &str, exhausted: bool) {
+        if let Ok(mut set) = self.candle_exhausted.lock() {
+            if exhausted {
+                set.insert(key.to_string());
+            } else {
+                set.remove(key);
+            }
+        }
     }
 
     /// Mid-price OKX (spot `ETH-USDT`) từ bid/ask.
@@ -792,18 +1075,33 @@ impl Feeds {
     }
 
     fn geckoterminal_solana_top_pool(&self, mint: &str) -> Result<String, String> {
+        if let Ok(cache) = self.gecko_pool_cache.lock() {
+            if let Some(addr) = cache.get(mint) {
+                return Ok(addr.clone());
+            }
+        }
+        // Ưu tiên DexScreener để dò pool (hạn mức cao) — để dành quota GeckoTerminal cho OHLCV.
+        let dex_err = match self.dexscreener_solana_top_pool(mint) {
+            Ok(addr) => {
+                self.remember_gecko_pool(mint, &addr);
+                return Ok(addr);
+            }
+            Err(err) => err,
+        };
         let url = format!(
             "https://api.geckoterminal.com/api/v2/networks/solana/tokens/{mint}/pools?page=1"
         );
-        if let Ok(v) = self.get_json(&url) {
+        if let Ok(v) = self.gecko_get_json(&url) {
             if let Some(addr) = v["data"][0]["attributes"]["address"]
                 .as_str()
                 .filter(|s| !s.trim().is_empty())
             {
-                return Ok(addr.trim().to_string());
+                let addr = addr.trim().to_string();
+                self.remember_gecko_pool(mint, &addr);
+                return Ok(addr);
             }
         }
-        self.dexscreener_solana_top_pool(mint)
+        Err(dex_err)
     }
 
     fn geckoterminal_solana_candles(
@@ -834,7 +1132,7 @@ impl Feeds {
             if let Some(ts) = before_sec {
                 url.push_str(&format!("&before_timestamp={ts}"));
             }
-            let v = match self.get_json(&url) {
+            let v = match self.gecko_get_json(&url) {
                 Ok(val) => val,
                 Err(e) if !collected.is_empty() => {
                     tracing::debug!(error = %e, "geckoterminal pagination stopped early with partial history");
@@ -842,6 +1140,10 @@ impl Feeds {
                 }
                 Err(e) => return Err(e),
             };
+            let raw_len = v["data"]["attributes"]["ohlcv_list"]
+                .as_array()
+                .map(Vec::len)
+                .unwrap_or(0);
             let page = parse_geckoterminal_ohlcv_json(&v, tf_ms, now_ms);
             if page.is_empty() {
                 break;
@@ -850,6 +1152,10 @@ impl Feeds {
             collected.extend(page);
             collected.sort_by_key(|c| c.ts_ms);
             collected.dedup_by_key(|c| c.ts_ms);
+            // Nguồn trả ít hơn `limit` ⇒ đã hết lịch sử (token mới) — không gọi thêm page rỗng.
+            if raw_len < limit as usize {
+                break;
+            }
             if collected.len() >= want || oldest_ms <= 0 {
                 break;
             }
@@ -870,13 +1176,13 @@ impl Feeds {
         Ok(collected)
     }
 
-    fn dexscreener_mid(&self, mint: &str) -> Result<f64, String> {
+    fn dexscreener_snapshot(&self, mint: &str) -> Result<(f64, Option<f64>), String> {
         let url = format!("https://api.dexscreener.com/latest/dex/tokens/{mint}");
         let v = self.get_json(&url)?;
         let pairs = v["pairs"]
             .as_array()
             .ok_or_else(|| "DEXSCREENER_NO_PAIRS".to_string())?;
-        let mut best_px: Option<f64> = None;
+        let mut best: Option<(f64, Option<f64>)> = None;
         let mut best_liq = -1.0_f64;
         for p in pairs {
             if p["chainId"].as_str() != Some("solana") {
@@ -892,10 +1198,46 @@ impl Feeds {
             let liq = p["liquidity"]["usd"].as_f64().unwrap_or(0.0);
             if liq > best_liq {
                 best_liq = liq;
-                best_px = Some(px);
+                let change = p["priceChange"]["h24"]
+                    .as_f64()
+                    .filter(|v| v.is_finite());
+                best = Some((px, change));
             }
         }
-        best_px.ok_or_else(|| "DEXSCREENER_NO_SOLANA_PRICE".to_string())
+        best.ok_or_else(|| "DEXSCREENER_NO_SOLANA_PRICE".to_string())
+    }
+
+    fn dexscreener_mid(&self, mint: &str) -> Result<f64, String> {
+        self.dexscreener_snapshot(mint).map(|(px, _)| px)
+    }
+
+    /// Ảnh chụp giá + % thay đổi 24h từ DexScreener cho cặp Solana (không tốn quota GeckoTerminal).
+    pub fn dexscreener_snapshot_for_pair(&self, pair: &str) -> Option<(f64, Option<f64>)> {
+        let (canonical, _, _) = normalize_trading_pair(pair);
+        let mint = solana_mint_for_pair(canonical)?;
+        let is_local_mock =
+            self.okx_base().contains("127.0.0.1") || self.okx_base().contains("localhost");
+        if is_local_mock {
+            return None;
+        }
+        self.dexscreener_snapshot(mint).ok()
+    }
+
+    /// Thanh khoản USD của pool Solana giàu nhất của cặp (DexScreener) — dữ liệu cho cổng
+    /// `min_pool_liquidity_usd` của lệnh MUA LIVE (spec §5.2). `None` = KHÔNG có dữ liệu (cặp lạ, mock
+    /// nội bộ, mạng lỗi, JSON thiếu `liquidity.usd`) ⇒ tầng thực thi từ chối mua (fail-closed).
+    pub fn solana_pool_liquidity_usd_for_pair(&self, pair: &str) -> Option<f64> {
+        let (canonical, _, _) = normalize_trading_pair(pair);
+        let mint = solana_mint_for_pair(canonical)?;
+        let is_local_mock =
+            self.okx_base().contains("127.0.0.1") || self.okx_base().contains("localhost");
+        if is_local_mock {
+            return None;
+        }
+        let body = self
+            .get_json(&format!("https://api.dexscreener.com/latest/dex/tokens/{mint}"))
+            .ok()?;
+        top_solana_pool_liquidity_usd(&body)
     }
 
     /// Nến đồng thuận 2 nguồn; lỗi khi CẢ HAI nguồn đều không trả nến (không có nguồn thì không bịa).
@@ -1021,9 +1363,13 @@ impl Feeds {
             })
             .collect();
 
+        let exhausted_key = format!("{}:{}", cache_key, tf);
         if let Some(last) = cached.last() {
             let age_ms = now_ms.saturating_sub(last.ts_ms);
-            if cached.len() >= want && age_ms < 2 * tf_ms {
+            let exhausted = self.candle_history_exhausted(&exhausted_key);
+            if age_ms < 2 * tf_ms
+                && (cached.len() >= want || (exhausted && !cached.is_empty()))
+            {
                 let keep = cached.len().saturating_sub(want);
                 return Ok(ConsensusCandles {
                     candles: cached.split_off(keep),
@@ -1039,9 +1385,12 @@ impl Feeds {
             let missing = (now_ms.saturating_sub(last_ts) / tf_ms).max(1) as usize;
             missing.saturating_add(2).min(want)
         } else {
-            want
+            // Cold/miss: xin tối thiểu 600 nến một lần (giới hạn 1 page của GeckoTerminal tới 1000)
+            // để /api/candles (24 nến), /api/v4/signal (525 nến), scanner (26 nến) dùng chung 1 request.
+            want.max(600).min(engine::db::CANDLES_CACHE_MAX_BARS)
         };
 
+        let requested_bars = fetch_bars;
         let fetched = match self.consensus_candles_for_pair(
             canonical_pair,
             tf,
@@ -1093,10 +1442,17 @@ impl Feeds {
                 .map_err(|e| format!("DB_CANDLES_UPSERT: {e}"))?;
         }
 
+        let fetched_len = fetched.candles.len();
         cached.extend(fetched.candles);
         cached.sort_by_key(|c| c.ts_ms);
         cached.dedup_by_key(|c| c.ts_ms);
-        let keep = cached.len().saturating_sub(want);
+        let got_len = cached.len();
+        if got_len < want && fetched_len < requested_bars {
+            self.set_candle_history_exhausted(&exhausted_key, true);
+        } else if fetched_len >= requested_bars {
+            self.set_candle_history_exhausted(&exhausted_key, false);
+        }
+        let keep = got_len.saturating_sub(want);
         Ok(ConsensusCandles {
             candles: cached.split_off(keep),
             sources: fetched.sources,
@@ -1104,6 +1460,653 @@ impl Feeds {
             comparison: fetched.comparison,
         })
     }
+
+    /// Đọc nến từ cache SQLite — KHÔNG gọi mạng. Dùng cho endpoint poll dày (/api/market, scanner)
+    /// để không đốt quota GeckoTerminal; cache thiếu/cũ hơn `2 * tf` ⇒ `Err("CACHE_MISS")`.
+    pub fn consensus_candles_cached_only(
+        &self,
+        db_path: &std::path::Path,
+        network: &str,
+        pair: &str,
+        tf: &str,
+        bars: usize,
+        now_ms: i64,
+    ) -> Result<ConsensusCandles, String> {
+        let (canonical_pair, _, _) = normalize_trading_pair(pair);
+        let tf_ms = timeframe_ms(tf).ok_or_else(|| format!("FEED_UNKNOWN_TF: {tf}"))?;
+        let want = bars.clamp(1, engine::db::CANDLES_CACHE_MAX_BARS);
+        if !db_path.is_file() {
+            return Err("CACHE_MISS".to_string());
+        }
+        let conn = crate::store::open_read_only(db_path).map_err(|e| format!("DB_OPEN: {e}"))?;
+        let cache_key = format!(
+            "{}:{}",
+            network.trim().to_ascii_lowercase(),
+            canonical_pair
+        );
+        let rows = engine::db::load_candles_cache(&conn, &cache_key, tf, want)
+            .map_err(|e| format!("DB_CANDLES_LOAD: {e}"))?;
+        if rows.is_empty() {
+            return Err("CACHE_MISS".to_string());
+        }
+        let last_ts = rows.last().map(|r| r.ts).unwrap_or(0);
+        if now_ms.saturating_sub(last_ts) >= 2 * tf_ms {
+            return Err("CACHE_STALE".to_string());
+        }
+        let candles = rows
+            .into_iter()
+            .map(|r| Candle {
+                ts_ms: r.ts,
+                open: r.open,
+                high: r.high,
+                low: r.low,
+                close: r.close,
+                volume: r.volume,
+            })
+            .collect();
+        Ok(ConsensusCandles {
+            candles,
+            sources: vec!["sqlite_cache"],
+            degraded: false,
+            comparison: None,
+        })
+    }
+
+    // ───────────────────── Nến 1D UTC đa tài sản (Crypto OKX + Tech Yahoo) ─────────────────────
+
+    /// GET JSON cho nguồn nến 1D với **timeout 10s** và **thử lại tối đa 2 lần** (backoff luỹ thừa
+    /// 500ms → 1000ms) khi lỗi mạng / HTTP 429 / 5xx. Lỗi 4xx khác là lỗi chắc chắn ⇒ trả ngay.
+    /// CHỈ gọi từ `spawn_blocking` (client đồng bộ — xem luật đầu file).
+    fn daily_get_json(&self, url: &str) -> Result<Value, String> {
+        let mut last_err = String::new();
+        for attempt in 0..=DAILY_MAX_RETRIES {
+            if attempt > 0 {
+                let backoff_ms = DAILY_RETRY_BASE_MS.saturating_mul(1u64 << (attempt - 1));
+                std::thread::sleep(Duration::from_millis(backoff_ms));
+            }
+            let client = self.daily_client()?;
+            let response = match client.get(url).header("accept", "application/json").send() {
+                Ok(response) => response,
+                Err(err) => {
+                    last_err = format!("DAILY_TRANSPORT: {err}");
+                    continue;
+                }
+            };
+            let status = response.status();
+            if status.is_success() {
+                return response
+                    .json::<Value>()
+                    .map_err(|e| format!("DAILY_JSON: {e}"));
+            }
+            let code = status.as_u16();
+            last_err = format!("DAILY_HTTP_{code}");
+            if code != 429 && code < 500 {
+                return Err(last_err);
+            }
+        }
+        Err(last_err)
+    }
+
+    /// Nến 1Dutc đã ĐÓNG của một cặp OKX: trang đầu `/market/candles`, các trang sau
+    /// `/market/history-candles?after=<ts cổ nhất>` (mỗi trang ≤ 300 nến), đủ `bars` (~1,825 cho 5 năm).
+    fn okx_daily_candles(&self, inst_id: &str, bars: usize, now_ms: i64) -> Result<Vec<Candle>, String> {
+        let base = self.okx_base();
+        let want = bars.max(1);
+        let mut collected: BTreeMap<i64, Candle> = BTreeMap::new();
+        let mut path = format!(
+            "/api/v5/market/candles?instId={inst_id}&bar=1Dutc&limit={OKX_MAX_ROWS_PER_REQUEST}"
+        );
+        // OKX `history-candles` thực tế trả ≤ 100 dòng/trang (còn `/market/candles` ≤ 300) ⇒ số
+        // trang lấy theo 100 dòng để không dừng sớm khi nguồn ít dữ liệu hơn limit xin.
+        let max_pages = (want / 100) + 5;
+        for _ in 0..max_pages {
+            if collected.len() >= want {
+                break;
+            }
+            let body = self.daily_get_json(&format!("{base}{path}"))?;
+            if body.get("code").and_then(Value::as_str) != Some("0") {
+                return Err(format!(
+                    "DAILY_OKX_CODE: {}",
+                    body.get("msg").and_then(Value::as_str).unwrap_or("-")
+                ));
+            }
+            let batch = parse_okx_daily_rows(
+                body.get("data")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]),
+                now_ms,
+            );
+            if batch.is_empty() {
+                break;
+            }
+            let oldest = batch[0].ts_ms;
+            let previous_oldest = collected.keys().next().copied();
+            for candle in batch {
+                collected.insert(candle.ts_ms, candle);
+            }
+            if oldest <= 0 || previous_oldest == Some(oldest) {
+                break;
+            }
+            path = format!(
+                "/api/v5/market/history-candles?instId={inst_id}&bar=1Dutc&limit={OKX_HISTORY_MAX_ROWS}&after={oldest}"
+            );
+        }
+        if collected.is_empty() {
+            return Err("DAILY_OKX_EMPTY".to_string());
+        }
+        let mut all: Vec<Candle> = collected.into_values().collect();
+        let keep = all.len().saturating_sub(want);
+        Ok(all.split_off(keep))
+    }
+
+    /// Nến 1D đã đóng của một mã Yahoo Finance. `period1_sec = None` ⇒ `range=5y`; `Some(ts)` ⇒ chỉ
+    /// tải phần delta từ `ts` (bắt đầu của ngày nến cuối trong cache) tới nay.
+    fn yahoo_daily_candles(
+        &self,
+        ticker: &str,
+        now_ms: i64,
+        period1_sec: Option<i64>,
+    ) -> Result<Vec<Candle>, String> {
+        let base = self.yahoo_base();
+        let url = match period1_sec {
+            Some(period1) => format!(
+                "{base}/v8/finance/chart/{ticker}?period1={period1}&period2={}&interval=1d",
+                now_ms.div_euclid(1_000) + 86_400
+            ),
+            None => format!("{base}/v8/finance/chart/{ticker}?range=5y&interval=1d"),
+        };
+        let body = self.daily_get_json(&url)?;
+        if body.pointer("/chart/result/0").is_none() {
+            let code = body
+                .pointer("/chart/error/code")
+                .and_then(Value::as_str)
+                .unwrap_or("NO_RESULT");
+            return Err(format!("DAILY_YAHOO_{code}"));
+        }
+        let candles = parse_yahoo_chart_json(&body, now_ms);
+        if candles.is_empty() {
+            return Err("DAILY_YAHOO_EMPTY".to_string());
+        }
+        Ok(candles)
+    }
+
+    fn upsert_daily_cache(
+        &self,
+        conn: &rusqlite::Connection,
+        symbol: &str,
+        candles: &[Candle],
+        now_ms: i64,
+    ) -> Result<(), String> {
+        let rows: Vec<engine::db::CachedCandle> = candles
+            .iter()
+            .filter(|c| {
+                c.open.is_finite()
+                    && c.high.is_finite()
+                    && c.low.is_finite()
+                    && c.close.is_finite()
+                    && c.volume.is_finite()
+                    && c.open > 0.0
+                    && c.high > 0.0
+                    && c.low > 0.0
+                    && c.close > 0.0
+                    && c.volume >= 0.0
+                    && c.low <= c.high
+            })
+            .map(|c| engine::db::CachedCandle {
+                ts: c.ts_ms,
+                open: c.open,
+                high: c.high,
+                low: c.low,
+                close: c.close,
+                volume: c.volume,
+            })
+            .collect();
+        if rows.is_empty() {
+            return Ok(());
+        }
+        engine::db::upsert_daily_candles_cache(conn, symbol, &rows, now_ms)
+            .map(|_| ())
+            .map_err(|e| format!("DB_DAILY_UPSERT: {e}"))
+    }
+
+    /// Nến 1D UTC đã đóng của một symbol (Crypto qua OKX `1Dutc`, Tech qua Yahoo Finance) **có cache
+    /// SQLite** `daily_candles_cache` (spec §4.1):
+    /// - Warm hit (đủ `bars` hoặc đủ lịch sử, nến cuối còn tươi) ⇒ trả ngay với 0 HTTP call.
+    /// - Cache cũ nhưng có dữ liệu ⇒ chỉ tải **delta** nến mới; lỗi mạng ⇒ trả cache cũ + `degraded`.
+    /// - Cold / lịch sử quá ngắn ⇒ tải đủ `bars` (mặc định 5 năm) rồi upsert vào SQLite.
+    ///
+    /// `stale` đánh dấu theo ngưỡng spec: Crypto > 36h, Tech/Other > 5 ngày ([`is_daily_stale`]).
+    pub fn daily_candles_cached(
+        &self,
+        db_path: &Path,
+        raw_symbol: &str,
+        bars: usize,
+        now_ms: i64,
+    ) -> Result<DailySeries, String> {
+        let ds = daily_symbol(raw_symbol)?;
+        let want = if bars == 0 {
+            DAILY_BARS_5Y
+        } else {
+            bars.clamp(30, DAILY_FETCH_MAX_BARS)
+        };
+        let full_enough = match ds.source {
+            DailySource::Okx => DAILY_FULL_ENOUGH_OKX,
+            DailySource::Yahoo => DAILY_FULL_ENOUGH_YAHOO,
+        };
+        let mut notes = Vec::new();
+        let raw_norm = raw_symbol.trim().to_ascii_uppercase().replace('/', "-");
+        if !raw_norm.eq_ignore_ascii_case(&ds.symbol) {
+            notes.push(format!(
+                "{} → {} (nguồn {})",
+                raw_symbol.trim(),
+                ds.symbol,
+                daily_source_name(ds.source)
+            ));
+        }
+
+        if let Some(parent) = db_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        let conn = engine::db::open_file(db_path).map_err(|e| format!("DB_OPEN: {e}"))?;
+        engine::db::migrate(&conn).map_err(|e| format!("DB_MIGRATE: {e}"))?;
+        let mut cached: Vec<Candle> = engine::db::load_daily_candles_cache(
+            &conn,
+            &ds.symbol,
+            engine::db::DAILY_CANDLES_CACHE_MAX_BARS,
+        )
+        .map_err(|e| format!("DB_DAILY_LOAD: {e}"))?
+        .into_iter()
+        .map(|r| Candle {
+            ts_ms: r.ts,
+            open: r.open,
+            high: r.high,
+            low: r.low,
+            close: r.close,
+            volume: r.volume,
+        })
+        .collect();
+
+        let stale_of = |series: &[Candle]| {
+            series
+                .last()
+                .map_or(true, |c| is_daily_stale(ds.sector, c.ts_ms, now_ms))
+        };
+        let build = |candles: Vec<Candle>,
+                     source: &'static str,
+                     degraded: bool,
+                     stale: bool,
+                     notes: Vec<String>| DailySeries {
+            symbol: ds.symbol.clone(),
+            candles,
+            source,
+            sector: ds.sector,
+            degraded,
+            stale,
+            notes,
+        };
+        let tail = |mut all: Vec<Candle>| {
+            let keep = all.len().saturating_sub(want);
+            all.split_off(keep)
+        };
+
+        if !cached.is_empty() {
+            let stale = stale_of(&cached);
+            // Nguồn đã trả ít hơn `want` ở lần tải đầy trước đó (IPO gần, lịch sử ngắn) ⇒ không refetch
+            // vô ích mỗi lần gọi khi cache còn tươi.
+            let exhausted_key = format!("daily:{}", ds.symbol);
+            let exhausted = self.candle_history_exhausted(&exhausted_key);
+            if !stale && (cached.len() >= want || cached.len() >= full_enough || exhausted) {
+                return Ok(build(tail(cached), "sqlite_cache", false, false, notes));
+            }
+            // Cache cũ hoặc lịch sử còn ngắn ⇒ chỉ tải phần thiếu (delta) thay vì tải lại 5 năm.
+            let full_refill = !stale && cached.len() < full_enough && !exhausted;
+            let delta: Result<Vec<Candle>, String> = if full_refill {
+                match ds.source {
+                    DailySource::Okx => self.okx_daily_candles(&ds.source_symbol, want, now_ms),
+                    DailySource::Yahoo => self.yahoo_daily_candles(&ds.source_symbol, now_ms, None),
+                }
+            } else {
+                match ds.source {
+                    DailySource::Okx => self.okx_daily_candles(
+                        &ds.source_symbol,
+                        want.min(OKX_MAX_ROWS_PER_REQUEST),
+                        now_ms,
+                    ),
+                    DailySource::Yahoo => {
+                        let last_day_sec = cached.last().map(|c| c.ts_ms / 1_000).unwrap_or(0);
+                        self.yahoo_daily_candles(&ds.source_symbol, now_ms, Some(last_day_sec))
+                    }
+                }
+            };
+            match delta {
+                Ok(new_bars) if !new_bars.is_empty() => {
+                    if full_refill {
+                        self.set_candle_history_exhausted(&exhausted_key, new_bars.len() < want);
+                    }
+                    self.upsert_daily_cache(&conn, &ds.symbol, &new_bars, now_ms)?;
+                    cached.extend(new_bars);
+                    cached.sort_by_key(|c| c.ts_ms);
+                    cached.dedup_by_key(|c| c.ts_ms);
+                    let stale = stale_of(&cached);
+                    return Ok(build(
+                        tail(cached),
+                        daily_source_name(ds.source),
+                        stale,
+                        stale,
+                        notes,
+                    ));
+                }
+                Ok(_) => notes.push(
+                    "nguồn không trả nến mới (thị trường nghỉ / chưa có phiên mới) — dùng cache"
+                        .to_string(),
+                ),
+                Err(err) => notes.push(format!("tải delta lỗi — dùng cache cũ: {err}")),
+            }
+            let stale = stale_of(&cached);
+            return Ok(build(tail(cached), "sqlite_cache_stale", true, stale, notes));
+        }
+
+        let fetched = match ds.source {
+            DailySource::Okx => self.okx_daily_candles(&ds.source_symbol, want, now_ms),
+            DailySource::Yahoo => self.yahoo_daily_candles(&ds.source_symbol, now_ms, None),
+        }?;
+        self.set_candle_history_exhausted(&format!("daily:{}", ds.symbol), fetched.len() < want);
+        self.upsert_daily_cache(&conn, &ds.symbol, &fetched, now_ms)?;
+        let stale = stale_of(&fetched);
+        Ok(build(
+            tail(fetched),
+            daily_source_name(ds.source),
+            stale,
+            stale,
+            notes,
+        ))
+    }
+}
+
+// ───────────────────── Hàm THUẦN cho nến 1D (test offline, không cần mạng) ─────────────────────
+
+/// Nguồn nến 1D của một symbol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DailySource {
+    /// OKX public `bar=1Dutc` cho cặp crypto `-USDT`/`-USDC`/`-USD`.
+    Okx,
+    /// Yahoo Finance chart cho mã cổ phiếu (tokenized stock `NVDAX-USDT` ánh xạ về `NVDA`).
+    Yahoo,
+}
+
+/// Symbol đã chuẩn hoá cho tầng nến 1D.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DailySymbol {
+    /// Symbol chuẩn làm key cache SQLite và `symbol` của `RotationSeries` (`BTC-USDT`, `NVDA`).
+    pub symbol: String,
+    /// Ký hiệu gửi tới nguồn: OKX `instId` hoặc ticker Yahoo.
+    pub source_symbol: String,
+    pub source: DailySource,
+    pub sector: AssetSector,
+}
+
+/// Kết quả đọc nến 1D của một symbol (kèm trạng thái nguồn/stale để API trả `degraded`/`notes`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DailySeries {
+    pub symbol: String,
+    pub candles: Vec<Candle>,
+    pub source: &'static str,
+    pub sector: AssetSector,
+    pub degraded: bool,
+    pub stale: bool,
+    pub notes: Vec<String>,
+}
+
+/// Lịch sử đủ dài để coi là "đã tải đủ" và không refetch: Crypto ~5 năm ngày UTC, Tech ~3.5 năm
+/// phiên giao dịch (5 năm lịch ≈ 1,250 phiên; cổ phiếu không có nến cuối tuần/lễ).
+pub const DAILY_FULL_ENOUGH_OKX: usize = 1_700;
+pub const DAILY_FULL_ENOUGH_YAHOO: usize = 900;
+
+pub fn daily_source_name(source: DailySource) -> &'static str {
+    match source {
+        DailySource::Okx => "okx",
+        DailySource::Yahoo => "yahoo",
+    }
+}
+
+/// Đưa `ts_ms` về 00:00:00 UTC của ngày chứa nó.
+pub fn utc_day_start_ms(ts_ms: i64) -> i64 {
+    ts_ms.div_euclid(DAY_MS) * DAY_MS
+}
+
+fn valid_crypto_base(base: &str) -> bool {
+    !base.is_empty()
+        && base.len() <= 12
+        && base
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '.')
+}
+
+fn valid_bare_ticker(ticker: &str) -> bool {
+    !ticker.is_empty()
+        && ticker.len() <= 16
+        && !ticker.starts_with('-')
+        && !ticker.ends_with('-')
+        && !ticker.contains("--")
+        && ticker
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '.' || ch == '-')
+}
+
+fn tech_ticker_of(base: &str) -> String {
+    if engine::v4_basket::TECH_TICKERS.contains(&base) {
+        return base.to_string();
+    }
+    if let Some(stripped) = base.strip_suffix('X') {
+        if engine::v4_basket::TECH_TICKERS.contains(&stripped) {
+            return stripped.to_string();
+        }
+    }
+    base.to_string()
+}
+
+fn okx_inst_for_base(base: &str) -> String {
+    match base {
+        "CBBTC" | "XBT" => "BTC-USDT".to_string(),
+        other => format!("{other}-USDT"),
+    }
+}
+
+/// Chuẩn hoá symbol/cặp người dùng gửi vào symbol nến 1D + nguồn dữ liệu tương ứng:
+/// - `BTC-USDT`, `SOL/USDC`, `solana:ETH-USDT`, `CBBTC-USDT` (→ OKX `BTC-USDT`) ⇒ OKX `1Dutc`.
+/// - `NVDA`, `NVDAX-USDT`, `solana:AAPLX-USDC` ⇒ Yahoo (`NVDAX-USDT` → `NVDA`).
+/// - Symbol rỗng / ký tự lạ / mã ngoài Crypto-Tech có hậu tố quote (pre-IPO token chỉ có trên DEX) ⇒ `Err`.
+pub fn daily_symbol(raw: &str) -> Result<DailySymbol, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("DAILY_SYMBOL_EMPTY: symbol rỗng".to_string());
+    }
+    let without_net = raw.rsplit(':').next().unwrap_or(raw).trim();
+    let upper = without_net.to_ascii_uppercase().replace('/', "-");
+    let (base, quote) = match upper.rsplit_once('-') {
+        Some((base, quote)) => (base.to_string(), Some(quote.to_string())),
+        None => (upper.clone(), None),
+    };
+
+    if matches!(quote.as_deref(), Some("USDT" | "USDC" | "USD")) {
+        if !valid_crypto_base(&base) {
+            return Err(format!("DAILY_SYMBOL_INVALID: '{raw}'"));
+        }
+        return match engine::v4_basket::classify_asset_sector(&upper) {
+            AssetSector::Tech => {
+                let ticker = tech_ticker_of(&base);
+                Ok(DailySymbol {
+                    symbol: ticker.clone(),
+                    source_symbol: ticker,
+                    source: DailySource::Yahoo,
+                    sector: AssetSector::Tech,
+                })
+            }
+            AssetSector::Crypto => Ok(DailySymbol {
+                symbol: upper,
+                source_symbol: okx_inst_for_base(&base),
+                source: DailySource::Okx,
+                sector: AssetSector::Crypto,
+            }),
+            AssetSector::Other => Err(format!(
+                "DAILY_SYMBOL_NO_SOURCE: '{raw}' không có nguồn nến 1D (mã ngoài Crypto/Tech chỉ giao dịch trên DEX)"
+            )),
+        };
+    }
+
+    if !valid_bare_ticker(&upper) {
+        return Err(format!("DAILY_SYMBOL_INVALID: '{raw}'"));
+    }
+    let ticker = tech_ticker_of(&upper);
+    Ok(DailySymbol {
+        symbol: ticker.clone(),
+        source_symbol: ticker.clone(),
+        source: DailySource::Yahoo,
+        sector: engine::v4_basket::classify_asset_sector(&ticker),
+    })
+}
+
+/// Ngưỡng stale theo nhóm tài sản (spec §5.3) áp trên **tuổi dữ liệu** (ms kể từ thời điểm dữ liệu có
+/// hiệu lực): **Crypto > 36h**, **Tech/Other > 5 ngày**.
+pub fn is_data_stale(sector: AssetSector, age_ms: i64) -> bool {
+    match sector {
+        AssetSector::Crypto => age_ms > DAILY_STALE_CRYPTO_MS,
+        AssetSector::Tech | AssetSector::Other => age_ms > DAILY_STALE_TECH_DAYS * DAY_MS,
+    }
+}
+
+/// Stale của chuỗi nến 1D: nến `ts` là lúc MỞ nến nên tuổi dữ liệu tính từ lúc ĐÓNG (`ts + 1 ngày`).
+/// (Nếu tính từ lúc mở, nến 1D "hôm qua" hợp lệ sẽ bị coi là stale suốt nửa sau mỗi ngày UTC.)
+pub fn is_daily_stale(sector: AssetSector, last_ts_ms: i64, now_ms: i64) -> bool {
+    is_data_stale(
+        sector,
+        now_ms.saturating_sub(last_ts_ms.saturating_add(DAY_MS)),
+    )
+}
+
+/// Dữ liệu nến của một mã đã quá hạn chưa — theo ngưỡng spec §5.3 (Crypto > 36h, Tech/Other > 5 ngày).
+/// `valid_since_ms` = mốc dữ liệu có hiệu lực: lúc MỞ nến (thận trọng hơn đúng một khoảng khung — cờ
+/// `is_stale` của rotation live trên cache 1H) hoặc lúc ĐÓNG nến (cổng "không mua mới mã stale" của
+/// worker, đúng cho mọi khung 1H/4H/1D). Cùng một phép đo ⇒ hai nơi không bao giờ lệch nhau về ngưỡng.
+pub fn feed_bar_is_stale(sector: AssetSector, valid_since_ms: i64, now_ms: i64) -> bool {
+    is_data_stale(sector, now_ms.saturating_sub(valid_since_ms))
+}
+
+/// Từ JSON DexScreener `/latest/dex/tokens/{mint}`: thanh khoản USD của pool **Solana** có
+/// `liquidity.usd` cao nhất. `None` khi không có pool Solana nào hoặc không có số hợp lệ (> 0, hữu hạn)
+/// — caller phải xử lý `None` theo hướng fail-closed.
+pub fn top_solana_pool_liquidity_usd(v: &Value) -> Option<f64> {
+    let num_or_string = |x: &Value| {
+        x.as_f64()
+            .or_else(|| x.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+    };
+    v.get("pairs")?
+        .as_array()?
+        .iter()
+        .filter(|p| p["chainId"].as_str() == Some("solana"))
+        .filter_map(|p| num_or_string(&p["liquidity"]["usd"]))
+        .filter(|liq| liq.is_finite() && *liq > 0.0)
+        .fold(None, |acc: Option<f64>, liq| {
+            Some(acc.map_or(liq, |best| best.max(liq)))
+        })
+}
+
+/// `true` nếu ngày UTC của `ts_ms` là Thứ 2–Thứ 6 (phiên chứng khoán Mỹ). KHÔNG biết lịch ngày lễ —
+/// ngày lễ do dữ liệu thiếu nến và forward-fill của `engine::v4_rotation` xử lý.
+pub fn is_us_equity_market_day(ts_ms: i64) -> bool {
+    // 1970-01-01 là Thứ 5 ⇒ day % 7: 0=Thứ 5, 1=Thứ 6, 2=Thứ 7, 3=Chủ nhật.
+    !matches!(ts_ms.div_euclid(DAY_MS).rem_euclid(7), 2 | 3)
+}
+
+/// Parse Yahoo Finance `/v8/finance/chart` → nến 1D đã đóng (cũ → mới). Bỏ phần tử `null` của
+/// `indicators.quote[0]`, bỏ nến ngày đang chạy, chuẩn hoá `ts` về 00:00 UTC.
+pub fn parse_yahoo_chart_json(v: &Value, now_ms: i64) -> Vec<Candle> {
+    let Some(result) = v.pointer("/chart/result/0") else {
+        return Vec::new();
+    };
+    let Some(timestamps) = result.get("timestamp").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let Some(quote) = result.pointer("/indicators/quote/0") else {
+        return Vec::new();
+    };
+    let column = |key: &str| quote.get(key).and_then(Value::as_array);
+    let (Some(opens), Some(highs), Some(lows), Some(closes), Some(volumes)) = (
+        column("open"),
+        column("high"),
+        column("low"),
+        column("close"),
+        column("volume"),
+    ) else {
+        return Vec::new();
+    };
+    let mut out: Vec<Candle> = Vec::with_capacity(timestamps.len());
+    for (index, ts) in timestamps.iter().enumerate() {
+        let Some(ts_sec) = int(ts) else { continue };
+        let price = |col: &Vec<Value>| {
+            col.get(index)
+                .and_then(num)
+                .filter(|px| px.is_finite() && *px > 0.0)
+        };
+        let (Some(open), Some(high), Some(low), Some(close)) = (
+            price(opens),
+            price(highs),
+            price(lows),
+            price(closes),
+        ) else {
+            continue; // `null` (ngày nghỉ / thiếu dữ liệu) ⇒ bỏ
+        };
+        if low > high {
+            continue;
+        }
+        let volume = volumes
+            .get(index)
+            .and_then(num)
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.0);
+        let ts_ms = utc_day_start_ms(ts_sec.saturating_mul(1_000));
+        if ts_ms.saturating_add(DAY_MS) > now_ms {
+            continue; // nến ngày đang chạy ⇒ chưa đóng
+        }
+        out.push(Candle {
+            ts_ms,
+            open,
+            high,
+            low,
+            close,
+            volume,
+        });
+    }
+    out.sort_by_key(|c| c.ts_ms);
+    out.dedup_by_key(|c| c.ts_ms);
+    out
+}
+
+/// Parse `data` của OKX (`/market/candles` hoặc `/market/history-candles`, `bar=1Dutc`) → nến 1D
+/// đã đóng, `ts` chuẩn hoá về 00:00 UTC, bỏ nến đang chạy (`confirm='0'` hoặc ngày chưa kết thúc).
+pub fn parse_okx_daily_rows(data: &[Value], now_ms: i64) -> Vec<Candle> {
+    let mut out: Vec<Candle> = Vec::new();
+    for candle in parse_okx_candles(data) {
+        let ts_ms = utc_day_start_ms(candle.ts_ms);
+        if ts_ms.saturating_add(DAY_MS) > now_ms {
+            continue;
+        }
+        if candle.open <= 0.0
+            || candle.high <= 0.0
+            || candle.low <= 0.0
+            || candle.close <= 0.0
+            || candle.low > candle.high
+        {
+            continue;
+        }
+        out.push(Candle { ts_ms, ..candle });
+    }
+    out.sort_by_key(|c| c.ts_ms);
+    out.dedup_by_key(|c| c.ts_ms);
+    out
 }
 
 #[cfg(test)]
@@ -1643,6 +2646,24 @@ mod tests {
     }
 
     #[test]
+    fn gecko_pool_cache_va_cooldown_429_khong_cham_mang() {
+        let feeds = Feeds::new().unwrap();
+        feeds.remember_gecko_pool("MINT_TEST", "POOL_TEST");
+        assert_eq!(
+            feeds.geckoterminal_solana_top_pool("MINT_TEST").unwrap(),
+            "POOL_TEST",
+            "pool đã cache phải trả ngay, không gọi mạng"
+        );
+        assert!(!feeds.gecko_rate_limited());
+        feeds.gecko_mark_cooldown(30);
+        assert!(feeds.gecko_rate_limited());
+        let remaining = feeds.gecko_cooldown_remaining().expect("cooldown phải còn hiệu lực");
+        assert!(remaining > Duration::from_secs(25) && remaining <= Duration::from_secs(30));
+        assert!(is_dex_only_pair("AAPLX-USDT"));
+        assert!(!is_dex_only_pair("SOL-USDT"));
+    }
+
+    #[test]
     fn normalize_and_solana_mint_support_multi_pair_universe() {
         assert_eq!(normalize_trading_pair("CBBTC-USDT").0, "CBBTC-USDT");
         assert_eq!(normalize_trading_pair("CBBTC-USDT").1, "BTC-USDT");
@@ -1655,6 +2676,37 @@ mod tests {
         assert!(solana_mint_for_pair("SPCX-USDT").is_some());
         assert!(solana_mint_for_pair("ANT-USDT").is_some());
         assert!(solana_mint_for_pair("ETH-USDT").is_none());
+
+        // New verified xStock pairs must normalize to their own canonical pair (never ETH-USDT)
+        // and map to the exact verified Solana mint.
+        let new_pairs = [
+            ("AAPLX-USDT", "AAPLX", "XsbEhLAtcf6HdfpFZ5xEMdqW8nfAvcsP5bdudRLJzJp"),
+            ("MSFTX-USDT", "MSFTX", "XspzcW1PRtgf6Wj92HCiZdjzKCyFekVD8P5Ueh3dRMX"),
+            ("TSLAX-USDT", "TSLAX", "XsDoVfqeBukxuZHWhdvWHBhgEHjGNst4MLodqsJHzoB"),
+            ("GOOGLX-USDT", "GOOGLX", "XsCPL9dNWBMvFtTmwcCA5v3xWPSMEBCszbQdiLLq6aN"),
+            ("AMZNX-USDT", "AMZNX", "Xs3eBt7uRfJX8QUs4suhyU8p2M6DoUDrJyWBa8LLZsg"),
+            ("METAX-USDT", "METAX", "Xsa62P5mvPszXL1krVUnU5ar38bBSVcWAB6fmPCo5Zu"),
+            ("SPYX-USDT", "SPYX", "XsoCS1TfEyfFhfvj8EtZ528L3CaKBDBRqRapnBbDF2W"),
+            ("QQQX-USDT", "QQQX", "Xs8S1uUs1zvS2p7iwtsG3b6fkhpvmwz4GYU3gWAmWHZ"),
+            ("COINX-USDT", "COINX", "Xs7ZdzSHLU9ftNJsii5fCeJhoRWSC32SQGzGQtePxNu"),
+            ("MSTRX-USDT", "MSTRX", "XsP7xzNPvEHS1m6qfanPUGjNmdnmsLKEoNAnHjdxxyZ"),
+            ("GLDX-USDT", "GLDX", "Xsv9hRk1z5ystj9MhnA7Lq4vjSsLwzL2nxrwmwtD3re"),
+            ("CRCLX-USDT", "CRCLX", "XsueG8BtpquVJX9LVLLEGuViXUungE6WmK5YZ3p3bd1"),
+        ];
+        for (pair, key, mint) in new_pairs {
+            assert_eq!(normalize_trading_pair(pair).0, pair);
+            assert_eq!(normalize_trading_pair(&pair.to_ascii_lowercase()).0, pair);
+            assert_eq!(
+                normalize_trading_pair(&format!("{key}-USDC")).0,
+                pair,
+                "USDC alias for {pair} must normalize to canonical pair"
+            );
+            assert_eq!(solana_mint_for_pair(pair), Some(mint), "mint mismatch for {pair}");
+        }
+        assert_eq!(
+            solana_mint_for_pair("SOL-USDT"),
+            Some("So11111111111111111111111111111111111111112")
+        );
 
         // Verify GeckoTerminal OHLCV parser drops unclosed bar, sorts ascending, and deduplicates
         let now_ms = 1_700_003_600_000_i64; // exact hour boundary
@@ -1675,5 +2727,701 @@ mod tests {
         assert_eq!(parsed[0].ts_ms, 1_699_996_400_000);
         assert_eq!(parsed[1].ts_ms, 1_700_000_000_000);
         assert!((parsed[0].close - 140.0).abs() < 1e-9);
+    }
+
+    // ───────────────────── Nến 1D đa tài sản (Crypto OKX + Tech Yahoo) ─────────────────────
+
+    fn to_bar(c: &Candle) -> engine::v4_features::CandleBar {
+        engine::v4_features::CandleBar {
+            ts_ms: c.ts_ms,
+            open: c.open,
+            high: c.high,
+            low: c.low,
+            close: c.close,
+            volume: c.volume,
+        }
+    }
+
+    #[test]
+    fn daily_symbol_maps_pairs_and_tickers_and_rejects_invalid() {
+        // Crypto (OKX 1Dutc)
+        for (raw, symbol, inst) in [
+            ("BTC-USDT", "BTC-USDT", "BTC-USDT"),
+            (" btc-usdt ", "BTC-USDT", "BTC-USDT"),
+            ("SOL/USDC", "SOL-USDC", "SOL-USDT"),
+            ("solana:ETH-USDT", "ETH-USDT", "ETH-USDT"),
+            ("CBBTC-USDT", "CBBTC-USDT", "BTC-USDT"),
+            ("XBT-USDT", "XBT-USDT", "BTC-USDT"),
+            ("BNB-USDT", "BNB-USDT", "BNB-USDT"),
+        ] {
+            let ds = daily_symbol(raw).unwrap_or_else(|e| panic!("{raw}: {e}"));
+            assert_eq!(ds.symbol, symbol, "{raw}");
+            assert_eq!(ds.source_symbol, inst, "{raw}");
+            assert_eq!(ds.source, DailySource::Okx, "{raw}");
+            assert_eq!(ds.sector, AssetSector::Crypto, "{raw}");
+        }
+        // Tech (Yahoo) — tokenized stock trên DEX ánh xạ về mã cổ phiếu cơ sở.
+        for (raw, ticker) in [
+            ("NVDA", "NVDA"),
+            ("nvda", "NVDA"),
+            ("NVDAX-USDT", "NVDA"),
+            ("solana:AAPLX-USDC", "AAPL"),
+            ("TSLAX-USDT", "TSLA"),
+            ("GOOGLX-USDC", "GOOGL"),
+            ("BRK-B", "BRK-B"),
+        ] {
+            let ds = daily_symbol(raw).unwrap_or_else(|e| panic!("{raw}: {e}"));
+            assert_eq!(ds.symbol, ticker, "{raw}");
+            assert_eq!(ds.source_symbol, ticker, "{raw}");
+            assert_eq!(ds.source, DailySource::Yahoo, "{raw}");
+        }
+        assert_eq!(daily_symbol("NVDA").unwrap().sector, AssetSector::Tech);
+        assert_eq!(daily_symbol("BRK-B").unwrap().sector, AssetSector::Other);
+
+        // Symbol rỗng / ký tự lạ / mã pre-IPO chỉ có trên DEX ⇒ Err (không âm thầm map sang mã khác).
+        for raw in ["", "   ", "BTC USDT", "BTC-USDT?x=1", "SPCX-USDT", "ANT-USDT"] {
+            assert!(daily_symbol(raw).is_err(), "'{raw}' must be rejected");
+        }
+    }
+
+    #[test]
+    fn parse_yahoo_chart_drops_nulls_forming_day_and_normalizes_utc_day() {
+        // 2024-01-01 00:00 UTC = 1_704_067_200; Yahoo đóng dấu timestamp lúc mở phiên 14:30 UTC.
+        let d0 = 1_704_067_200_i64;
+        let at_open = |day: i64| (day + 52_200).to_string();
+        let sample = json!({
+            "chart": {
+                "result": [{
+                    "meta": {"symbol": "NVDA", "currency": "USD"},
+                    "timestamp": [
+                        at_open(d0), at_open(d0 + 86_400), at_open(d0 + 2 * 86_400),
+                        at_open(d0 + 3 * 86_400), at_open(d0 + 31 * 86_400)
+                    ],
+                    "indicators": {
+                        "quote": [{
+                            "open":   [10.0, 11.0, null, 13.0, 15.0],
+                            "high":   [12.0, 12.0, 12.0, 14.0, 16.0],
+                            "low":    [9.0, 10.0, 9.0, 12.0, 14.0],
+                            "close":  [11.0, 12.0, null, 14.0, 15.0],
+                            "volume": [100.0, 110.0, null, 130.0, null]
+                        }]
+                    }
+                }],
+                "error": null
+            }
+        });
+        // now = 2024-02-01 03:00 UTC ⇒ nến ngày 2024-02-01 đang chạy ⇒ phải bỏ.
+        let now_ms = (d0 + 31 * 86_400) * 1_000 + 3 * 3_600_000;
+        let candles = parse_yahoo_chart_json(&sample, now_ms);
+        assert_eq!(candles.len(), 3, "null row + forming day must be dropped");
+        assert_eq!(
+            candles.iter().map(|c| c.ts_ms).collect::<Vec<_>>(),
+            vec![d0 * 1_000, (d0 + 86_400) * 1_000, (d0 + 3 * 86_400) * 1_000],
+            "timestamp mở phiên phải chuẩn hoá về 00:00 UTC"
+        );
+        assert_eq!(candles[0].open, 10.0);
+        assert_eq!(candles[0].close, 11.0);
+        assert_eq!(candles[0].volume, 100.0);
+        assert!(candles.iter().all(|c| c.ts_ms % DAY_MS == 0));
+
+        // Thiếu result / error của Yahoo ⇒ mảng rỗng (không panic).
+        assert!(parse_yahoo_chart_json(&json!({"chart": {"result": null, "error": {"code": "Not Found"}}}), now_ms).is_empty());
+        assert!(parse_yahoo_chart_json(&json!({}), now_ms).is_empty());
+    }
+
+    #[test]
+    fn parse_okx_daily_rows_keeps_only_closed_utc_days() {
+        let d0 = 1_704_067_200_000_i64; // 2024-01-01 00:00 UTC
+        let now_ms = d0 + 4 * DAY_MS + 3_600_000; // 2024-01-05 01:00 UTC
+        let row = |ts: i64, close: f64, confirm: &str| {
+            json!([
+                ts.to_string(), close.to_string(), (close + 1.0).to_string(),
+                (close - 1.0).to_string(), close.to_string(), "12.5", "0", "0", confirm
+            ])
+        };
+        // OKX trả mới → cũ. Nến hôm nay (chưa kết thúc ngày) dù confirm='1' vẫn phải bỏ.
+        let data = vec![
+            row(d0 + 4 * DAY_MS, 105.0, "1"), // ngày đang chạy
+            row(d0 + 3 * DAY_MS + 7 * 3_600_000, 104.0, "1"), // ts lệch giờ ⇒ về 00:00 UTC
+            row(d0 + 2 * DAY_MS, 103.0, "0"), // đang chạy theo confirm
+            row(d0, 100.0, "1"),
+        ];
+        let candles = parse_okx_daily_rows(&data, now_ms);
+        assert_eq!(candles.len(), 2);
+        assert_eq!(candles[0].ts_ms, d0);
+        assert_eq!(candles[1].ts_ms, d0 + 3 * DAY_MS);
+        assert_eq!(candles[1].close, 104.0);
+        assert_eq!(candles[1].volume, 12.5);
+    }
+
+    #[test]
+    fn daily_stale_thresholds_and_us_market_day_helper() {
+        let t = 1_704_067_200_000_i64; // 2024-01-01 00:00 UTC — lúc MỞ nến 1D
+        // Crypto: nến đóng lúc t + 1 ngày; stale khi dữ liệu đóng cũ hơn 36h.
+        let crypto_close = t + DAY_MS;
+        assert!(!is_daily_stale(AssetSector::Crypto, t, crypto_close + 3_600_000)); // 01: UTC hôm sau: tươi
+        assert!(!is_daily_stale(AssetSector::Crypto, t, crypto_close + 23 * 3_600_000)); // 23:00: vẫn tươi
+        assert!(!is_daily_stale(AssetSector::Crypto, t, crypto_close + DAILY_STALE_CRYPTO_MS));
+        assert!(is_daily_stale(AssetSector::Crypto, t, crypto_close + DAILY_STALE_CRYPTO_MS + 1));
+        // Thiếu nến hôm qua (nến cuối là ngày kia) ⇒ 13:00 hôm nay đã stale (37h kể từ lúc đóng).
+        assert!(is_daily_stale(AssetSector::Crypto, t, t + 2 * DAY_MS + 13 * 3_600_000));
+        // Tech/Other: stale khi dữ liệu đóng cũ hơn 5 ngày lịch (thứ 2 sau cuối tuần vẫn tươi).
+        let five_days = DAILY_STALE_TECH_DAYS * DAY_MS;
+        let friday = t + 4 * DAY_MS;
+        assert!(!is_daily_stale(AssetSector::Tech, friday, friday + 4 * DAY_MS)); // Thứ 3
+        assert!(!is_daily_stale(AssetSector::Tech, t, crypto_close + five_days));
+        assert!(is_daily_stale(AssetSector::Tech, t, crypto_close + five_days + 1));
+        assert!(is_daily_stale(AssetSector::Other, t, crypto_close + five_days + 1));
+        assert!(!is_daily_stale(AssetSector::Other, t, crypto_close + five_days));
+        // Ngưỡng thô theo tuổi dữ liệu (worker dùng cho nến 1H).
+        assert!(!is_data_stale(AssetSector::Crypto, DAILY_STALE_CRYPTO_MS));
+        assert!(is_data_stale(AssetSector::Crypto, DAILY_STALE_CRYPTO_MS + 1));
+        assert!(is_data_stale(AssetSector::Tech, five_days + 1));
+
+        // 2024-01-06 = Thứ 7, 2024-01-07 = Chủ nhật, 2024-01-08 = Thứ 2, 2024-01-05 = Thứ 6.
+        let day = |n: i64| t + n * DAY_MS;
+        assert!(!is_us_equity_market_day(day(5)));
+        assert!(!is_us_equity_market_day(day(6)));
+        assert!(is_us_equity_market_day(day(7)));
+        assert!(is_us_equity_market_day(day(4)));
+    }
+
+    /// Spec §5.3: cùng một phép đo stale cho cờ rotation live VÀ cổng "không mua mới mã stale" của worker.
+    #[test]
+    fn feed_bar_is_stale_uses_sector_thresholds_from_bar_open() {
+        let now = 1_704_067_200_000_i64; // 2024-01-01 00:00 UTC
+        let h = 3_600_000_i64;
+        // Crypto: 36h kể từ lúc MỞ nến cuối vẫn tươi, hơn 1ms thì stale.
+        assert!(!feed_bar_is_stale(AssetSector::Crypto, now - 36 * h, now));
+        assert!(feed_bar_is_stale(AssetSector::Crypto, now - 36 * h - 1, now));
+        // Tech/Other: 5 ngày.
+        assert!(!feed_bar_is_stale(AssetSector::Tech, now - 5 * DAY_MS, now));
+        assert!(feed_bar_is_stale(AssetSector::Tech, now - 5 * DAY_MS - 1, now));
+        assert!(!feed_bar_is_stale(AssetSector::Other, now - 5 * DAY_MS, now));
+        assert!(feed_bar_is_stale(AssetSector::Other, now - 5 * DAY_MS - 1, now));
+        // Nến đang chạy (mở ở tương lai so với đồng hồ lệch) ⇒ tuổi âm ⇒ không stale.
+        assert!(!feed_bar_is_stale(AssetSector::Crypto, now + 3_600_000, now));
+        // Đồng hồ máy lệch về sau (now < ts) không panic nhờ saturating_sub.
+        assert!(!feed_bar_is_stale(AssetSector::Tech, now + DAY_MS, now));
+    }
+
+    /// Spec §5.2: đọc thanh khoản pool Solana giàu nhất từ JSON DexScreener; thiếu/số lạ ⇒ `None`
+    /// (caller fail-closed thành `LOW_POOL_LIQUIDITY`).
+    #[test]
+    fn top_solana_pool_liquidity_picks_largest_pool_and_is_none_without_data() {
+        let body = json!({"pairs": [
+            {"chainId": "ethereum", "liquidity": {"usd": 9_000_000.0}},
+            {"chainId": "solana", "liquidity": {"usd": 120_000.5}, "priceUsd": "140"},
+            {"chainId": "solana", "liquidity": {"usd": "310000.25"}},
+            {"chainId": "solana", "liquidity": {"usd": null}, "baseToken": {"address": "x"}}
+        ]});
+        assert_eq!(top_solana_pool_liquidity_usd(&body), Some(310_000.25));
+        for no_data in [
+            json!({"pairs": []}),
+            json!({}),
+            json!({"symbol": "NVDAX"}),
+            json!({"pairs": [{"chainId": "solana", "liquidity": {"usd": 0.0}}]}),
+            json!({"pairs": [{"chainId": "solana", "liquidity": {"usd": -5.0}}]}),
+            json!({"pairs": [{"chainId": "solana", "liquidity": {"usd": "not-a-number"}}]}),
+            json!({"pairs": [{"chainId": "bsc", "liquidity": {"usd": 5_000_000.0}}]}),
+        ] {
+            assert_eq!(top_solana_pool_liquidity_usd(&no_data), None, "{no_data}");
+        }
+        // Cặp KHÔNG có mint Solana canonical ⇒ không gọi mạng, trả `None`.
+        let feeds = Feeds::new().unwrap();
+        assert_eq!(feeds.solana_pool_liquidity_usd_for_pair("ETH-USDT"), None);
+        assert_eq!(feeds.solana_pool_liquidity_usd_for_pair("NVDA"), None);
+        // Mock nội bộ (OKX base trỏ localhost) ⇒ không gọi DexScreener thật, trả `None`.
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("OKX_API_BASE".to_string(), "http://127.0.0.1:9".to_string());
+        let local = Feeds::from_env_map(&env).unwrap();
+        assert_eq!(local.solana_pool_liquidity_usd_for_pair("SOL-USDT"), None);
+    }
+
+    /// Spec §5.1: stagger luôn trong 150–250ms và giới hạn kết nối mặc định là 3.
+    #[test]
+    fn fetch_stagger_is_between_150_and_250_ms_and_default_concurrency_is_3() {
+        assert_eq!(FETCH_MAX_CONCURRENCY, 3);
+        let mut seen = std::collections::BTreeSet::new();
+        for index in 0..64usize {
+            let ms = fetch_stagger_ms(index);
+            assert!((150..=250).contains(&ms), "index {index}: {ms}ms");
+            seen.insert(ms);
+        }
+        assert!(seen.len() > 1, "stagger phải thay đổi theo thứ tự mã (không dồn request cùng nhịp)");
+        assert_eq!(fetch_stagger_ms(0), 150);
+        assert_eq!(fetch_stagger_ms(1), 187);
+        assert_eq!(fetch_stagger_ms(2), 224);
+    }
+
+    /// Spec §5.1: `run_bounded_staggered` KHÔNG spawn toàn bộ cùng lúc — tối đa 3 việc đang chạy, các lần
+    /// bắt đầu cách nhau ≥ 150ms, kết quả giữ đúng thứ tự, và `max_concurrent = 1` thì tuần tự hoàn toàn.
+    #[tokio::test]
+    async fn bounded_staggered_fetch_never_exceeds_3_in_flight_and_keeps_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        async fn run(max_concurrent: usize, n: usize) -> (Vec<usize>, usize, Vec<u128>) {
+            let in_flight = Arc::new(AtomicUsize::new(0));
+            let max_seen = Arc::new(AtomicUsize::new(0));
+            let starts = Arc::new(Mutex::new(Vec::<u128>::new()));
+            let t0 = std::time::Instant::now();
+            let out = run_bounded_staggered((0..n).collect(), max_concurrent, {
+                let in_flight = Arc::clone(&in_flight);
+                let max_seen = Arc::clone(&max_seen);
+                let starts = Arc::clone(&starts);
+                move |_index, item| {
+                    let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_seen.fetch_max(now, Ordering::SeqCst);
+                    starts.lock().unwrap().push(t0.elapsed().as_millis());
+                    let in_flight = Arc::clone(&in_flight);
+                    async move {
+                        // "Việc nặng" dài hơn stagger để chứng minh giới hạn có hiệu lực.
+                        tokio::time::sleep(Duration::from_millis(600)).await;
+                        in_flight.fetch_sub(1, Ordering::SeqCst);
+                        item * 2
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            let starts = starts.lock().unwrap().clone();
+            (out, max_seen.load(Ordering::SeqCst), starts)
+        }
+
+        let (out, max_seen, starts) = run(FETCH_MAX_CONCURRENCY, 6).await;
+        assert_eq!(out, vec![0, 2, 4, 6, 8, 10], "kết quả đúng thứ tự item");
+        assert_eq!(max_seen, 3, "tối đa 3 kết nối đang bay (không spawn cả 6 cùng lúc)");
+        assert!(starts.windows(2).all(|w| w[1] - w[0] >= 150), "các lần bắt đầu cách nhau ≥ 150ms: {starts:?}");
+
+        let (out, max_seen, _) = run(1, 4).await;
+        assert_eq!(out, vec![0, 2, 4, 6]);
+        assert_eq!(max_seen, 1, "max_concurrent = 1 ⇒ tuần tự hoàn toàn (như vòng lặp live)");
+    }
+
+    #[test]
+    fn weekend_forward_fill_and_is_market_open_flags_from_parsed_daily_series() {
+        // Crypto có nến mọi ngày; Tech (Yahoo) chỉ có ngày làm việc — dùng chính parser + engine align.
+        let d0 = 1_704_067_200_000_i64; // Mon 2024-01-01
+        let now_ms = d0 + 14 * DAY_MS;
+        let crypto_rows: Vec<Value> = (0..14)
+            .rev()
+            .map(|i| {
+                let px = 100.0 + i as f64;
+                json!([
+                    (d0 + i * DAY_MS).to_string(), px.to_string(), (px + 1.0).to_string(),
+                    (px - 1.0).to_string(), px.to_string(), "10", "0", "0", "1"
+                ])
+            })
+            .collect();
+        let crypto = parse_okx_daily_rows(&crypto_rows, now_ms);
+        assert_eq!(crypto.len(), 14);
+
+        let mut ts = Vec::new();
+        let (mut open, mut high, mut low, mut close, mut volume) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for i in 0..14 {
+            let day = d0 + i * DAY_MS;
+            if !is_us_equity_market_day(day) {
+                continue; // Yahoo không trả nến cuối tuần
+            }
+            let px = 50.0 + i as f64;
+            ts.push((day / 1_000 + 52_200).to_string());
+            open.push(json!(px));
+            high.push(json!(px + 1.0));
+            low.push(json!(px - 1.0));
+            close.push(json!(px + 0.5));
+            volume.push(json!(1_000.0));
+        }
+        let tech = parse_yahoo_chart_json(
+            &json!({"chart": {"result": [{"timestamp": ts, "indicators": {"quote": [{"open": open, "high": high, "low": low, "close": close, "volume": volume}]}}]}}),
+            now_ms,
+        );
+        assert_eq!(tech.len(), 10, "10 ngày làm việc trong 2 tuần");
+
+        let matrix = engine::v4_rotation::align_daily_series(&[
+            engine::v4_rotation::RotationSeries {
+                symbol: "BTC-USDT".to_string(),
+                candles: crypto.iter().map(to_bar).collect(),
+            },
+            engine::v4_rotation::RotationSeries {
+                symbol: "NVDA".to_string(),
+                candles: tech.iter().map(to_bar).collect(),
+            },
+        ]);
+        assert_eq!(matrix.days_ms.len(), 14);
+        assert_eq!(matrix.sectors, vec![AssetSector::Crypto, AssetSector::Tech]);
+        let sat = 5usize; // 2024-01-06
+        // Tech: cuối tuần forward-fill close của Thứ 6, is_market_open=false, không stale.
+        assert!(!matrix.is_market_open[sat][1]);
+        assert!(!matrix.is_market_open[sat + 1][1]);
+        assert_eq!(matrix.closes[sat][1], matrix.closes[sat - 1][1]);
+        assert_eq!(matrix.closes[sat + 1][1], matrix.closes[sat - 1][1]);
+        assert!(!matrix.is_stale[sat][1]);
+        // Crypto mở cửa 24/7.
+        assert!(matrix.is_market_open[sat][0]);
+        assert!(matrix.is_market_open[sat + 1][0]);
+        // Thứ 2 có nến thật mới.
+        assert!(matrix.is_market_open[sat + 2][1]);
+        assert_eq!(matrix.closes[sat + 2][1], Some(57.5));
+    }
+
+    #[test]
+    fn daily_cache_cold_fetch_warm_hit_delta_and_stale_fallback() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::Mutex;
+
+        fn okx_mock_rows(first_day: i64, after: Option<i64>, limit: usize) -> Vec<Value> {
+            let mut rows = Vec::new();
+            let mut day = first_day + 399 * DAY_MS;
+            while day >= first_day {
+                if after.is_none_or(|a| day < a) {
+                    let i = (day - first_day) / DAY_MS;
+                    let px = 100.0 + i as f64 * 0.5;
+                    rows.push(json!([
+                        day.to_string(), format!("{px:.4}"), format!("{:.4}", px + 1.0),
+                        format!("{:.4}", px - 1.0), format!("{px:.4}"), "10", "0", "0", "1"
+                    ]));
+                }
+                day -= DAY_MS;
+            }
+            rows.truncate(limit);
+            rows
+        }
+
+        fn yahoo_mock_chart(first_day: i64, period1_sec: Option<i64>) -> Value {
+            let mut rows: Vec<(i64, f64)> = Vec::new();
+            let mut day = first_day + 399 * DAY_MS;
+            while day >= first_day {
+                if is_us_equity_market_day(day) {
+                    let i = (day - first_day) / DAY_MS;
+                    rows.push((day, 50.0 + i as f64 * 0.25));
+                }
+                day -= DAY_MS;
+            }
+            let (mut ts, mut open, mut high, mut low, mut close, mut volume) =
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            for (day, px) in rows {
+                if period1_sec.is_some_and(|p1| day / 1_000 < p1) {
+                    continue;
+                }
+                ts.push((day / 1_000 + 52_200).to_string());
+                open.push(json!(px));
+                high.push(json!(px + 1.0));
+                low.push(json!(px - 1.0));
+                close.push(json!(px + 0.5));
+                volume.push(json!(1_000.0));
+            }
+            json!({"chart": {"result": [{"meta": {"symbol": "NVDA"}, "timestamp": ts,
+                "indicators": {"quote": [{"open": open, "high": high, "low": low, "close": close, "volume": volume}]}}],
+                "error": null}})
+        }
+
+        let system_now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let now_ms = utc_day_start_ms(system_now_ms) + 3_600_000; // 01:00 UTC hôm nay
+        let last_closed_day = utc_day_start_ms(now_ms) - DAY_MS;
+        let total_days = 400i64;
+        let first_day = last_closed_day - (total_days - 1) * DAY_MS;
+        let tech_days = (0..total_days)
+            .filter(|i| is_us_equity_market_day(first_day + i * DAY_MS))
+            .count();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests: std::sync::Arc<Mutex<Vec<String>>> = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let req_log = std::sync::Arc::clone(&requests);
+        let handle = std::thread::spawn(move || {
+            loop {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                let mut buf = [0u8; 8_192];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let target = req
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/")
+                    .to_string();
+                req_log.lock().unwrap().push(req.clone());
+                let (status, body) = if target.starts_with("/__stop") {
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                    let _ = stream.write_all(resp.as_bytes());
+                    break;
+                } else if target.starts_with("/api/v5/market/candles")
+                    || target.starts_with("/api/v5/market/history-candles")
+                {
+                    let query = |key: &str| {
+                        target
+                            .split('?')
+                            .nth(1)
+                            .and_then(|q| q.split('&').find(|kv| kv.starts_with(&format!("{key}="))))
+                            .and_then(|kv| kv.split_once('='))
+                            .map(|(_, v)| v.to_string())
+                    };
+                    let after = query("after").and_then(|v| v.parse::<i64>().ok());
+                    let limit = query("limit")
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(300)
+                        .min(300);
+                    let rows = okx_mock_rows(first_day, after, limit);
+                    ("200 OK", json!({"code": "0", "msg": "", "data": rows}).to_string())
+                } else if target.starts_with("/v8/finance/chart/") {
+                    let period1 = target
+                        .split("period1=")
+                        .nth(1)
+                        .and_then(|s| s.split('&').next())
+                        .and_then(|s| s.parse::<i64>().ok());
+                    ("200 OK", yahoo_mock_chart(first_day, period1).to_string())
+                } else {
+                    ("404 Not Found", json!({"error": "unknown"}).to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("ath-daily-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("data").join("ath.sqlite");
+
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("OKX_API_BASE".to_string(), format!("http://{addr}"));
+        env.insert("YAHOO_API_BASE".to_string(), format!("http://{addr}"));
+        let feeds = Feeds::from_env_map(&env).unwrap();
+
+        // COLD: tải đủ lịch sử, ghi cache SQLite, nguồn okx/yahoo.
+        let btc = feeds.daily_candles_cached(&db_path, "BTC-USDT", DAILY_BARS_5Y, now_ms).unwrap();
+        assert_eq!(btc.symbol, "BTC-USDT");
+        assert_eq!(btc.source, "okx");
+        assert_eq!(btc.candles.len(), total_days as usize, "phải bỏ nến ngày đang chạy");
+        assert_eq!(btc.candles.last().unwrap().ts_ms, last_closed_day);
+        assert!(btc.candles.iter().all(|c| c.ts_ms % DAY_MS == 0), "ts phải về 00:00 UTC");
+        assert!(!btc.stale);
+        assert!(!btc.degraded);
+
+        let nvda = feeds
+            .daily_candles_cached(&db_path, "solana:NVDAX-USDT", DAILY_BARS_5Y, now_ms)
+            .unwrap();
+        assert_eq!(nvda.symbol, "NVDA");
+        assert_eq!(nvda.source, "yahoo");
+        assert_eq!(nvda.candles.len(), tech_days);
+        assert!(nvda.notes.iter().any(|n| n.contains("NVDAX-USDT") && n.contains("NVDA")));
+        assert!(!nvda.stale);
+
+        // Mọi request đều mang User-Agent, KHÔNG mang token/authorization.
+        {
+            let log = requests.lock().unwrap();
+            assert_eq!(log.len(), 4, "cold: OKX 3 trang (300 + 100 + 0) + Yahoo 1 request");
+            assert!(log[0].contains("/api/v5/market/candles?instId=BTC-USDT&bar=1Dutc"));
+            assert!(log[1].contains("/api/v5/market/history-candles?instId=BTC-USDT&bar=1Dutc"));
+            assert!(log[1].contains("after="));
+            assert!(log[1].contains("history-candles"));
+            assert!(log[1].contains("limit=100&after="), "history-candles phải xin <= 100 dòng/trang");
+            assert!(log.iter().take(3).all(|r| r.to_ascii_lowercase().contains("user-agent: mozilla/5.0")));
+            assert!(log[3].to_ascii_lowercase().contains("user-agent: mozilla/5.0"));
+            assert!(log[3].contains("/v8/finance/chart/NVDA?range=5y&interval=1d"));
+            assert!(log.iter().all(|r| !r.to_ascii_lowercase().contains("authorization")));
+        }
+
+        // Cache SQLite đã có dữ liệu (roundtrip qua engine::db).
+        {
+            let conn = engine::db::open_file(&db_path).unwrap();
+            assert_eq!(
+                engine::db::count_daily_candles_cache(&conn, "BTC-USDT").unwrap(),
+                total_days as usize
+            );
+            assert_eq!(
+                engine::db::count_daily_candles_cache(&conn, "NVDA").unwrap(),
+                tech_days
+            );
+            let tail = engine::db::load_daily_candles_cache(&conn, "BTC-USDT", 2).unwrap();
+            assert_eq!(tail.last().unwrap().ts, last_closed_day);
+        }
+
+        // WARM: 0 HTTP call — trả thẳng từ sqlite_cache dù nguồn chỉ có 400 ngày (< 5 năm).
+        let btc_warm = feeds.daily_candles_cached(&db_path, "BTC-USDT", DAILY_BARS_5Y, now_ms).unwrap();
+        assert_eq!(btc_warm.source, "sqlite_cache");
+        assert_eq!(btc_warm.candles.len(), total_days as usize);
+        assert_eq!(btc_warm.candles.last().unwrap().close, btc.candles.last().unwrap().close);
+        let nvda_warm = feeds.daily_candles_cached(&db_path, "NVDA", 200, now_ms).unwrap();
+        assert_eq!(nvda_warm.source, "sqlite_cache");
+        assert_eq!(nvda_warm.candles.len(), 200, "trả đúng tail `bars`");
+        assert_eq!(requests.lock().unwrap().len(), 4, "warm hit không được gọi mạng");
+
+        // STALE (Crypto > 36h): chỉ tải delta 1 trang OKX; Tech vẫn tươi (3 ngày < 5 ngày) ⇒ warm.
+        let now_stale_crypto = now_ms + 3 * DAY_MS;
+        let btc_delta = feeds
+            .daily_candles_cached(&db_path, "BTC-USDT", DAILY_BARS_5Y, now_stale_crypto)
+            .unwrap();
+        assert_eq!(btc_delta.source, "okx");
+        assert_eq!(btc_delta.candles.len(), total_days as usize);
+        assert!(btc_delta.stale, "nguồn không có nến mới ⇒ vẫn stale");
+        assert!(btc_delta.degraded);
+        let nvda_still_warm = feeds
+            .daily_candles_cached(&db_path, "NVDA", DAILY_BARS_5Y, now_stale_crypto)
+            .unwrap();
+        assert_eq!(nvda_still_warm.source, "sqlite_cache");
+        {
+            let log = requests.lock().unwrap();
+            assert_eq!(log.len(), 5, "chỉ 1 request delta OKX");
+            assert!(log[4].contains("/api/v5/market/candles?instId=BTC-USDT&bar=1Dutc"));
+            assert!(!log[4].contains("history-candles"), "delta không được tải lại 5 năm");
+        }
+
+        // STALE (Tech > 5 ngày kể từ lúc đóng nến cuối; độc lập thứ trong tuần của ngày chạy test):
+        // delta Yahoo qua period1/period2 (không tải lại range=5y).
+        let now_stale_tech = now_ms + 9 * DAY_MS;
+        let nvda_delta = feeds
+            .daily_candles_cached(&db_path, "NVDA", DAILY_BARS_5Y, now_stale_tech)
+            .unwrap();
+        assert_eq!(nvda_delta.source, "yahoo");
+        assert_eq!(nvda_delta.candles.len(), tech_days);
+        assert!(nvda_delta.stale);
+        {
+            let log = requests.lock().unwrap();
+            assert_eq!(log.len(), 6, "chỉ 1 request delta Yahoo");
+            assert!(log[5].contains("/v8/finance/chart/NVDA?period1="));
+            assert!(log[5].contains("&interval=1d"));
+            assert!(!log[5].contains("range=5y"));
+        }
+
+        // Nguồn chết + cache stale ⇒ KHÔNG crash: trả cache cũ, degraded, source sqlite_cache_stale.
+        let mut dead = std::collections::BTreeMap::new();
+        dead.insert("OKX_API_BASE".to_string(), "http://127.0.0.1:9".to_string());
+        dead.insert("YAHOO_API_BASE".to_string(), "http://127.0.0.1:9".to_string());
+        let dead_feeds = Feeds::from_env_map(&dead).unwrap();
+        let now_dead = now_ms + 10 * DAY_MS;
+        let fallback = dead_feeds
+            .daily_candles_cached(&db_path, "BTC-USDT", DAILY_BARS_5Y, now_dead)
+            .unwrap();
+        assert_eq!(fallback.source, "sqlite_cache_stale");
+        assert_eq!(fallback.candles.len(), total_days as usize);
+        assert!(fallback.degraded && fallback.stale);
+        assert!(fallback.notes.iter().any(|n| n.contains("tải delta lỗi")));
+        let tech_fallback = dead_feeds
+            .daily_candles_cached(&db_path, "NVDA", DAILY_BARS_5Y, now_dead)
+            .unwrap();
+        assert_eq!(tech_fallback.source, "sqlite_cache_stale");
+        assert_eq!(tech_fallback.candles.len(), tech_days);
+
+        // Cold + nguồn chết + không cache ⇒ Err rõ ràng (không bịa nến).
+        let missing = dead_feeds.daily_candles_cached(&dir.join("empty.sqlite"), "MSFT", DAILY_BARS_5Y, now_ms);
+        assert!(missing.is_err());
+
+        // Symbol không hợp lệ bị từ chối trước khi chạm DB/mạng.
+        assert!(feeds.daily_candles_cached(&db_path, "  ", DAILY_BARS_5Y, now_ms).is_err());
+
+        if let Ok(mut stream) = std::net::TcpStream::connect(addr) {
+            let _ = stream.write_all(b"GET /__stop HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        }
+        let _ = handle.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Smoke test THỰC TẾ (có mạng) — mặc định bị `ignore` để `cargo test` luôn offline/deterministic.
+    /// Chạy riêng: `cargo test -p api real_daily_rotation_5y_backtest -- --ignored --nocapture`.
+    /// Chỉ ĐỌC endpoint công khai OKX 1Dutc + Yahoo chart, cache vào DB tạm (không chạm `data/argx.db`).
+    /// Chỉ assert cấu trúc (không khoá hiệu suất — số liệu phụ thuộc dữ liệu thị trường thật).
+    #[test]
+    #[ignore = "network: đọc endpoint công khai OKX 1Dutc + Yahoo Finance chart"]
+    fn real_daily_rotation_5y_backtest() {
+        let dir = std::env::temp_dir().join(format!("ath-daily-live-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("daily-live.sqlite");
+        let feeds = Feeds::new().unwrap();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let symbols = [
+            "BTC-USDT", "ETH-USDT", "SOL-USDT", "NVDA", "GOOGL", "AAPL", "MSFT", "META", "AMZN", "AMD",
+            "TSLA",
+        ];
+        let mut series = Vec::new();
+        for symbol in symbols {
+            let ds = match feeds.daily_candles_cached(&db_path, symbol, DAILY_BARS_5Y, now_ms) {
+                Ok(ds) => ds,
+                Err(err) => {
+                    eprintln!("[live] {symbol}: LỖI {err}");
+                    continue;
+                }
+            };
+            eprintln!(
+                "[live] {symbol}: symbol={} source={} candles={} stale={} degraded={} first={:?} last={:?} notes={:?}",
+                ds.symbol,
+                ds.source,
+                ds.candles.len(),
+                ds.stale,
+                ds.degraded,
+                ds.candles.first().map(|c| c.ts_ms),
+                ds.candles.last().map(|c| c.ts_ms),
+                ds.notes
+            );
+            if !ds.candles.is_empty() {
+                series.push(engine::v4_rotation::RotationSeries {
+                    symbol: ds.symbol.clone(),
+                    candles: ds.candles.iter().map(to_bar).collect(),
+                });
+            }
+        }
+        let result = engine::v4_rotation::run_rotation_backtest(
+            &series,
+            &engine::v4_rotation::RotationBacktestConfig::default(),
+        );
+        eprintln!("[live] metrics = {:?}", result.metrics);
+        eprintln!("[live] yearly = {:?}", result.yearly_returns);
+        eprintln!(
+            "[live] equity points = {}, trades = {}",
+            result.equity_curve.len(),
+            result.trades.len()
+        );
+        // Chẩn đoán cấu trúc (không assert hiệu suất): đỉnh vốn, mốc về 100% cash, lý do giao dịch.
+        if let Some((peak_idx, _)) = result
+            .equity_curve
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.equity_usd.total_cmp(&b.1.equity_usd))
+        {
+            let peak = &result.equity_curve[peak_idx];
+            eprintln!(
+                "[live] peak equity {:.2} at ts {} (drawdown {}%)",
+                peak.equity_usd, peak.ts_ms, peak.drawdown_pct
+            );
+        }
+        let stuck_from = result
+            .equity_curve
+            .iter()
+            .enumerate()
+            .find(|(i, _)| result.equity_curve[*i..].iter().all(|q| q.cash_weight >= 0.999))
+            .map(|(i, _)| i);
+        if let Some(i) = stuck_from {
+            let point = &result.equity_curve[i];
+            eprintln!(
+                "[live] 100% CASH from ts {} (drawdown {}%) until the end ({} days)",
+                point.ts_ms,
+                point.drawdown_pct,
+                result.equity_curve.len() - i
+            );
+        }
+        let mut reasons: BTreeMap<&str, usize> = BTreeMap::new();
+        for trade in &result.trades {
+            *reasons.entry(trade.reason.as_str()).or_insert(0) += 1;
+        }
+        eprintln!("[live] trade reasons = {reasons:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!series.is_empty(), "không tải được series 1D nào");
+        assert!(!result.equity_curve.is_empty(), "cần > 55 ngày UTC đồng bộ");
+        assert!(result.metrics.final_usd.is_finite());
+        assert!(result.metrics.max_dd_pct.is_finite());
     }
 }

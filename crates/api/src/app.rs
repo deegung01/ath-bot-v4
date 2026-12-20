@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::{
-    extract::Request,
+    extract::{Request, State},
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -38,6 +38,77 @@ use crate::feeds::Feeds;
 /// Thân lỗi 401 dùng chung cho mọi route `/api/**` (nói RÕ token phải nằm ở header).
 pub const UNAUTHORIZED_DETAIL: &str =
     "thiếu/sai token: gửi header `Authorization: Bearer <DASHBOARD_AUTH_TOKEN>` (token KHÔNG bao giờ nằm trong URL)";
+
+/// Allowlist cặp theo mạng (khớp UI `PAIR_CATALOG` + `config/allowlist.solana.json`).
+pub const SOLANA_ALLOWED_PAIRS: &[&str] = &[
+    "CBBTC-USDT",
+    "NVDAX-USDT",
+    "SPCX-USDT",
+    "ANT-USDT",
+    "SOL-USDT",
+    "AAPLX-USDT",
+    "MSFTX-USDT",
+    "TSLAX-USDT",
+    "GOOGLX-USDT",
+    "AMZNX-USDT",
+    "METAX-USDT",
+    "SPYX-USDT",
+    "QQQX-USDT",
+    "COINX-USDT",
+    "MSTRX-USDT",
+    "GLDX-USDT",
+    "CRCLX-USDT",
+];
+pub const ARBITRUM_ALLOWED_PAIRS: &[&str] = &[
+    "ETH-USDT",
+    "BTC-USDT",
+    "SOL-USDT",
+    "ARB-USDT",
+    "LINK-USDT",
+];
+
+pub fn network_is_solana(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "solana" | "sol" | "solana-mainnet"
+    )
+}
+
+pub fn allowed_pairs_for_network(network: &str) -> &'static [&'static str] {
+    if network_is_solana(network) {
+        SOLANA_ALLOWED_PAIRS
+    } else {
+        ARBITRUM_ALLOWED_PAIRS
+    }
+}
+
+pub fn default_pair_for_network(network: &str) -> &'static str {
+    if network_is_solana(network) {
+        "SOL-USDT"
+    } else {
+        "ETH-USDT"
+    }
+}
+
+/// Chuẩn hoá chặt (uppercase, khớp đúng allowlist của mạng); cặp lạ hoặc cặp mạng khác ⇒ `Err`.
+pub fn canonical_pair_for_network(network: &str, raw: &str) -> Result<&'static str, String> {
+    let up = raw.trim().to_ascii_uppercase();
+    let allowed = allowed_pairs_for_network(network);
+    if let Some(pair) = allowed.iter().copied().find(|pair| *pair == up) {
+        return Ok(pair);
+    }
+    let net_label = if network_is_solana(network) {
+        "Solana"
+    } else {
+        "Arbitrum One"
+    };
+    Err(format!(
+        "tradingPair '{}' không được phép trên mạng {} (chỉ cho phép: {})",
+        raw.trim(),
+        net_label,
+        allowed.join(", ")
+    ))
+}
 
 /// Tham số V3/V4 có thể cập nhật nóng (runtime hot-config) qua `POST /api/config/runtime`.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -78,11 +149,8 @@ impl V3RuntimeOverrides {
             env.get("NETWORK").map(String::as_str),
             env.get("CHAIN_ID").map(String::as_str),
         );
-        let default_pair = if net.is_solana() {
-            "SOL-USDT"
-        } else {
-            "ETH-USDT"
-        };
+        let net_str = net.as_str();
+        let default_pair = default_pair_for_network(net_str);
         let pair_raw = env
             .get("TRADING_PAIR")
             .or_else(|| env.get("V3_TRADING_PAIR"))
@@ -90,7 +158,7 @@ impl V3RuntimeOverrides {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(default_pair);
-        let (canonical_pair, _, _) = crate::feeds::normalize_trading_pair(pair_raw);
+        let canonical_pair = canonical_pair_for_network(net_str, pair_raw).unwrap_or(default_pair);
         let strategy_profile = env
             .get("STRATEGY_PROFILE")
             .or_else(|| env.get("V3_STRATEGY_PROFILE"))
@@ -136,11 +204,8 @@ impl V3RuntimeOverrides {
     }
 
     pub fn normalized_strategy_version(&self) -> &'static str {
-        if self.strategy_version.trim().eq_ignore_ascii_case("V3") {
-            "V3"
-        } else {
-            "V4"
-        }
+        // Chiến lược V2/V3/V4 1H cũ đã bị xóa; runtime luôn chạy V4 rotation 1D.
+        "V4"
     }
 
     /// Nạp từ `.env` rồi ghi đè từ bảng SQLite `runtime_config` (ưu tiên SQLite > .env > mặc định V4).
@@ -159,15 +224,10 @@ impl V3RuntimeOverrides {
             }
         }
         // Also allow granular individual keys if present
-        if let Ok(Some(row)) = engine::db::get_runtime_config(&conn, "strategy_version") {
-            if let Ok(v) = serde_json::from_str::<String>(&row.value_json) {
-                base.strategy_version = if v.trim().eq_ignore_ascii_case("V3") {
-                    "V3".to_string()
-                } else {
-                    "V4".to_string()
-                };
-            }
-        }
+        // Ép canonical V4: giá trị V2/V3 cũ trong SQLite/.env được migrate khi khởi động.
+        base.strategy_version = "V4".to_string();
+        base.strategy_profile = engine::v3_engine::StrategyProfile::Hybrid;
+        base.strategy_profile_label = "HYBRID".to_string();
         if let Ok(Some(row)) = engine::db::get_runtime_config(&conn, "network") {
             if let Ok(v) = serde_json::from_str::<String>(&row.value_json) {
                 base.network = engine::config::Network::parse(Some(&v), None)
@@ -181,7 +241,21 @@ impl V3RuntimeOverrides {
                 base.trading_pair = canonical.to_string();
             }
         }
+        // Fail-closed: saved state (kể cả row cũ) phải tuân allowlist của mạng; nếu lệch ⇒ về cặp mặc định.
+        let net_str = base.network_enum().as_str();
+        base.network = net_str.to_string();
+        base.trading_pair = canonical_pair_for_network(net_str, &base.trading_pair)
+            .unwrap_or_else(|_| default_pair_for_network(net_str))
+            .to_string();
+        base.strategy_version = "V4".to_string();
+        base.strategy_profile = engine::v3_engine::StrategyProfile::Hybrid;
+        base.strategy_profile_label = "HYBRID".to_string();
         base
+    }
+
+    /// Kiểm tra cặp hiện hành thuộc allowlist của mạng hiện hành (fail-closed).
+    pub fn validate_trading_pair(&self) -> Result<&'static str, String> {
+        canonical_pair_for_network(self.network_enum().as_str(), &self.trading_pair)
     }
 
     pub fn persist_to_sqlite(
@@ -189,6 +263,8 @@ impl V3RuntimeOverrides {
         db_path: &std::path::Path,
         now_ms: i64,
     ) -> Result<(), String> {
+        self.validate_trading_pair()
+            .map_err(|e| format!("RUNTIME_CONFIG_PAIR_INVALID: {e}"))?;
         if let Some(parent) = db_path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)
@@ -511,6 +587,14 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v3/backtest", get(crate::v3_live::v3_backtest_handler))
         .route("/api/v4/signal", get(crate::v4_live::v4_signal_handler))
         .route("/api/v4/portfolio", get(crate::v4_live::v4_portfolio_handler))
+        .route(
+            "/api/v4/portfolio/presets",
+            get(crate::v4_live::v4_portfolio_presets_handler),
+        )
+        .route(
+            "/api/v4/portfolio/evaluate-basket",
+            post(crate::v4_live::v4_portfolio_evaluate_basket_handler),
+        )
         .route("/api/v4/backtest", post(crate::v4_live::v4_backtest_handler))
         .route("/api/v4/wfo", post(crate::v4_live::v4_wfo_start_handler))
         .route("/api/v4/wfo/{job_id}", get(crate::v4_live::v4_wfo_status_handler))
@@ -524,7 +608,7 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/config/runtime",
             get(crate::license::config_runtime_get_handler)
-                .post(crate::license::config_runtime_handler),
+                .post(config_runtime_post_guarded),
         )
         .route("/api/execution/readiness", get(crate::v3_live::execution_readiness_handler))
         .route("/api/paper/reset", post(crate::v3_live::paper_reset_handler))
@@ -544,6 +628,59 @@ pub fn router(state: AppState) -> Router {
         .layer(axum::middleware::from_fn(cloud_cors_middleware))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+/// `POST /api/config/runtime` — lớp chặn allowlist cặp theo mạng runtime ĐÍCH trước khi handler gốc
+/// (`license::config_runtime_handler`) kịp sửa state/DB. Từ chối bằng HTTP 400 + thông điệp tiếng Việt
+/// rõ ràng khi `tradingPair` không thuộc mạng (kể cả khi request đổi `network` cùng lúc hoặc chỉ đổi
+/// `network` mà cặp hiện tại không hợp lệ với mạng mới).
+pub async fn config_runtime_post_guarded(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(mut patch): Json<crate::license::RuntimeConfigPatch>,
+) -> Response {
+    if let Some(resp) = require_token(&state, &headers) {
+        return resp;
+    }
+
+    let current = state.runtime_v3.read().await.clone();
+    let target_net = match patch.network.as_deref() {
+        Some(raw) => {
+            let low = raw.trim().to_ascii_lowercase();
+            if low == "solana" || low == "sol" {
+                engine::config::Network::Solana
+            } else if low == "arbitrum" || low == "arb" || low == "arbitrum one" {
+                engine::config::Network::Arbitrum
+            } else {
+                return bad_request(
+                    "invalid_runtime_config",
+                    "network chỉ hỗ trợ arbitrum hoặc solana",
+                );
+            }
+        }
+        None => current.network_enum(),
+    };
+    let target_net_str = target_net.as_str();
+
+    match patch.trading_pair.as_deref() {
+        Some(raw) => match canonical_pair_for_network(target_net_str, raw) {
+            Ok(canonical) => patch.trading_pair = Some(canonical.to_string()),
+            Err(detail) => return bad_request("invalid_runtime_config", detail),
+        },
+        None => {
+            if let Err(detail) = canonical_pair_for_network(target_net_str, &current.trading_pair) {
+                return bad_request(
+                    "invalid_runtime_config",
+                    format!(
+                        "Không thể chuyển mạng sang {}: {}",
+                        target_net_str, detail
+                    ),
+                );
+            }
+        }
+    }
+
+    crate::license::config_runtime_handler(State(state), headers, Json(patch)).await
 }
 
 async fn cloud_cors_middleware(
@@ -591,7 +728,7 @@ async fn static_or_404(service: ServeDir, request: Request) -> Response {
             Json(json!({
                 "error": "not_found",
                 "detail": format!(
-                    "không có route/tệp `{path}` — API: /health, /api/{{status,market,candles,ledger,trades,cycles,decisions,alerts,orders,telegram/status,v3/signal,v3/backtest,v4/signal,v4/portfolio,v4/backtest,v4/wfo,config/runtime}}, \
+                    "không có route/tệp `{path}` — API: /health, /api/{{status,market,candles,ledger,trades,cycles,decisions,alerts,orders,telegram/status,v4/signal,v4/portfolio,v4/backtest,config/runtime}}, \
                      POST/DELETE /api/halt, POST /api/resume, POST /halt, POST /resume"
                 )
             })),
@@ -860,6 +997,265 @@ mod tests {
         let (status, body) = call(app, "/api/khong-co-route-nay", Some(bearer)).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(body["error"].as_str(), Some("not_found"));
+    }
+
+    async fn post_json(
+        router: Router,
+        uri: &str,
+        auth: Option<&str>,
+        body: &str,
+    ) -> (StatusCode, Value) {
+        let mut builder = HttpRequest::builder()
+            .method("POST")
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(value) = auth {
+            builder = builder.header(header::AUTHORIZATION, value);
+        }
+        let response = router
+            .oneshot(builder.body(Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 512 * 1024).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, body)
+    }
+
+    #[test]
+    fn solana_allowlist_covers_verified_xstocks_and_arbitrum_stays_five_pairs() {
+        let verified_xstocks = [
+            "AAPLX-USDT",
+            "MSFTX-USDT",
+            "TSLAX-USDT",
+            "GOOGLX-USDT",
+            "AMZNX-USDT",
+            "METAX-USDT",
+            "SPYX-USDT",
+            "QQQX-USDT",
+            "COINX-USDT",
+            "MSTRX-USDT",
+            "GLDX-USDT",
+            "CRCLX-USDT",
+        ];
+        let sol = allowed_pairs_for_network("solana");
+        for pair in verified_xstocks {
+            assert!(sol.contains(&pair), "Solana allowlist missing {pair}");
+        }
+        for pair in ["CBBTC-USDT", "NVDAX-USDT", "SPCX-USDT", "ANT-USDT", "SOL-USDT"] {
+            assert!(sol.contains(&pair), "Solana allowlist missing existing {pair}");
+        }
+        assert_eq!(sol, SOLANA_ALLOWED_PAIRS);
+
+        // Arbitrum allowlist stays at the original 5 pairs; Solana xStocks remain cross-network.
+        assert_eq!(
+            allowed_pairs_for_network("arbitrum"),
+            &["ETH-USDT", "BTC-USDT", "SOL-USDT", "ARB-USDT", "LINK-USDT"]
+        );
+        for pair in verified_xstocks {
+            assert!(
+                canonical_pair_for_network("arbitrum", pair).is_err(),
+                "{pair} must not be allowed on Arbitrum"
+            );
+            assert_eq!(canonical_pair_for_network("solana", pair).unwrap(), pair);
+        }
+    }
+
+    #[tokio::test]
+    async fn runtime_config_rejects_cross_network_and_unknown_pair_without_mutating_state_or_db() {
+        let dir = std::env::temp_dir().join(format!("ath-app-pair-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        let env_text = format!(
+            "MODE=PAPER\r\nNETWORK=Arbitrum One\r\nDASHBOARD_HOST=127.0.0.1\r\nDASHBOARD_PORT=8787\r\nDASHBOARD_AUTH_TOKEN=token-test-abc123\r\nDATA_DIR={}\r\nHALT_FILE={}\r\n",
+            dir.join("data").display(),
+            dir.join("data").join("HALT").display()
+        );
+        let state = super::test_support::state_with_env(&env_text);
+        let app = router(state.clone());
+        let bearer = format!("Bearer {}", state.token);
+
+        {
+            let rt = state.runtime_v3.read().await;
+            assert_eq!(rt.network, "arbitrum");
+            assert_eq!(rt.trading_pair, "ETH-USDT");
+        }
+
+        // Cross-network pair (Solana-only) on Arbitrum -> 400 + Vietnamese detail.
+        let (status, body) = post_json(
+            app.clone(),
+            "/api/config/runtime",
+            Some(&bearer),
+            r#"{"tradingPair":"CBBTC-USDT"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"].as_str(), Some("invalid_runtime_config"));
+        assert!(
+            body["detail"]
+                .as_str()
+                .unwrap_or("")
+                .contains("không được phép trên mạng Arbitrum One"),
+            "{body}"
+        );
+
+        // Unknown / alias pair rejected (old normalize_trading_pair mapped DOGE-USDT -> ETH-USDT).
+        for bad in ["DOGE-USDT", "SPCX-USDC", ""] {
+            let (status, body) = post_json(
+                app.clone(),
+                "/api/config/runtime",
+                Some(&bearer),
+                &format!(r#"{{"tradingPair":"{bad}"}}"#),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "pair {bad:?}");
+            assert_eq!(body["error"].as_str(), Some("invalid_runtime_config"));
+            assert!(
+                body["detail"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("không được phép"),
+                "{bad}: {body}"
+            );
+        }
+
+        // Network-only switch to Solana while current pair is ETH-USDT -> 400 (no cross-network state).
+        let (status, body) = post_json(
+            app.clone(),
+            "/api/config/runtime",
+            Some(&bearer),
+            r#"{"network":"solana"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+        // State untouched and DB never written after all rejected requests.
+        {
+            let rt = state.runtime_v3.read().await;
+            assert_eq!(rt.network, "arbitrum");
+            assert_eq!(rt.trading_pair, "ETH-USDT");
+        }
+        assert!(
+            !state.db_path().is_file(),
+            "rejected hot-config must not create/modify DB"
+        );
+
+        // Valid change (network + matching pair) succeeds and persists.
+        let (status, body) = post_json(
+            app.clone(),
+            "/api/config/runtime",
+            Some(&bearer),
+            r#"{"network":"solana","tradingPair":"CBBTC-USDT"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        {
+            let rt = state.runtime_v3.read().await;
+            assert_eq!(rt.network, "solana");
+            assert_eq!(rt.trading_pair, "CBBTC-USDT");
+        }
+
+        let conn = engine::db::open_file(&state.db_path()).unwrap();
+        let before = engine::db::get_runtime_config(&conn, "runtime_overrides")
+            .unwrap()
+            .map(|row| row.value_json);
+
+        // Cross-network swap after hot-config persisted: Solana + ETH-USDT -> 400, DB/state unchanged.
+        let (status, body) = post_json(
+            app.clone(),
+            "/api/config/runtime",
+            Some(&bearer),
+            r#"{"tradingPair":"ETH-USDT"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(
+            body["detail"]
+                .as_str()
+                .unwrap_or("")
+                .contains("không được phép trên mạng Solana"),
+            "{body}"
+        );
+        {
+            let rt = state.runtime_v3.read().await;
+            assert_eq!(rt.network, "solana");
+            assert_eq!(rt.trading_pair, "CBBTC-USDT");
+        }
+        let after = engine::db::get_runtime_config(&conn, "runtime_overrides")
+            .unwrap()
+            .map(|row| row.value_json);
+        assert_eq!(before, after, "rejected request must not modify persisted config");
+
+        // Valid Solana pair still accepted.
+        let (status, body) = post_json(
+            app.clone(),
+            "/api/config/runtime",
+            Some(&bearer),
+            r#"{"tradingPair":"sol-usdt"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["tradingPair"], "SOL-USDT");
+
+        // New verified xStock pair accepted via hot-config (case-insensitive canonicalization).
+        let (status, body) = post_json(
+            app,
+            "/api/config/runtime",
+            Some(&bearer),
+            r#"{"tradingPair":" aaplx-usdt "}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["tradingPair"], "AAPLX-USDT");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runtime_overrides_enforce_pair_allowlist_per_network() {
+        let mut env = BTreeMap::new();
+        env.insert("NETWORK".to_string(), "Solana".to_string());
+        env.insert("V3_TRADING_PAIR".to_string(), "ETH-USDT".to_string());
+        let sol_cross = V3RuntimeOverrides::from_env_map(&env);
+        assert_eq!(sol_cross.network, "solana");
+        assert_eq!(sol_cross.trading_pair, "SOL-USDT");
+        assert_eq!(sol_cross.validate_trading_pair().unwrap(), "SOL-USDT");
+
+        env.insert("NETWORK".to_string(), "Arbitrum One".to_string());
+        env.insert("V3_TRADING_PAIR".to_string(), "CBBTC-USDT".to_string());
+        let arb_cross = V3RuntimeOverrides::from_env_map(&env);
+        assert_eq!(arb_cross.network, "arbitrum");
+        assert_eq!(arb_cross.trading_pair, "ETH-USDT");
+
+        let mut ok_env = BTreeMap::new();
+        ok_env.insert("NETWORK".to_string(), "Solana".to_string());
+        ok_env.insert("V3_TRADING_PAIR".to_string(), " cbbtc-usdt ".to_string());
+        let sol_ok = V3RuntimeOverrides::from_env_map(&ok_env);
+        assert_eq!(sol_ok.trading_pair, "CBBTC-USDT");
+
+        // persist_to_sqlite fails closed on cross-network pair.
+        let dir = std::env::temp_dir().join(format!("ath-rt-persist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("argx.db");
+        let mut bad = sol_ok.clone();
+        bad.trading_pair = "ETH-USDT".to_string();
+        let err = bad.persist_to_sqlite(&db_path, 1_000).unwrap_err();
+        assert!(err.contains("RUNTIME_CONFIG_PAIR_INVALID"), "{err}");
+        assert!(bad.validate_trading_pair().is_err());
+
+        // load_with_sqlite sanitizes a stale cross-network saved override back to network default.
+        let conn = engine::db::open_file(&db_path).unwrap();
+        engine::db::migrate(&conn).unwrap();
+        let saved_json = serde_json::to_string(&bad).unwrap();
+        engine::db::set_runtime_config(&conn, "runtime_overrides", &saved_json, 1_000).unwrap();
+        drop(conn);
+        let loaded = V3RuntimeOverrides::load_with_sqlite(&ok_env, &db_path);
+        assert_eq!(loaded.network, "solana");
+        assert_eq!(loaded.trading_pair, "SOL-USDT");
+        assert_eq!(loaded.validate_trading_pair().unwrap(), "SOL-USDT");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

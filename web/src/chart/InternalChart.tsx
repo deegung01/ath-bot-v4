@@ -15,7 +15,6 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { LwcChart, LwcCrosshairParam, LwcNamespace, LwcPriceLine, LwcSeries } from '../lightweight-charts';
 import type { CandlesPayload, V3SignalPayload, V4SignalPayload } from '../types';
 import { loadLightweightCharts } from './loadLwc';
-import { resolveChartSymbol } from './tv';
 
 /** Chiều cao biểu đồ nội bộ (px) — khớp với CSS của khung. */
 const CHART_HEIGHT = 280;
@@ -110,13 +109,15 @@ export function InternalChart({
   pair = 'ETH-USDT',
   v4Signal = null,
   v3Signal = null,
-  tf = '1H'
+  tf = '1H',
+  compact = false
 }: {
   readonly candles: CandlesPayload | null;
   readonly pair?: string;
   readonly v4Signal?: V4SignalPayload | null;
   readonly v3Signal?: V3SignalPayload | null;
   readonly tf?: string;
+  readonly compact?: boolean;
 }): ReactNode {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<LwcChart | null>(null);
@@ -132,7 +133,7 @@ export function InternalChart({
   const [hover, setHover] = useState<string | null>(null);
   const bars = useMemo(() => normalize(candles), [candles]);
   const showEma = tf === '1H';
-  const resolvedSymbol = resolveChartSymbol(pair);
+  const pairLabel = pair.replace('-', ' / ');
   const isEmpty = error !== null || (candles !== null && candles.count === 0);
 
   const stopLevels = useMemo(() => {
@@ -346,22 +347,8 @@ export function InternalChart({
   const slope24h = v4Signal?.indicators?.ema480Slope24h ?? null;
   return (
     <>
-      <div className="chart-legend" aria-label="Chú giải lớp phủ biểu đồ V4">
-        <span className="chart-legend-item text-[var(--text-primary)] font-semibold">{resolvedSymbol}</span>
-        {showEma ? (
-          <>
-            <span className="chart-legend-item">
-              <span className="chart-swatch ema168" />
-              EMA 168
-            </span>
-            <span className="chart-legend-item">
-              <span className="chart-swatch ema480" />
-              EMA 480
-            </span>
-          </>
-        ) : (
-          <span className="chart-legend-item">EMA 168/480: chỉ vẽ trên khung 1H</span>
-        )}
+      <div className="chart-legend" aria-label="Chú giải lớp phủ biểu đồ">
+        <span className="chart-legend-item text-[var(--text-primary)] font-semibold">{pairLabel}</span>
         {stopLevels.entryPx !== null ? (
           <span className="chart-legend-item">
             <span className="chart-swatch ema168" />
@@ -380,19 +367,37 @@ export function InternalChart({
             Chandelier ${fmtChartPrice(stopLevels.chandelierPx)}
           </span>
         ) : null}
-        {v4Signal !== null ? (
-          <span className="chart-legend-item">
-            {v4Signal.regime} ({v4Signal.dwellBars}b)
-            {slope24h !== null && Number.isFinite(slope24h)
-              ? ` · Slope24h ${slope24h >= 0 ? '+' : ''}${slope24h.toFixed(1)} bps`
-              : ''}
-          </span>
-        ) : null}
-        {showEma && bars.length > 0 && bars.length < 480 ? (
-          <span className="s">Warm-up EMA 480: {bars.length}/480 nến 1H</span>
+        {!compact ? (
+          <>
+            {showEma ? (
+              <>
+                <span className="chart-legend-item">
+                  <span className="chart-swatch ema168" />
+                  EMA 168
+                </span>
+                <span className="chart-legend-item">
+                  <span className="chart-swatch ema480" />
+                  EMA 480
+                </span>
+              </>
+            ) : (
+              <span className="chart-legend-item">EMA 168/480: chỉ vẽ trên khung 1H</span>
+            )}
+            {v4Signal !== null ? (
+              <span className="chart-legend-item">
+                {v4Signal.regime} ({v4Signal.dwellBars}b)
+                {slope24h !== null && Number.isFinite(slope24h)
+                  ? ` · Slope24h ${slope24h >= 0 ? '+' : ''}${slope24h.toFixed(1)} bps`
+                  : ''}
+              </span>
+            ) : null}
+            {showEma && bars.length > 0 && bars.length < 480 ? (
+              <span className="s">Warm-up EMA 480: {bars.length}/480 nến 1H</span>
+            ) : null}
+          </>
         ) : null}
       </div>
-      <div ref={hostRef} className="lwc" role="img" aria-label={`Biểu đồ nến nội bộ ${resolvedSymbol}: nến ĐÃ ĐÓNG, nguồn OKX + Kraken`} />
+      <div ref={hostRef} className="lwc" role="img" aria-label={`Biểu đồ nến nội bộ ${pairLabel}: nến ĐÃ ĐÓNG, nguồn OKX + Kraken`} />
       <p className="small font-mono tabular-nums" role="status" aria-live="polite">
         {hover ??
           (bars.length > 0

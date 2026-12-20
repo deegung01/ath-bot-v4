@@ -1,44 +1,101 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
+
 import {
   describeFailure,
-  fetchV4WfoJob,
+  fetchV4PortfolioPresets,
   isAbort,
   runV4Backtest,
-  startV4Wfo,
   toFailure
 } from '../api';
+import {
+  basketKey,
+  basketUniverse,
+  classifySector,
+  findPresetForSelection,
+  sameSet,
+  SECTOR_LABEL,
+  SECTOR_ORDER
+} from '../basket';
 import { BacktestEquityChart } from '../chart/BacktestEquityChart';
+import { BasketAdvisorBanner, SectorTag } from '../components/BasketAdvisor';
 import { Skeleton } from '../components/Skeleton';
 import { Btn, Notes, Pill, type PillTone } from '../components/ui';
 import { utc } from '../format';
-import { useVisibility, type ApiFailure } from '../poll';
-import type { V4BacktestPayload, V4WfoJobPayload } from '../types';
+import { regimeShort, rotationReasonLabel } from '../labels';
+import { pairsForNetwork } from '../pairMeta';
+import { type ApiFailure } from '../poll';
+import { useBasketAdvisor } from '../useBasketAdvisor';
+import type {
+  AllocationMode,
+  PortfolioPreset,
+  RotationConfigSuggestion,
+  StrategyPreset,
+  V4BacktestPayload,
+  V4BacktestRequest,
+  V4BacktestTrade,
+  V4PortfolioPresetsPayload,
+  V4RotationLeg
+} from '../types';
 
 export interface V4SimulatorViewProps {
   readonly token: string;
   readonly onBack: () => void;
+  readonly defaultPair?: string | null;
+  readonly network?: string | null;
 }
 
-const BAR_PRESETS: readonly number[] = [505, 1500, 8760, 17520];
+/** Nến 1D của xoay vòng — API chặn trên 1825 (~5 năm UTC), warm-up 55 ngày (`ROTATION_MAX_DAILY_BARS`). */
+const DAILY_BAR_PRESETS: readonly number[] = [365, 730, 1095, 1825];
+const DAILY_BAR_LABELS: Readonly<Record<number, string>> = {
+  365: '365 (1 năm)',
+  730: '730 (2 năm)',
+  1095: '1095 (3 năm)',
+  1825: '1825 (5 năm)'
+};
+const DEFAULT_DAILY_BARS = 1825;
 const EQUITY_PRESETS: readonly number[] = [25, 100, 1000, 10000, 100000];
-const PAIR_PRESETS = [
-  'CBBTC-USDT',
-  'NVDAX-USDT',
-  'SPCX-USDT',
-  'ANT-USDT',
-  'SOL-USDT',
-  'ETH-USDT',
-  'BTC-USDT',
-  'ARB-USDT',
-  'LINK-USDT'
-] as const;
-const PROFILE_PRESETS = ['V4_AUTO', 'TREND_UP', 'RANGE_MR'] as const;
+/** Chiến lược của đường xoay vòng 1D (spec §4.2). */
+const ROTATION_STRATEGIES: readonly StrategyPreset[] = ['ROTATION_1D', 'DONCHIAN_4H'];
+/** Số chân rebalance hiển thị tối đa trong nhật ký (vật lý N6000 / 4GB RAM). */
+const MAX_LEGS_SHOWN = 300;
+const NO_PRESETS: readonly PortfolioPreset[] = [];
 
-type TradingPair = (typeof PAIR_PRESETS)[number];
-type V4Profile = (typeof PROFILE_PRESETS)[number];
+interface RotationConfig {
+  /** Cách phân bổ khai báo bởi preset; backtest xoay vòng luôn gửi `rotation` (xem `buildRotationRequest`). */
+  readonly allocationMode: AllocationMode;
+  readonly strategyPreset: StrategyPreset;
+  readonly rebalanceDays: number;
+  readonly topK: number;
+  readonly bufferK: number;
+  readonly cryptoMaxSlots: number;
+  readonly techMaxSlots: number;
+  /** Phân số 0.05..1.0 (API `portfolioTargetVol`, V4.2 mặc định 0.28). */
+  readonly portfolioTargetVol: number;
+  /** Vùng đệm tỷ trọng 0.0..0.5 (API `minWeightDelta`, V4.2 mặc định 0.05 = 5%). */
+  readonly minWeightDelta: number;
+}
+
+/** Giá trị mặc định V4.2 Adaptive — trùng cấu hình tối ưu (cũng là mặc định của API khi không gửi gì). */
+const DEFAULT_ROTATION_CONFIG: RotationConfig = {
+  allocationMode: 'rotation',
+  strategyPreset: 'ROTATION_1D',
+  rebalanceDays: 14,
+  topK: 3,
+  bufferK: 2,
+  cryptoMaxSlots: 1,
+  techMaxSlots: 3,
+  portfolioTargetVol: 0.28,
+  minWeightDelta: 0.05
+};
 
 function cleanZero(v: number): number {
   return Math.abs(v) < 0.005 ? 0 : v;
+}
+
+/** Phân số (0.28 / 0.05) → chuỗi % gọn (28% / 5%). */
+function fracPct(frac: number): string {
+  if (!Number.isFinite(frac)) return '—';
+  return `${Math.round(frac * 1000) / 10}%`;
 }
 
 function fmtCompactUsd(v: number): string {
@@ -73,6 +130,12 @@ function signToneClass(v: number | null | undefined): string {
   return v > 0 ? 'ok-text' : 'bad-text';
 }
 
+/** `2024-03-18` từ mốc ms (hoặc giây) — cho nhật ký rebalance 1D. */
+function dayText(ts: number | null | undefined): string {
+  if (ts === null || ts === undefined || !Number.isFinite(ts)) return '—';
+  return utc(ts > 1e12 ? ts : ts * 1000, '—').text.slice(0, 10);
+}
+
 function regimePillTone(regime: string): PillTone {
   const r = regime.toUpperCase();
   if (r === 'TREND_UP') return 'ok';
@@ -81,31 +144,163 @@ function regimePillTone(regime: string): PillTone {
   return 'default';
 }
 
-export function V4SimulatorView({ token, onBack }: V4SimulatorViewProps): ReactNode {
-  const visible = useVisibility();
+function isStrategyPreset(v: string): v is StrategyPreset {
+  return v === 'DONCHIAN_4H' || v === 'ROTATION_1D';
+}
+
+function isRotationLeg(trade: V4BacktestTrade | V4RotationLeg): trade is V4RotationLeg {
+  return 'side' in trade && typeof trade.symbol === 'string';
+}
+
+/** Cấu hình xoay vòng lấy từ một rổ cài sẵn; `suggested` (cấu hình gợi ý của Advisor) đè lên khi có. */
+function configFromPreset(preset: PortfolioPreset, suggested: RotationConfigSuggestion | null): RotationConfig {
+  const caps = preset.sectorCaps;
+  return {
+    allocationMode: preset.allocationMode === 'equal_weight' ? 'equal_weight' : 'rotation',
+    strategyPreset: isStrategyPreset(preset.strategyPreset) ? preset.strategyPreset : 'ROTATION_1D',
+    rebalanceDays: suggested?.rebalanceDays ?? preset.rebalanceDays,
+    topK: suggested?.topK ?? preset.topK,
+    bufferK: suggested?.bufferK ?? preset.bufferK,
+    cryptoMaxSlots: suggested?.cryptoMaxSlots ?? caps.crypto ?? 1,
+    techMaxSlots: suggested?.techMaxSlots ?? caps.tech ?? 3,
+    portfolioTargetVol: suggested?.portfolioTargetVol ?? preset.portfolioTargetVol,
+    minWeightDelta:
+      suggested?.minWeightDelta ?? preset.minWeightDelta ?? DEFAULT_ROTATION_CONFIG.minWeightDelta
+  };
+}
+
+/**
+ * Thân request backtest rổ (spec §4.2) — gửi đủ 10 trường mới của `BacktestRequest` (camelCase),
+ * kèm V4.2 `minWeightDelta` (API nhận cả camelCase/snake_case).
+ * `DONCHIAN_4H` chạy đúng backtester Donchian 30/15 + EMA 24/72 + ATR 3.5 (Crypto EW); còn lại
+ * đi engine rotation 1D.
+ */
+function buildRotationRequest(
+  pairs: readonly string[],
+  cfg: RotationConfig,
+  bars: number,
+  equityUsd: number,
+  presetId: string | null
+): V4BacktestRequest {
+  const donchian = cfg.strategyPreset === 'DONCHIAN_4H';
+  return {
+    pairs: [...pairs],
+    bars,
+    initialCapitalUsd: equityUsd,
+    ...(presetId === null ? {} : { preset: presetId }),
+    allocationMode: donchian ? 'equal_weight' : 'rotation',
+    strategyPreset: cfg.strategyPreset,
+    rebalanceDays: cfg.rebalanceDays,
+    topK: cfg.topK,
+    bufferK: cfg.bufferK,
+    cryptoMaxSlots: cfg.cryptoMaxSlots,
+    techMaxSlots: cfg.techMaxSlots,
+    portfolioTargetVol: cfg.portfolioTargetVol,
+    minWeightDelta: cfg.minWeightDelta
+  };
+}
+
+/** Ô số có bản nháp: chỉ commit khi rời ô / Enter — gõ dở không đổi config, không bắn backtest giữa chừng. */
+function NumField({ label, value, min, max, step = 1, onCommit }: {
+  readonly label: string;
+  readonly value: number;
+  readonly min: number;
+  readonly max: number;
+  readonly step?: number;
+  readonly onCommit: (next: number) => void;
+}): ReactNode {
+  const [draft, setDraft] = useState<string>(String(value));
+  useEffect(() => {
+    setDraft(String(value));
+  }, [value]);
+  const commit = (raw: string): void => {
+    const parsed = Number(raw);
+    if (raw.trim() === '' || !Number.isFinite(parsed)) {
+      setDraft(String(value));
+      return;
+    }
+    const clamped = Math.min(max, Math.max(min, parsed));
+    setDraft(String(clamped));
+    if (clamped !== value) onCommit(clamped);
+  };
+  return (
+    <label className="sim-field">
+      <span className="sim-field-label">{label}</span>
+      <input
+        className="input font-mono"
+        type="number"
+        min={min}
+        max={max}
+        step={step}
+        value={draft}
+        onChange={(e) => setDraft(e.target.value)}
+        onBlur={(e) => commit(e.currentTarget.value)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') commit(e.currentTarget.value);
+        }}
+      />
+    </label>
+  );
+}
+
+/** Một cặp/mã trong danh sách chọn: chấm màu nhóm + tên + nhãn nhóm (Crypto/Tech/Other) có chữ. */
+function SymbolChip({ symbol, ticker, selected, onToggle }: {
+  readonly symbol: string;
+  readonly ticker: string;
+  readonly selected: boolean;
+  readonly onToggle: () => void;
+}): ReactNode {
+  const sector = classifySector(symbol);
+  return (
+    <button
+      type="button"
+      className="tap bsk-chip"
+      aria-pressed={selected}
+      onClick={onToggle}
+      title={selected ? `Bỏ chọn ${symbol}` : `Chọn thêm ${symbol}`}
+    >
+      <span className={`bsk-dot ${sector}`} aria-hidden="true" />
+      <span className="bsk-chip-name">{ticker}</span>
+      <SectorTag sector={sector} />
+    </button>
+  );
+}
+
+export function V4SimulatorView({ token, onBack, network = null }: V4SimulatorViewProps): ReactNode {
+  // Rổ cài sẵn (GET /api/v4/portfolio/presets) — nguồn duy nhất cho 3 nút preset và rổ khuyến nghị.
+  const [presets, setPresets] = useState<{ token: string; data: V4PortfolioPresetsPayload } | null>(null);
+  const [presetsFailure, setPresetsFailure] = useState<{ token: string; failure: ApiFailure } | null>(null);
+  const [presetsTick, setPresetsTick] = useState(0);
+  const presetsReady = presets !== null && presets.token === token;
+  const presetsError = presetsFailure !== null && presetsFailure.token === token ? presetsFailure.failure : null;
+  const presetsLoading = token !== '' && !presetsReady && presetsError === null;
+  /** 404/405 = server chạy bản chưa có API xoay vòng. */
+  const rotationApiMissing = presetsError !== null && (presetsError.status === 404 || presetsError.status === 405);
+  const presetList: readonly PortfolioPreset[] = presetsReady ? presets.data.presets : NO_PRESETS;
+  const defaultPresetId = presetsReady ? presets.data.default : null;
+  const recommendedPreset =
+    presetList.find((p) => p.id === defaultPresetId) ?? presetList.find((p) => p.recommended) ?? null;
+  const universe = basketUniverse(presetList);
+
+  // Rổ xoay vòng 1D (Crypto + Tech) — danh sách chọn duy nhất.
+  const [rotationSel, setRotationSel] = useState<string[]>([]);
+  const selectedPairs: readonly string[] = rotationSel;
+  const selectedPairsRef = useRef<readonly string[]>(selectedPairs);
+  selectedPairsRef.current = selectedPairs;
 
   // Historical Backtest state
-  const [bars, setBars] = useState<number>(1500);
+  const [bars1d, setBars1d] = useState<number>(DEFAULT_DAILY_BARS);
   const [btEquity, setBtEquity] = useState<number>(1000);
   const [btEquityDraft, setBtEquityDraft] = useState<string>('1000');
-  const [pair, setPair] = useState<TradingPair>('CBBTC-USDT');
-  const [profile, setProfile] = useState<V4Profile>('V4_AUTO');
-  const [targetVolPct, setTargetVolPct] = useState<number>(18);
-  const [targetVolDraft, setTargetVolDraft] = useState<string>('18');
-  const [kellyFraction, setKellyFraction] = useState<number>(0.35);
-  const [kellyDraft, setKellyDraft] = useState<string>('0.35');
+  const [rotConfig, setRotConfig] = useState<RotationConfig>(DEFAULT_ROTATION_CONFIG);
   const [btData, setBtData] = useState<V4BacktestPayload | null>(null);
+  /** Khoá rổ của lần chạy gần nhất — để báo "rổ đã đổi" mà KHÔNG tự chạy lại. */
+  const [btRunKey, setBtRunKey] = useState<string | null>(null);
   const [btLoading, setBtLoading] = useState<boolean>(false);
   const [btError, setBtError] = useState<ApiFailure | null>(null);
   const [reloadTick, setReloadTick] = useState<number>(0);
-
-  // Rolling Purged WFO state
-  const [wfoJobId, setWfoJobId] = useState<string | null>(null);
-  const [wfoConflictMsg, setWfoConflictMsg] = useState<string | null>(null);
-  const [wfoJob, setWfoJob] = useState<V4WfoJobPayload | null>(null);
-  const [wfoStarting, setWfoStarting] = useState<boolean>(false);
-  const [wfoError, setWfoError] = useState<ApiFailure | null>(null);
-  const wfoStartAcRef = useRef<AbortController | null>(null);
+  /** Tăng khi áp preset / khởi tạo rổ — những lúc người dùng rõ ràng muốn chạy ngay. */
+  const [presetRunTick, setPresetRunTick] = useState<number>(0);
 
   const commitBtEquity = (raw: string): void => {
     const parsed = Number(raw);
@@ -118,27 +313,38 @@ export function V4SimulatorView({ token, onBack }: V4SimulatorViewProps): ReactN
     }
   };
 
-  const commitTargetVol = (raw: string): void => {
-    const parsed = Number(raw);
-    if (Number.isFinite(parsed) && parsed > 0) {
-      const clamped = Math.min(50, Math.max(5, Math.round(parsed * 10) / 10));
-      setTargetVolPct(clamped);
-      setTargetVolDraft(String(clamped));
-    } else {
-      setTargetVolDraft(String(targetVolPct));
-    }
-  };
+  useEffect(() => {
+    if (token === '') return undefined;
+    const ac = new AbortController();
+    setPresetsFailure((prev) => (prev !== null && prev.token === token ? null : prev));
+    fetchV4PortfolioPresets(token, ac.signal)
+      .then((data): void => {
+        setPresets({ token, data });
+      })
+      .catch((e: unknown): void => {
+        if (isAbort(e)) return;
+        setPresetsFailure({ token, failure: toFailure(e) });
+      });
+    return () => ac.abort();
+  }, [token, presetsTick]);
 
-  const commitKelly = (raw: string): void => {
-    const parsed = Number(raw);
-    if (Number.isFinite(parsed) && parsed > 0) {
-      const clamped = Math.min(1.0, Math.max(0.05, Math.round(parsed * 100) / 100));
-      setKellyFraction(clamped);
-      setKellyDraft(String(clamped));
-    } else {
-      setKellyDraft(String(kellyFraction));
+  // Khởi tạo rổ xoay vòng MỘT lần cho mỗi token: mặc định là rổ khuyến nghị (spec §2.3).
+  const rotationInitRef = useRef<string | null>(null);
+  const rotationSelRef = useRef<readonly string[]>(rotationSel);
+  rotationSelRef.current = rotationSel;
+  useEffect(() => {
+    if (rotationInitRef.current === token || presetsLoading) return;
+    rotationInitRef.current = token;
+    const recommended = recommendedPreset !== null ? recommendedPreset.pairs.filter((p) => universe.includes(p)) : [];
+    if (recommendedPreset !== null && recommended.length > 0) {
+      setRotationSel(recommended);
+      setRotConfig(configFromPreset(recommendedPreset, null));
+    } else if (rotationSelRef.current.length === 0) {
+      // Chưa có rổ khuyến nghị (mất token / API lỗi): chọn mã đầu để danh sách không trống, không phá rổ đã dựng.
+      setRotationSel(universe.slice(0, 1));
     }
-  };
+    if (token !== '') setPresetRunTick((t) => t + 1);
+  }, [token, presetsLoading, recommendedPreset, universe]);
 
   useEffect(() => {
     if (token === '') {
@@ -147,22 +353,26 @@ export function V4SimulatorView({ token, onBack }: V4SimulatorViewProps): ReactN
       setBtLoading(false);
       return undefined;
     }
+    if (presetsLoading || selectedPairsRef.current.length === 0) {
+      setBtLoading(false);
+      return undefined;
+    }
     const ac = new AbortController();
     setBtLoading(true);
     setBtError(null);
     const timer = window.setTimeout(() => {
-      runV4Backtest(
-        token,
-        {
-          pair,
-          bars,
-          initialCapitalUsd: btEquity,
-          targetVolPct,
-          kellyFraction,
-          profile
-        },
-        ac.signal
-      )
+      // Danh sách MỚI NHẤT tại thời điểm chạy (đọc qua ref). Mỗi cặp đổi là một rổ mới nên bật/tắt
+      // từng cặp KHÔNG tự chạy (tránh dồn nhiều lần tải nến 1D trên máy 4GB RAM) — có nút chạy lại.
+      const pairsToRun = selectedPairsRef.current;
+      const request: V4BacktestRequest = buildRotationRequest(
+        pairsToRun,
+        rotConfig,
+        bars1d,
+        btEquity,
+        findPresetForSelection(presetList, pairsToRun)?.id ?? null
+      );
+      setBtRunKey(basketKey(pairsToRun));
+      runV4Backtest(token, request, ac.signal)
         .then((res) => {
           setBtData(res);
           setBtLoading(false);
@@ -177,176 +387,79 @@ export function V4SimulatorView({ token, onBack }: V4SimulatorViewProps): ReactN
       window.clearTimeout(timer);
       ac.abort();
     };
-  }, [token, bars, btEquity, pair, profile, targetVolPct, kellyFraction, reloadTick]);
-
-  // Async WFO polling (750ms, pauses when document.hidden, AbortController cleanup)
-  useEffect(() => {
-    if (token === '' || wfoJobId === null) return undefined;
-    let alive = true;
-    let timerId: number | null = null;
-    let activeAc: AbortController | null = null;
-
-    const pollOnce = async (): Promise<void> => {
-      if (!alive) return;
-      if (document.hidden) {
-        timerId = window.setTimeout(() => void pollOnce(), 750);
-        return;
-      }
-      activeAc?.abort();
-      const ac = new AbortController();
-      activeAc = ac;
-      try {
-        const res = await fetchV4WfoJob(token, wfoJobId, ac.signal);
-        if (!alive) return;
-        setWfoJob(res);
-        setWfoError(null);
-        if (res.status === 'RUNNING') {
-          timerId = window.setTimeout(() => void pollOnce(), 750);
-        }
-      } catch (e: unknown) {
-        if (!alive || isAbort(e)) return;
-        setWfoError(toFailure(e));
-      }
-    };
-
-    void pollOnce();
-
-    return () => {
-      alive = false;
-      activeAc?.abort();
-      if (timerId !== null) window.clearTimeout(timerId);
-    };
-  }, [token, wfoJobId, visible]);
-
-  useEffect(() => () => wfoStartAcRef.current?.abort(), []);
-
-  const handleStartWfo = async (): Promise<void> => {
-    if (token === '') return;
-    wfoStartAcRef.current?.abort();
-    const ac = new AbortController();
-    wfoStartAcRef.current = ac;
-    setWfoStarting(true);
-    setWfoError(null);
-    setWfoConflictMsg(null);
-    try {
-      const started = await startV4Wfo(token, { pair, bars: Math.max(2928, bars) }, ac.signal);
-      if (started.conflict) {
-        setWfoConflictMsg(`Đang có tiến trình WFO khác đang chạy — tự động theo dõi job ${started.jobId}`);
-      }
-      setWfoJob(null);
-      setWfoJobId(started.jobId);
-    } catch (e: unknown) {
-      if (!isAbort(e)) setWfoError(toFailure(e));
-    } finally {
-      setWfoStarting(false);
-    }
-  };
-
-  // V4 What-If 1H Single-Bar Simulator state
-  const [equity, setEquity] = useState(1000);
-  const [closePx, setClosePx] = useState(2020);
-  const [openPx, setOpenPx] = useState(2005);
-  const [lowPx, setLowPx] = useState(2012);
-  const [highPx, setHighPx] = useState(2025);
-  const [ema168, setEma168] = useState(2010);
-  const [ema480, setEma480] = useState(1900);
-  const [chop24, setChop24] = useState(44);
-  const [pVol505, setPVol505] = useState(0.52);
-  const [estGasUsd, setEstGasUsd] = useState(0.008);
-  const [peakPx, setPeakPx] = useState(2200);
-  const [entryPx, setEntryPx] = useState(2000);
-  const [inPosition, setInPosition] = useState(false);
-
-  const rangePct = openPx > 0 ? ((highPx - lowPx) / openPx) * 100 : 0;
-  const volMult = Math.min(1.5, Math.max(0.35, targetVolPct / Math.max(8, pVol505 * 35)));
-  const kellyWeight = Math.min(1.0, Math.max(0.1, kellyFraction * 1.4));
-  const simSizePct = Math.min(95, Math.max(10, Math.round(volMult * kellyWeight * 100)));
-  const adaptiveSlBps = Math.min(480, Math.max(220, Math.round(220 + pVol505 * 260)));
-  const hardSlPx = (inPosition ? entryPx : closePx) * (1 - adaptiveSlBps / 10_000);
-  const chandelierPx = inPosition ? Math.max(hardSlPx, peakPx * (1 - (adaptiveSlBps * 0.9) / 10_000)) : null;
-
-  let whatIfDecision = 'HOLD';
-  let whatIfReason = 'TREND_UP_READY';
-  let whatIfTone: PillTone = 'default';
-
-  if (pVol505 > 0.85) {
-    whatIfDecision = inPosition ? 'EXIT' : 'HOLD';
-    whatIfReason = `VOL_EXPANSION (P_vol505 ${(pVol505 * 100).toFixed(0)}% > 85%) → Cash Shield`;
-    whatIfTone = 'warn';
-  } else if (closePx < ema480 * 0.985) {
-    whatIfDecision = inPosition ? 'EXIT' : 'HOLD';
-    whatIfReason = 'BEAR_SHIELD (Close < EMA480 × 0.985) → 100% USDT';
-    whatIfTone = 'bad';
-  } else if (inPosition) {
-    if (lowPx <= hardSlPx) {
-      whatIfDecision = 'EXIT';
-      whatIfReason = `HARD_STOP_LOSS (-${adaptiveSlBps} bps adaptive)`;
-      whatIfTone = 'bad';
-    } else if (chandelierPx !== null && lowPx <= chandelierPx) {
-      whatIfDecision = 'EXIT';
-      whatIfReason = `CHANDELIER_TRAILING_EXIT ($${chandelierPx.toFixed(2)})`;
-      whatIfTone = 'ok';
-    } else {
-      whatIfDecision = 'HOLD';
-      whatIfReason = 'HOLDING_POSITION (Trend intact)';
-      whatIfTone = 'ok';
-    }
-  } else if (estGasUsd > 0.025) {
-    whatIfDecision = 'HOLD';
-    whatIfReason = `GAS_SPIKE_GUARD ($${estGasUsd.toFixed(3)} > $0.025)`;
-    whatIfTone = 'bad';
-  } else if (closePx > ema480 && ema168 > ema480 && lowPx <= ema168 * 1.008 && closePx > openPx) {
-    whatIfDecision = 'BUY';
-    whatIfReason = `TREND_UP · Cỡ ${simSizePct}% ($${((equity * simSizePct) / 100).toFixed(2)}) · SL -${adaptiveSlBps} bps`;
-    whatIfTone = 'ok';
-  } else if (chop24 >= 52 && pVol505 <= 0.78 && closePx < ema168 && closePx > openPx) {
-    whatIfDecision = 'BUY';
-    whatIfReason = `RANGE_MR (CHOP24=${chop24.toFixed(1)} ≥ 52, P_vol ≤ 78%) · Cỡ ${simSizePct}%`;
-    whatIfTone = 'ok';
-  } else {
-    whatIfDecision = 'HOLD';
-    whatIfReason = 'WAIT_V4_SIGNAL (chưa đạt điều kiện TREND_UP hoặc RANGE_MR)';
-    whatIfTone = 'warn';
-  }
+  }, [token, presetsLoading, bars1d, btEquity, rotConfig, presetList, presetRunTick, reloadTick]);
 
   const metrics = btData?.metrics ?? null;
-  const loadedBars = btData?.candlesLoaded ?? btData?.bars ?? bars;
+  const rotationLegs = btData !== null ? btData.trades.filter(isRotationLeg) : [];
+  const loadedBars = btData?.candlesLoaded ?? btData?.bars ?? bars1d;
   const warmupReq = btData?.warmupRequired ?? 505;
   const btInsufficientWarmup = btData !== null && (btData.warmupReady === false || loadedBars < warmupReq);
-  const wfoRes = wfoJob?.result ?? null;
+  const rotationResultPreset =
+    btData !== null && btData.preset !== null && btData.preset !== undefined
+      ? (presetList.find((p) => p.id === btData.preset) ?? null)
+      : null;
+
+  const availablePairs: readonly string[] = universe;
+  const tickerOf = (p: string): string =>
+    pairsForNetwork(network).find((m) => m.pair === p)?.ticker ?? p.replace('-USDT', '');
+
+  // Luật chọn: luôn giữ ≥ 1 cặp; thêm cặp giữ thứ tự danh sách để cặp mới không nhảy lên cuối.
+  const togglePair = (p: string): void => {
+    setRotationSel((prev) =>
+      prev.includes(p) ? (prev.length === 1 ? prev : prev.filter((x) => x !== p)) : universe.filter((x) => x === p || prev.includes(x)),
+    );
+  };
+  const toggleAllPairs = (): void => {
+    setRotationSel((prev) => (prev.length === universe.length ? universe.slice(0, 1) : [...universe]));
+  };
+
+  // Pair Selection Advisor: đếm tại chỗ + POST /evaluate-basket (debounce 300 ms) khi danh sách đổi.
+  const advisor = useBasketAdvisor(token, selectedPairs);
+
+  const applyPreset = (preset: PortfolioPreset, suggested: RotationConfigSuggestion | null = null): void => {
+    const pairs = preset.pairs.filter((p) => universe.includes(p));
+    if (pairs.length === 0) return;
+    setRotationSel(pairs);
+    setRotConfig(configFromPreset(preset, suggested));
+    setPresetRunTick((t) => t + 1);
+  };
+  /** 1-click về đúng rổ khuyến nghị (`CRYPTO_TECH_CORE`) kèm cấu hình gợi ý của Advisor. */
+  const applyRecommendedBasket = (): void => {
+    if (recommendedPreset === null) return;
+    applyPreset(recommendedPreset, advisor.evaluation?.suggestedConfig ?? null);
+  };
+
+  // Bật/tắt từng cặp KHÔNG tự chạy lại ⇒ nói rõ kết quả đang cũ.
+  const basketChanged = btRunKey !== null && btRunKey !== basketKey(rotationSel);
+
+  const metricBox = (label: string, value: ReactNode, valueClass: string, hint: ReactNode): ReactNode => (
+    <div className="metric">
+      <div className="metric-label">{label}</div>
+      <div className={`metric-value ${valueClass}`}>{value}</div>
+      <div className="metric-hint">{hint}</div>
+    </div>
+  );
 
   return (
-    <div className="flex flex-col gap-5 min-w-0">
+    <div className="sim-page">
       {/* Header & Controls */}
-      <div className="flex items-center justify-between gap-3 flex-wrap min-w-0">
+      <div className="sim-head">
         <div className="min-w-0">
-          <h2 className="appendix-title m-0 p-0 border-0">Backtest Lịch sử, Purged WFO &amp; Mô phỏng ATH BOT V4</h2>
-          <p className="s m-0">
-            Kiểm định V4 (tối đa 17,520 nến 1H / 2 năm) qua POST /api/v4/backtest, Underwater Drawdown, Rolling Purged WFO (DSR ≥ 0.95) &amp; Regime Attribution.
+          <h2 className="sim-title">Kiểm thử lịch sử</h2>
+          <p className="sim-desc">
+            Mô phỏng chiến lược trên nến đã đóng: xoay vòng 1D đa tài sản Crypto + Tech (tối đa 5 năm) — lợi nhuận,
+            drawdown và hiệu suất từng giai đoạn, từng năm.
           </p>
         </div>
-        <div className="flex items-center gap-2 flex-wrap">
-          <div className="filters" role="group" aria-label="Số nến 1H backtest V4">
-            {BAR_PRESETS.map((n) => (
-              <Btn
-                key={n}
-                small
-                pressed={bars === n}
-                onClick={() => setBars(n)}
-                title={`Chạy backtest V4 trên ${n} nến 1H gần nhất`}
-              >
-                {n === 8760 ? '8760 (1Y)' : n === 17520 ? '17520 (2Y)' : `${n} nến`}
-              </Btn>
-            ))}
-          </div>
+        <div className="sim-head-actions">
           <Btn
             kind="primary"
             small
-            disabled={btLoading || token === ''}
+            disabled={btLoading || token === '' || rotationSel.length === 0}
             onClick={() => setReloadTick((t) => t + 1)}
             title={token === '' ? 'Cần dán token trước khi chạy backtest' : 'Gọi POST /api/v4/backtest'}
           >
-            {btLoading ? 'Đang chạy…' : 'Chạy Backtest V4'}
+            {btLoading ? 'Đang chạy…' : 'Chạy kiểm thử'}
           </Btn>
           <Btn small onClick={onBack}>
             ← Quay lại Tổng quan
@@ -355,13 +468,19 @@ export function V4SimulatorView({ token, onBack }: V4SimulatorViewProps): ReactN
       </div>
 
       {/* Historical Backtest Section */}
-      <section className="card flex flex-col gap-3 min-w-0" aria-label="Kết quả Backtest lịch sử V4">
-        <div className="flex items-center justify-between gap-2 flex-wrap min-w-0">
-          <div className="flex items-center gap-2 flex-wrap">
-            <h3 className="lbl m-0">BACKTEST LỊCH SỬ V4 (1H CLOSED CANDLES)</h3>
+      <section className="card flex flex-col gap-3 min-w-0" aria-label="Kết quả Backtest lịch sử">
+        <div className="sim-section-head">
+          <div className="sim-section-title">
+            <h3 className="sim-h3">Kết quả kiểm thử</h3>
             {btData !== null ? (
               <Pill tone={btInsufficientWarmup ? 'warn' : 'ok'}>
-                {btData.pair} · {loadedBars} nến · {btData.sources?.join(' + ') || 'SQLite/Feeds'}
+                {btData.pair} · {loadedBars} nến {btData.timeframe ?? '1D'} · {btData.sources?.join(' + ') || 'SQLite/Feeds'}
+              </Pill>
+            ) : null}
+            {btData !== null ? (
+              <Pill tone="default">
+                {btData.strategyPreset === 'DONCHIAN_4H' ? 'Donchian 4H' : 'Xoay vòng 1D'}
+                {rotationResultPreset !== null ? ` · ${rotationResultPreset.name}` : ''}
               </Pill>
             ) : null}
           </div>
@@ -369,104 +488,239 @@ export function V4SimulatorView({ token, onBack }: V4SimulatorViewProps): ReactN
         </div>
 
         {/* Parameters */}
-        <div className="flex items-center justify-between gap-3 flex-wrap p-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] min-w-0">
-          <div className="flex items-center gap-2 flex-wrap min-w-0">
-            <span className="text-xs text-[var(--text-secondary)]">Vốn:</span>
-            <div className="filters" role="group" aria-label="Mức vốn mô phỏng nhanh">
-              {EQUITY_PRESETS.map((amt) => (
-                <Btn
-                  key={amt}
-                  small
-                  pressed={btEquity === amt}
-                  onClick={() => {
-                    setBtEquity(amt);
-                    setBtEquityDraft(String(amt));
-                  }}
-                >
-                  {fmtCompactUsd(amt)}
-                </Btn>
-              ))}
+        <div className="sim-params">
+          {presetsError !== null ? (
+            <div className={`msg ${rotationApiMissing ? 'warn' : 'err'} flex items-center justify-between gap-2 flex-wrap`}>
+              <span>
+                {rotationApiMissing
+                  ? `Server này chưa có API xoay vòng (GET /api/v4/portfolio/presets trả ${presetsError.status}).`
+                  : `Không tải được rổ cài sẵn (/api/v4/portfolio/presets): ${describeFailure(presetsError)}`}
+              </span>
+              <Btn small onClick={() => setPresetsTick((t) => t + 1)}>
+                Thử lại
+              </Btn>
             </div>
-            <label className="sr-only" htmlFor="bt-equity-input">
-              Vốn mô phỏng (USD)
-            </label>
-            <input
-              id="bt-equity-input"
-              type="number"
-              min={1}
-              step="any"
-              value={btEquityDraft}
-              onChange={(e) => setBtEquityDraft(e.target.value)}
-              onBlur={() => commitBtEquity(btEquityDraft)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') commitBtEquity(btEquityDraft);
-              }}
-              className="input w-24"
-              title="Nhập số vốn mô phỏng (USD) rồi nhấn Enter"
-            />
+          ) : null}
+
+          {/* Thanh preset nhanh — đầu khu vực chọn cặp (nhãn lấy từ API) */}
+          <div className="bsk-presets" role="group" aria-label="Rổ cài sẵn">
+            {presetsLoading ? (
+              <span className="s">Đang tải rổ cài sẵn…</span>
+            ) : presetList.length === 0 ? (
+              <span className="s">Chưa có rổ cài sẵn từ API.</span>
+            ) : null}
+            {presetList.map((preset) => {
+              const active = sameSet(preset.pairs, rotationSel);
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  className={`tap bsk-preset${active ? ' is-active' : ''}${preset.recommended ? ' is-recommended' : ''}`}
+                  aria-pressed={active}
+                  onClick={() => applyPreset(preset)}
+                  title={preset.summary}
+                >
+                  <span className="bsk-preset-name">{preset.name}</span>
+                  {preset.recommended ? <span className="bsk-preset-flag">Mặc định</span> : null}
+                </button>
+              );
+            })}
           </div>
 
-          <div className="flex items-center gap-2 flex-wrap">
-            <span className="text-xs text-[var(--text-secondary)]">Cặp:</span>
-            <div className="filters" role="group" aria-label="Cặp giao dịch backtest">
-              {PAIR_PRESETS.map((p) => (
-                <Btn key={p} small pressed={pair === p} onClick={() => setPair(p)}>
-                  {p.replace('-USDT', '')}
-                </Btn>
-              ))}
+          {/* Advisor Banner — ngay phía trên danh sách cặp */}
+          <BasketAdvisorBanner
+            advisor={advisor}
+            onApplyRecommended={recommendedPreset !== null ? applyRecommendedBasket : null}
+          />
+
+          {/* Danh sách cặp */}
+          <div className="sim-param-row">
+            <div className="flex items-center justify-between gap-2 flex-wrap w-full">
+              <span className="sim-field-label">Rổ kiểm thử ({selectedPairs.length}/{availablePairs.length})</span>
+              <Btn small onClick={toggleAllPairs}>
+                {selectedPairs.length === availablePairs.length ? 'Chỉ giữ cặp đầu' : 'Chọn tất cả'}
+              </Btn>
             </div>
-            <span className="text-xs text-[var(--text-secondary)]">Profile:</span>
-            <div className="filters" role="group" aria-label="Chế độ chiến lược V4">
-              {PROFILE_PRESETS.map((pr) => (
-                <Btn key={pr} small pressed={profile === pr} onClick={() => setProfile(pr)}>
-                  {pr}
-                </Btn>
-              ))}
+            <div className="bsk-groups">
+              {SECTOR_ORDER.map((sector) => {
+                const group = universe.filter((s) => classifySector(s) === sector);
+                if (group.length === 0) return null;
+                return (
+                  <div key={sector} className="bsk-group">
+                    <span className={`bsk-group-label ${sector}`}>{SECTOR_LABEL[sector]}</span>
+                    <div className="filters" role="group" aria-label={`Mã nhóm ${SECTOR_LABEL[sector]}`}>
+                      {group.map((p) => (
+                        <SymbolChip
+                          key={p}
+                          symbol={p}
+                          ticker={tickerOf(p)}
+                          selected={rotationSel.includes(p)}
+                          onToggle={() => togglePair(p)}
+                        />
+                      ))}
+                    </div>
+                  </div>
+                );
+              })}
             </div>
-            <label className="flex items-center gap-1.5 text-xs text-[var(--text-secondary)]">
-              <span>σ*%</span>
-              <input
-                type="number"
-                min={5}
-                max={50}
-                step={1}
-                value={targetVolDraft}
-                onChange={(e) => setTargetVolDraft(e.target.value)}
-                onBlur={() => commitTargetVol(targetVolDraft)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') commitTargetVol(targetVolDraft);
-                }}
-                className="input w-20 font-mono"
-              />
-            </label>
-            <label className="flex items-center gap-1.5 text-xs text-[var(--text-secondary)]">
-              <span>λK</span>
-              <input
-                type="number"
-                min={0.05}
-                max={1.0}
-                step={0.05}
-                value={kellyDraft}
-                onChange={(e) => setKellyDraft(e.target.value)}
-                onBlur={() => commitKelly(kellyDraft)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') commitKelly(kellyDraft);
-                }}
-                className="input w-20 font-mono"
-              />
-            </label>
+            <span className="s m-0">
+              Đang kiểm thử {rotationSel.length} mã — xoay vòng 1D nắm tối đa top K = {rotConfig.topK} mã mỗi kỳ,
+              rebalance {rotConfig.rebalanceDays} ngày · min Δ {fracPct(rotConfig.minWeightDelta)}.
+            </span>
+            {basketChanged ? (
+              <span className="msg warn" role="status">
+                Rổ đã đổi sau lần chạy gần nhất — bấm “Chạy kiểm thử” để chạy lại.
+              </span>
+            ) : null}
           </div>
+
+          <div className="sim-param-grid">
+            <label className="sim-field">
+              <span className="sim-field-label">Số nến 1D</span>
+              <select className="input" value={bars1d} onChange={(e) => setBars1d(Number(e.target.value))}>
+                {DAILY_BAR_PRESETS.map((n) => (
+                  <option key={n} value={n}>
+                    {DAILY_BAR_LABELS[n] ?? `${n} nến`}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="sim-field">
+              <span className="sim-field-label">Vốn mô phỏng (USD)</span>
+              <input
+                id="bt-equity-input"
+                type="number"
+                min={1}
+                step="any"
+                list="bt-equity-presets"
+                value={btEquityDraft}
+                onChange={(e) => setBtEquityDraft(e.target.value)}
+                onBlur={() => commitBtEquity(btEquityDraft)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') commitBtEquity(btEquityDraft);
+                }}
+                className="input font-mono"
+                title="Nhập số vốn mô phỏng (USD) hoặc chọn nhanh trong danh sách rồi nhấn Enter"
+              />
+              <datalist id="bt-equity-presets">
+                {EQUITY_PRESETS.map((amt) => (
+                  <option key={amt} value={amt} label={fmtCompactUsd(amt)} />
+                ))}
+              </datalist>
+            </label>
+
+          </div>
+
+          {/* Cấu hình xoay vòng 1D (V4.2) — tóm tắt luôn hiện, ô số chỉ commit khi rời ô */}
+          <details className="adv-details">
+            <summary>
+              <span className="adv-title">Cấu hình xoay vòng 1D</span>
+              <span className="adv-hint">
+                rebalance {rotConfig.rebalanceDays} ngày · top K {rotConfig.topK} · buffer {rotConfig.bufferK} · Crypto
+                ≤{rotConfig.cryptoMaxSlots} slot · Tech ≤{rotConfig.techMaxSlots} slot · σ*{' '}
+                {fracPct(rotConfig.portfolioTargetVol)} · min Δ {fracPct(rotConfig.minWeightDelta)}
+              </span>
+            </summary>
+            <div className="adv-body">
+              <div className="sim-param-grid">
+                <label className="sim-field">
+                  <span className="sim-field-label">Chiến lược</span>
+                  <select
+                    className="input"
+                    value={rotConfig.strategyPreset}
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      if (isStrategyPreset(next)) setRotConfig((c) => ({ ...c, strategyPreset: next }));
+                    }}
+                  >
+                    {ROTATION_STRATEGIES.map((s) => (
+                      <option key={s} value={s}>
+                        {s === 'ROTATION_1D' ? 'Xoay vòng 1D (Rotation)' : 'Chỉ Crypto — Donchian 4H'}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <NumField
+                  label="Chu kỳ rebalance (ngày)"
+                  value={rotConfig.rebalanceDays}
+                  min={1}
+                  max={90}
+                  onCommit={(v) => setRotConfig((c) => ({ ...c, rebalanceDays: v }))}
+                />
+                <NumField
+                  label="Top K (số mã nắm giữ)"
+                  value={rotConfig.topK}
+                  min={1}
+                  max={10}
+                  onCommit={(v) => setRotConfig((c) => ({ ...c, topK: v }))}
+                />
+                <NumField
+                  label="Buffer K (vùng đệm)"
+                  value={rotConfig.bufferK}
+                  min={0}
+                  max={10}
+                  onCommit={(v) => setRotConfig((c) => ({ ...c, bufferK: v }))}
+                />
+                <NumField
+                  label="Trần slot Crypto"
+                  value={rotConfig.cryptoMaxSlots}
+                  min={0}
+                  max={10}
+                  onCommit={(v) => setRotConfig((c) => ({ ...c, cryptoMaxSlots: v }))}
+                />
+                <NumField
+                  label="Trần slot Tech"
+                  value={rotConfig.techMaxSlots}
+                  min={0}
+                  max={10}
+                  onCommit={(v) => setRotConfig((c) => ({ ...c, techMaxSlots: v }))}
+                />
+                <NumField
+                  label="σ* danh mục (%)"
+                  value={Math.round(rotConfig.portfolioTargetVol * 100)}
+                  min={5}
+                  max={100}
+                  onCommit={(v) => setRotConfig((c) => ({ ...c, portfolioTargetVol: v / 100 }))}
+                />
+                <NumField
+                  label="Vùng đệm tỷ trọng (%)"
+                  value={Math.round(rotConfig.minWeightDelta * 1000) / 10}
+                  min={0}
+                  max={50}
+                  step={1}
+                  onCommit={(v) => setRotConfig((c) => ({ ...c, minWeightDelta: v / 100 }))}
+                />
+              </div>
+              <span className="s">
+                V4.2 Adaptive: rebalance {rotConfig.rebalanceDays} ngày · top K {rotConfig.topK} · buffer {rotConfig.bufferK} ·
+                Crypto ≤{rotConfig.cryptoMaxSlots} slot · Tech ≤{rotConfig.techMaxSlots} slot · σ*{' '}
+                {fracPct(rotConfig.portfolioTargetVol)} · min Δ {fracPct(rotConfig.minWeightDelta)} (bỏ qua chỉnh tỷ
+                trọng ≤ vùng đệm; thoát về 0 luôn thực thi ngay).
+              </span>
+              <span className="s">
+                Cách phân bổ của preset: {rotConfig.allocationMode === 'rotation' ? 'xoay vòng (rotation)' : 'chia đều (equal_weight)'} ·
+                giới hạn API: rebalance 1–90 ngày, top K 1–10, buffer 0–10, trần slot 0–10, σ* 5–100%, vùng đệm 0–50%.
+              </span>
+            </div>
+          </details>
+          {rotConfig.strategyPreset === 'DONCHIAN_4H' ? (
+            <p className="msg warn" role="status">
+              <b>Chỉ Crypto — Donchian 4H</b>: breakout 30/15 + EMA 24/72 + ATR 3.5 (Crypto EW, nến 4H OKX).
+              Rổ chỉ được chứa mã Crypto; ngày chọn được quy đổi ×6 nến 4H.
+            </p>
+          ) : null}
         </div>
 
         {token === '' ? (
           <p className="msg warn">
-            Cần token — dán DASHBOARD_AUTH_TOKEN ở đầu trang rồi bấm “Áp dụng” để chạy POST /api/v4/backtest và Purged WFO. Bộ mô phỏng What-If bên dưới vẫn chạy offline.
+            Cần token — dán DASHBOARD_AUTH_TOKEN ở đầu trang rồi bấm “Áp dụng” để chạy POST /api/v4/backtest.
           </p>
         ) : null}
 
         {btError !== null ? (
           <div className="msg err flex items-center justify-between gap-2 flex-wrap">
-            <span>Không chạy được backtest V4: {describeFailure(btError)}</span>
+            <span>Không chạy được backtest: {describeFailure(btError)}</span>
             <Btn small onClick={() => setReloadTick((t) => t + 1)}>
               Thử lại
             </Btn>
@@ -474,95 +728,124 @@ export function V4SimulatorView({ token, onBack }: V4SimulatorViewProps): ReactN
         ) : null}
 
         {btLoading && btData === null ? (
-          <Skeleton rows={4} label="Đang chạy backtest V4 (/api/v4/backtest)…" />
+          <Skeleton rows={4} label="Đang chạy backtest (/api/v4/backtest)…" />
+        ) : null}
+
+        {presetsLoading ? (
+          <Skeleton rows={2} label="Đang tải rổ cài sẵn (/api/v4/portfolio/presets)…" />
         ) : null}
 
         {btInsufficientWarmup && btData !== null ? (
           <p className="msg warn">
-            Chưa đủ {warmupReq} nến 1H warm-up (hiện có {loadedBars} nến) — chiến lược V4 đứng ngoài chờ đủ mẫu P_vol(505).
+            Chưa đủ {warmupReq} ngày UTC đồng bộ warm-up (hiện có {loadedBars} ngày) — tăng “Số nến 1D” để xoay vòng có dữ liệu.
           </p>
         ) : null}
 
-        {btData?.notes && btData.notes.length > 0 ? <Notes label="Ghi chú từ API Backtest V4" items={btData.notes} /> : null}
+        {btData?.notes && btData.notes.length > 0 ? <Notes label="Ghi chú từ API Backtest" items={btData.notes} /> : null}
 
         {metrics !== null && btData !== null ? (
           <>
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 min-w-0">
-              <div className="metric">
-                <div className="metric-label">Final Equity (V4)</div>
-                <div className="metric-value">{fmtUsd(metrics.finalUsd)}</div>
-                <div className="metric-hint">Vốn gốc {fmtUsd(metrics.initialUsd)}</div>
-              </div>
-              <div className="metric">
-                <div className="metric-label">APR (V4)</div>
-                <div className={`metric-value ${signToneClass(metrics.aprPct)}`}>{fmtSignedPct(metrics.aprPct)}</div>
-                <div className="metric-hint">
+            <div className="sim-metrics">
+              {metricBox('Tài sản cuối kỳ', fmtUsd(metrics.finalUsd), '', <>Vốn gốc {fmtUsd(metrics.initialUsd)}</>)}
+              {metricBox(
+                'Lợi nhuận năm (APR)',
+                fmtSignedPct(metrics.aprPct),
+                signToneClass(metrics.aprPct),
+                <>
                   Tổng: {fmtSignedPct(metrics.totalReturnPct)} · B&amp;H {fmtSignedPct(metrics.buyHoldReturnPct)}
-                </div>
-              </div>
-              <div className="metric">
-                <div className="metric-label">Max Drawdown</div>
-                <div className={`metric-value ${cleanZero(metrics.maxDdPct) > 0 ? 'bad-text' : ''}`}>
-                  {cleanZero(metrics.maxDdPct) === 0 ? '0.00%' : fmtNum(metrics.maxDdPct, 2, '-', '%')}
-                </div>
-                <div className="metric-hint">Sụt giảm đỉnh-đáy tối đa</div>
-              </div>
-              <div className="metric">
-                <div className="metric-label">Calmar / Sharpe</div>
-                <div className={`metric-value ${signToneClass(metrics.calmar)}`}>
-                  {fmtNum(metrics.calmar, 2)} / {fmtNum(metrics.sharpe, 2)}
-                </div>
-                <div className="metric-hint">Hiệu suất điều chỉnh rủi ro</div>
-              </div>
-              <div className="metric">
-                <div className="metric-label">Profit Factor</div>
-                <div className="metric-value">{fmtNum(metrics.profitFactor, 2)}</div>
-                <div className="metric-hint">Gross Profit / Gross Loss</div>
-              </div>
-              <div className="metric">
-                <div className="metric-label">Win Rate / Lệnh</div>
-                <div className="metric-value">{fmtNum(metrics.winRatePct, 1, '', '%')}</div>
-                <div className="metric-hint">{metrics.tradesCount} lệnh đóng</div>
-              </div>
-              <div className="metric">
-                <div className="metric-label">Avg Hold (Giờ)</div>
-                <div className="metric-value">{fmtNum(metrics.avgHoldHours, 1, '', 'h')}</div>
-                <div className="metric-hint">Thời gian nắm giữ trung bình</div>
-              </div>
-              <div className="metric">
-                <div className="metric-label">Phí &amp; Trượt giá</div>
-                <div className="metric-value">{fmtUsd(metrics.feesPaidUsd)}</div>
-                <div className="metric-hint">Mô hình fill thực tế V4</div>
-              </div>
+                </>
+              )}
+              {metricBox(
+                'Mức sụt giảm tối đa',
+                cleanZero(metrics.maxDdPct) === 0 ? '0.00%' : fmtNum(metrics.maxDdPct, 2, '-', '%'),
+                cleanZero(metrics.maxDdPct) > 0 ? 'bad-text' : '',
+                'Sụt giảm đỉnh-đáy tối đa'
+              )}
+              {metricBox(
+                'Hiệu suất rủi ro',
+                `${fmtNum(metrics.calmar, 2)} / ${fmtNum(metrics.sharpe, 2)}`,
+                signToneClass(metrics.calmar),
+                'Hiệu suất điều chỉnh rủi ro'
+              )}
+              {metricBox('Kỳ rebalance', fmtNum(metrics.rebalanceCount, 0), '', `${metrics.tradesCount} chân lệnh`)}
+              {metricBox(
+                'Trần slot nhóm',
+                `C ≤${fmtNum(btData.config?.cryptoMaxSlots, 0)} · T ≤${fmtNum(btData.config?.techMaxSlots, 0)}`,
+                '',
+                `top K ${fmtNum(btData.config?.topK, 0)} · buffer ${fmtNum(btData.config?.bufferK, 0)} · API đã áp dụng`
+              )}
+              {metricBox(
+                'Đích biến động danh mục',
+                btData.config?.portfolioTargetVol === undefined
+                  ? '—'
+                  : fracPct(btData.config.portfolioTargetVol),
+                '',
+                `σ* (vol-target) · rebalance ${fmtNum(btData.config?.rebalanceDays, 0)} ngày${
+                  btData.config?.minWeightDelta === undefined
+                    ? ''
+                    : ` · min Δ ${fracPct(btData.config.minWeightDelta)}`
+                }`
+              )}
+              {metricBox(
+                'Phí & Trượt giá',
+                fmtUsd(metrics.feesPaidUsd),
+                '',
+                `${fmtNum(btData.config?.costBpsPerSide, 0)} bps/lượt`
+              )}
             </div>
 
+            {/* Lợi nhuận theo từng năm — payload xoay vòng 1D có `yearlyReturns` (spec §4.2). */}
+            {btData.yearlyReturns !== undefined && btData.yearlyReturns.length > 0 ? (
+              <div className="flex flex-col gap-2 min-w-0">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <h4 className="sim-h4 m-0">Lợi nhuận theo từng năm (UTC)</h4>
+                  <span className="s">Do API /api/v4/backtest trả về (yearlyReturns)</span>
+                </div>
+                <div className="bsk-years" role="list" aria-label="Lợi nhuận theo từng năm">
+                  {btData.yearlyReturns.map((y) => (
+                    <span key={y.year} className="bsk-year" role="listitem">
+                      <b>{y.year}</b>
+                      <span className={signToneClass(y.returnPct)}>{fmtSignedPct(y.returnPct)}</span>
+                    </span>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+
             <div className="pt-1 min-w-0">
-              <BacktestEquityChart points={btData.equityCurve} pair={pair} showDrawdown />
+              <BacktestEquityChart
+                points={btData.equityCurve}
+                pair={btData.pair}
+                label={btData.strategyPreset === 'DONCHIAN_4H' ? 'Donchian 4H' : 'Xoay vòng 1D'}
+                buyHoldLabel="Rổ Mua & giữ"
+                pointLabel={btData.timeframe ?? '1D'}
+                showDrawdown
+              />
             </div>
 
             {/* Regime Attribution Table */}
             {btData.regimeAttribution.length > 0 ? (
               <div className="flex flex-col gap-2 min-w-0">
                 <div className="flex items-center justify-between gap-2 flex-wrap">
-                  <h4 className="lbl m-0">PHÂN BỔ LỢI NHUẬN THEO REGIME (REGIME ATTRIBUTION)</h4>
-                  <span className="s">4 trạng thái Bayesian V4</span>
+                  <h4 className="sim-h4 m-0">Phân bổ lợi nhuận theo trạng thái thị trường</h4>
+                  <span className="s">4 trạng thái thị trường</span>
                 </div>
                 <div className="vscroll">
                   <table>
                     <thead>
                       <tr>
-                        <th>Regime</th>
+                        <th>Trạng thái</th>
                         <th className="n">Số lệnh</th>
-                        <th className="n">Win Rate</th>
-                        <th className="n">Avg Return</th>
-                        <th className="n">Net PnL (USD)</th>
+                        <th className="n">Tỷ lệ thắng</th>
+                        <th className="n">Lợi nhuận TB</th>
+                        <th className="n">Lãi ròng (USD)</th>
                       </tr>
                     </thead>
                     <tbody>
                       {btData.regimeAttribution.map((ra) => (
                         <tr key={ra.regime}>
                           <td>
-                            <Pill tone={regimePillTone(ra.regime)}>{ra.regime}</Pill>
+                            <Pill tone={regimePillTone(ra.regime)}>{regimeShort(ra.regime)}</Pill>
                           </td>
                           <td className="n">{ra.trades}</td>
                           <td className="n">{fmtNum(ra.winRatePct, 1, '', '%')}</td>
@@ -576,80 +859,60 @@ export function V4SimulatorView({ token, onBack }: V4SimulatorViewProps): ReactN
               </div>
             ) : null}
 
-            {/* Trade Log */}
+            {/* Nhật ký rebalance xoay vòng 1D */}
             <div className="flex flex-col gap-2 min-w-0">
               <div className="flex items-center justify-between gap-2 flex-wrap">
-                <h4 className="lbl m-0">NHẬT KÝ LỆNH BACKTEST V4 ({btData.trades.length})</h4>
-                <span className="s">Khung 1H · Mô phỏng slippage/impact/penetration V4</span>
+                <h4 className="sim-h4 m-0">Nhật ký rebalance xoay vòng 1D ({rotationLegs.length} chân)</h4>
+                <span className="s">
+                  {fmtNum(metrics.rebalanceCount, 0)} kỳ rebalance · hiện {Math.min(MAX_LEGS_SHOWN, rotationLegs.length)} chân gần nhất
+                </span>
               </div>
-              {btData.trades.length === 0 ? (
+              {rotationLegs.length === 0 ? (
                 <div className="empty">
-                  <p className="empty-title">Không có lệnh nào được khớp trong cửa sổ này</p>
+                  <p className="empty-title">Không có chân rebalance nào trong cửa sổ này</p>
                   <p className="s m-0">
                     {btInsufficientWarmup
-                      ? `Số nến nạp (${loadedBars}) nhỏ hơn ngưỡng warm-up ${warmupReq} nến 1H.`
-                      : 'Chiến lược V4 giữ Cash Shield hoặc chưa đạt ngưỡng min edge.'}
+                      ? `Số ngày nạp (${loadedBars}) nhỏ hơn ngưỡng warm-up ${warmupReq} ngày.`
+                      : 'Không mã nào vượt Cash Shield (close > EMA50) và ngưỡng RS — danh mục giữ tiền mặt.'}
                   </p>
                 </div>
               ) : (
-                <div className="vscroll" style={{ maxHeight: '320px' }}>
-                  <table>
+                <div className="vscroll sim-trade-scroll" style={{ maxHeight: '320px' }}>
+                  <table className="sim-trade-table">
                     <thead>
                       <tr>
-                        <th>Vào (UTC)</th>
-                        <th>Thoát (UTC)</th>
-                        <th>Regime</th>
-                        <th className="n">Giá vào</th>
-                        <th className="n">Giá thoát</th>
-                        <th className="n">Notional</th>
-                        <th className="n">Phí + Gas</th>
-                        <th className="n">Net PnL</th>
-                        <th>Lý do thoát</th>
+                        <th title="Ngày UTC">Ngày</th>
+                        <th>Mã</th>
+                        <th>Chiều</th>
+                        <th className="n">Danh nghĩa</th>
+                        <th className="n">Δ tỷ trọng</th>
+                        <th className="n">Phí + trượt giá</th>
+                        <th>Lý do</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {btData.trades.map((tr) => {
-                        const entryTimeMs = Number.isFinite(tr.entryTime)
-                          ? tr.entryTime > 1e12
-                            ? tr.entryTime
-                            : tr.entryTime * 1000
-                          : null;
-                        const exitTimeMs = Number.isFinite(tr.exitTime)
-                          ? tr.exitTime > 1e12
-                            ? tr.exitTime
-                            : tr.exitTime * 1000
-                          : null;
-                        const pnlCls =
-                          !Number.isFinite(tr.netPnlUsd) || tr.netPnlUsd === 0
-                            ? 'pnl-flat'
-                            : tr.netPnlUsd > 0
-                              ? 'pnl-positive'
-                              : 'pnl-negative';
-                        const feeGas = (tr.feeUsd ?? 0) + (tr.gasUsd ?? 0);
-                        return (
-                          <tr key={`${tr.entryTime}-${tr.exitTime}-${tr.entryPx}`}>
-                            <td className="mono">{utc(entryTimeMs, '—').text}</td>
-                            <td className="mono">{utc(exitTimeMs, '—').text}</td>
-                            <td>{tr.regime ? <Pill tone={regimePillTone(tr.regime)}>{tr.regime}</Pill> : '—'}</td>
-                            <td className="n">{fmtUsd(tr.entryPx)}</td>
-                            <td className="n">{fmtUsd(tr.exitPx)}</td>
-                            <td className="n">{fmtUsd(tr.notionalUsd)}</td>
-                            <td className="n">{fmtUsd(feeGas, 3)}</td>
-                            <td className={`n ${pnlCls}`}>
-                              {fmtSignedUsd(tr.netPnlUsd)} ({fmtSignedPct(tr.pnlPct)})
+                      {rotationLegs
+                        .slice(-MAX_LEGS_SHOWN)
+                        .reverse()
+                        .map((leg, i) => (
+                          <tr key={`${leg.entryTime}-${leg.symbol}-${leg.side}-${i}`}>
+                            <td className="mono">{dayText(leg.entryTime)}</td>
+                            <td className="mono">
+                              {tickerOf(leg.symbol)} <span className="src">{leg.symbol}</span>
                             </td>
                             <td>
-                              <span
-                                className={`side ${
-                                  Number.isFinite(tr.netPnlUsd) && tr.netPnlUsd >= 0 ? 'side-buy' : 'side-exit'
-                                }`}
-                              >
-                                {tr.reason}
+                              <span className={`side ${leg.side.toUpperCase() === 'BUY' ? 'side-buy' : 'side-exit'}`}>{leg.side}</span>
+                            </td>
+                            <td className="n">{fmtUsd(leg.notionalUsd)}</td>
+                            <td className={`n ${signToneClass(leg.weightDelta)}`}>{fmtSignedPct(leg.weightDelta * 100)}</td>
+                            <td className="n">{fmtUsd(leg.costUsd ?? leg.feeUsd, 3)}</td>
+                            <td>
+                              <span className="side" title={leg.reason}>
+                                {rotationReasonLabel(leg.reason)}
                               </span>
                             </td>
                           </tr>
-                        );
-                      })}
+                        ))}
                     </tbody>
                   </table>
                 </div>
@@ -658,227 +921,6 @@ export function V4SimulatorView({ token, onBack }: V4SimulatorViewProps): ReactN
           </>
         ) : null}
       </section>
-
-      {/* Rolling Purged WFO & DSR Scorecard */}
-      <section className="card flex flex-col gap-3 min-w-0" aria-label="Rolling Purged Walk-Forward Optimization">
-        <div className="flex items-center justify-between gap-2 flex-wrap min-w-0">
-          <div className="flex items-center gap-2 flex-wrap">
-            <h3 className="lbl m-0">ROLLING PURGED WFO &amp; DSR SCORECARD</h3>
-            <Pill tone={wfoJob?.status === 'COMPLETED' ? 'ok' : wfoJob?.status === 'FAILED' ? 'bad' : wfoJob?.status === 'RUNNING' ? 'warn' : 'default'}>
-              {wfoJob ? `${wfoJob.status} · ${wfoJob.progressPct}%` : 'IS=2160h · Purge=48h · OOS=720h'}
-            </Pill>
-          </div>
-          <Btn
-            kind="primary"
-            small
-            disabled={token === '' || wfoStarting || wfoJob?.status === 'RUNNING'}
-            onClick={() => void handleStartWfo()}
-            title="Chạy Rolling Purged WFO tối đa 2 threads (N6000 safe)"
-          >
-            {wfoStarting ? 'Đang khởi chạy…' : wfoJob?.status === 'RUNNING' ? `Đang chạy (${wfoJob.progressPct}%)…` : 'Chạy Purged WFO'}
-          </Btn>
-        </div>
-
-        {wfoConflictMsg !== null ? <p className="msg warn">{wfoConflictMsg}</p> : null}
-        {wfoError !== null ? <p className="msg err">Lỗi WFO: {describeFailure(wfoError)}</p> : null}
-
-        {wfoJob && wfoJob.status === 'RUNNING' ? (
-          <div className="flex flex-col gap-1">
-            <div className="flex items-center justify-between text-xs text-[var(--text-secondary)]">
-              <span>Đang chạy WFO job {wfoJob.jobId} (IS=2160h / Purge=48h / OOS=720h)</span>
-              <span className="font-mono tabular-nums text-[var(--text-primary)]">
-                {wfoJob.progressPct}% · {(wfoJob.elapsedMs / 1000).toFixed(1)}s
-              </span>
-            </div>
-            <div className="w-full h-2 rounded-full bg-[var(--bg-elevated)] overflow-hidden">
-              <div className="h-full rounded-full bg-[var(--accent)]" style={{ width: `${Math.min(100, Math.max(0, wfoJob.progressPct))}%` }} />
-            </div>
-          </div>
-        ) : null}
-
-        {wfoJob?.status === 'FAILED' && wfoJob.error ? (
-          <p className="msg err">WFO thất bại: {wfoJob.error}</p>
-        ) : null}
-
-        {wfoRes ? (
-          <>
-            {/* 4 DSR Acceptance Gates */}
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 min-w-0">
-              <div className="metric">
-                <div className="flex items-center justify-between gap-1.5 flex-wrap">
-                  <span className="metric-label">DSR (OOS Daily)</span>
-                  <Pill tone={wfoRes.dsr >= 0.95 ? 'ok' : 'bad'}>{wfoRes.dsr >= 0.95 ? 'PASS ≥0.95' : 'FAIL'}</Pill>
-                </div>
-                <div className="metric-value">{wfoRes.dsr.toFixed(3)}</div>
-                <div className="metric-hint">Deflated Sharpe Ratio</div>
-              </div>
-
-              <div className="metric">
-                <div className="flex items-center justify-between gap-1.5 flex-wrap">
-                  <span className="metric-label">OOS / IS Sharpe</span>
-                  <Pill tone={wfoRes.oosIsSharpe >= 0.6 ? 'ok' : 'bad'}>{wfoRes.oosIsSharpe >= 0.6 ? 'PASS ≥0.60' : 'FAIL'}</Pill>
-                </div>
-                <div className="metric-value">{wfoRes.oosIsSharpe.toFixed(2)}</div>
-                <div className="metric-hint">Độ bền ngoài mẫu</div>
-              </div>
-
-              <div className="metric">
-                <div className="flex items-center justify-between gap-1.5 flex-wrap">
-                  <span className="metric-label">Folds Có Lãi</span>
-                  <Pill tone={wfoRes.profitableFoldsPct >= 70 ? 'ok' : 'bad'}>{wfoRes.profitableFoldsPct >= 70 ? 'PASS ≥70%' : 'FAIL'}</Pill>
-                </div>
-                <div className="metric-value">{wfoRes.profitableFoldsPct.toFixed(1)}%</div>
-                <div className="metric-hint">Tổng {wfoRes.totalFolds} folds</div>
-              </div>
-
-              <div className="metric">
-                <div className="flex items-center justify-between gap-1.5 flex-wrap">
-                  <span className="metric-label">Max Fold DD</span>
-                  <Pill tone={wfoRes.maxFoldDdPct <= 8.0 ? 'ok' : 'bad'}>{wfoRes.maxFoldDdPct <= 8.0 ? 'PASS ≤8%' : 'FAIL'}</Pill>
-                </div>
-                <div className="metric-value">{wfoRes.maxFoldDdPct.toFixed(2)}%</div>
-                <div className="metric-hint">Giới hạn DD từng fold ≤ 8%</div>
-              </div>
-            </div>
-
-            {wfoRes.folds.length > 0 ? (
-              <div className="vscroll" style={{ maxHeight: '280px' }}>
-                <table>
-                  <thead>
-                    <tr>
-                      <th>Fold</th>
-                      <th className="n">IS Sharpe</th>
-                      <th className="n">OOS Sharpe</th>
-                      <th className="n">OOS Return</th>
-                      <th className="n">OOS MaxDD</th>
-                      <th className="n">Lệnh</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {wfoRes.folds.map((f) => (
-                      <tr key={f.foldIndex}>
-                        <td className="mono">#{f.foldIndex}</td>
-                        <td className="n">{fmtNum(f.isSharpe, 2)}</td>
-                        <td className={`n ${signToneClass(f.oosSharpe)}`}>{fmtNum(f.oosSharpe, 2)}</td>
-                        <td className={`n ${signToneClass(f.oosReturnPct)}`}>{fmtSignedPct(f.oosReturnPct)}</td>
-                        <td className={`n ${f.oosMaxDdPct > 8 ? 'bad-text' : ''}`}>{f.oosMaxDdPct.toFixed(2)}%</td>
-                        <td className="n">{f.tradesCount}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            ) : null}
-          </>
-        ) : wfoJob === null ? (
-          <p className="s m-0">
-            Bấm “Chạy Purged WFO” để kiểm định 36 Sobol/LHS trials trên cấu trúc IS=2160h / Purge=48h / OOS=720h (tối đa 2 threads).
-          </p>
-        ) : null}
-      </section>
-
-      {/* What-If 1H Single-Bar Simulator (V4) */}
-      <details className="card min-w-0">
-        <summary className="cursor-pointer font-semibold text-xs text-[var(--color-text-secondary)] select-none">
-          Công cụ kiểm thử từng nến 1H V4 (What-If Nâng cao)
-        </summary>
-        <div className="flex flex-col gap-2 min-w-0 mt-3">
-          <p className="s m-0">Chạy trực tiếp trên trình duyệt theo logic `v4_strategy.rs` — không chạm ví hay gửi lệnh thật.</p>
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 min-w-0">
-            <section className="card flex flex-col gap-3 min-w-0">
-              <h4 className="lbl m-0">THAM SỐ MÔ PHỎNG NẾN 1H (V4)</h4>
-              <div className="grid grid-cols-2 gap-3 text-xs">
-                <label className="flex flex-col gap-1">
-                  <span className="text-[var(--color-text-secondary)]">Vốn khả dụng (USD)</span>
-                  <input className="input" type="number" value={equity} onChange={(e) => setEquity(Number(e.target.value) || 0)} />
-                </label>
-                <label className="flex flex-col gap-1">
-                  <span className="text-[var(--color-text-secondary)]">Trạng thái vị thế</span>
-                  <select className="input" value={inPosition ? '1' : '0'} onChange={(e) => setInPosition(e.target.value === '1')}>
-                    <option value="0">Đang cầm USDT (Chờ mua)</option>
-                    <option value="1">Đang giữ vị thế (Quản trị thoát)</option>
-                  </select>
-                </label>
-                <label className="flex flex-col gap-1">
-                  <span className="text-[var(--color-text-secondary)]">Giá mở (Open)</span>
-                  <input className="input" type="number" value={openPx} onChange={(e) => setOpenPx(Number(e.target.value) || 0)} />
-                </label>
-                <label className="flex flex-col gap-1">
-                  <span className="text-[var(--color-text-secondary)]">Giá đóng (Close)</span>
-                  <input className="input" type="number" value={closePx} onChange={(e) => setClosePx(Number(e.target.value) || 0)} />
-                </label>
-                <label className="flex flex-col gap-1">
-                  <span className="text-[var(--color-text-secondary)]">Đáy nến (Low)</span>
-                  <input className="input" type="number" value={lowPx} onChange={(e) => setLowPx(Number(e.target.value) || 0)} />
-                </label>
-                <label className="flex flex-col gap-1">
-                  <span className="text-[var(--color-text-secondary)]">Đỉnh nến (High)</span>
-                  <input className="input" type="number" value={highPx} onChange={(e) => setHighPx(Number(e.target.value) || 0)} />
-                </label>
-                <label className="flex flex-col gap-1">
-                  <span className="text-[var(--color-text-secondary)]">EMA 168 (7d)</span>
-                  <input className="input" type="number" value={ema168} onChange={(e) => setEma168(Number(e.target.value) || 0)} />
-                </label>
-                <label className="flex flex-col gap-1">
-                  <span className="text-[var(--color-text-secondary)]">EMA 480 (20d)</span>
-                  <input className="input" type="number" value={ema480} onChange={(e) => setEma480(Number(e.target.value) || 0)} />
-                </label>
-                <label className="flex flex-col gap-1">
-                  <span className="text-[var(--color-text-secondary)]">CHOP 24 (≥52 MR)</span>
-                  <input className="input" type="number" step="0.5" value={chop24} onChange={(e) => setChop24(Number(e.target.value) || 0)} />
-                </label>
-                <label className="flex flex-col gap-1">
-                  <span className="text-[var(--color-text-secondary)]">P_vol(505) (0..1)</span>
-                  <input className="input" type="number" step="0.02" min={0} max={1} value={pVol505} onChange={(e) => setPVol505(Math.min(1, Math.max(0, Number(e.target.value) || 0)))} />
-                </label>
-                <label className="flex flex-col gap-1">
-                  <span className="text-[var(--color-text-secondary)]">Gas ước tính (USD)</span>
-                  <input className="input" type="number" step="0.001" value={estGasUsd} onChange={(e) => setEstGasUsd(Number(e.target.value) || 0)} />
-                </label>
-                {inPosition ? (
-                  <>
-                    <label className="flex flex-col gap-1">
-                      <span className="text-[var(--color-text-secondary)]">Giá vào (Entry)</span>
-                      <input className="input" type="number" value={entryPx} onChange={(e) => setEntryPx(Number(e.target.value) || 0)} />
-                    </label>
-                    <label className="flex flex-col gap-1">
-                      <span className="text-[var(--color-text-secondary)]">Đỉnh sóng (Peak)</span>
-                      <input className="input" type="number" value={peakPx} onChange={(e) => setPeakPx(Number(e.target.value) || 0)} />
-                    </label>
-                  </>
-                ) : null}
-              </div>
-            </section>
-
-            <section className="card flex flex-col gap-3 min-w-0">
-              <div className="flex items-center justify-between">
-                <h4 className="lbl m-0">KẾT QUẢ QUYẾT ĐỊNH V4</h4>
-                <Pill tone={whatIfTone}>{whatIfDecision}</Pill>
-              </div>
-              <div className="decision-intent mono">{whatIfDecision}</div>
-              <p className="decision-reason">{whatIfReason}</p>
-              <div className="grid grid-cols-2 gap-2 text-xs">
-                <div className="p-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)]">
-                  <div className="text-[var(--text-muted)]">Cỡ lệnh V4 (Vol×Kelly)</div>
-                  <div className="mono font-semibold text-sm">{simSizePct}% (${((equity * simSizePct) / 100).toFixed(2)})</div>
-                </div>
-                <div className="p-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)]">
-                  <div className="text-[var(--text-muted)]">Hard SL thích nghi</div>
-                  <div className="mono font-semibold text-sm">-{adaptiveSlBps} bps (${hardSlPx.toFixed(2)})</div>
-                </div>
-                <div className="p-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)]">
-                  <div className="text-[var(--text-muted)]">Chandelier Stop</div>
-                  <div className="mono font-semibold text-sm">{chandelierPx !== null ? `$${chandelierPx.toFixed(2)}` : '— (ngoài vị thế)'}</div>
-                </div>
-                <div className="p-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)]">
-                  <div className="text-[var(--text-muted)]">Biên độ nến 1H</div>
-                  <div className="mono font-semibold text-sm">{rangePct.toFixed(2)}%</div>
-                </div>
-              </div>
-            </section>
-          </div>
-        </div>
-      </details>
     </div>
   );
 }

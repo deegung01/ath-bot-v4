@@ -68,7 +68,7 @@ export function StatusSection({ poll, nowMs }: { readonly poll: Poll<DashboardSt
   return (
     <Section
       id="status"
-      title="Trạng thái vận hành — chỉ báo §166 + host"
+      title="Trạng thái vận hành"
       poll={poll}
       what="khối trạng thái (/api/status)"
       subtitle={
@@ -98,7 +98,7 @@ export function StatusSection({ poll, nowMs }: { readonly poll: Poll<DashboardSt
             />
             <Row k="QUOTE_AGE (cổng STALE_QUOTE)" v={duration(s.quoteAgeMs, 'chưa có quote trong tiến trình này (KHÔNG gán 0)')} />
             <Row
-              k="DEGRADED (§114)"
+              k="DEGRADED"
               v={word(s.degraded, 'DEGRADED — 1 nguồn hoặc lệch quá trần', 'ok — 2 nguồn trong trần', 'chưa kết luận được (thiếu nguồn)')}
             />
             <Row k="BROADCASTS (đã CỐ ghi ra chain)" v={int(s.broadcasts, 'chưa có báo cáo lượt chạy', ' chu kỳ')} hint="§134: ở PAPER con số này phải = 0" />

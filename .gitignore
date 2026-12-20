@@ -48,3 +48,11 @@ temp_e2e_sandbox/
 *~
 tests/e2e/.v4_tmp_*/
 tests/e2e/screenshots/
+
+# Phase 0 hardening (keep secrets, local tooling and screenshots out of git)
+.zcode/
+screenshots/
+release/*.zip
+*.db
+*.db-wal
+*.db-shm

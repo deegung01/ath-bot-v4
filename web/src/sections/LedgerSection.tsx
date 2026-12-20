@@ -70,7 +70,7 @@ export function LedgerSection({
   return (
     <Section
       id="ledger"
-      title="§4 Sổ lệnh kiểu MetaMask (SQLite chỉ-đọc)"
+      title="Sổ lệnh (SQLite chỉ-đọc)"
       subtitle="mới nhất trên cùng · ảo hoá (chỉ render hàng trong khung nhìn) · trạng thái lấy từ dấu vết đã ghi, chain là nguồn sự thật §130"
       poll={poll}
       what="sổ lệnh (/api/ledger)"
@@ -103,7 +103,7 @@ export function LedgerSection({
               <thead>
                 <tr>
                   <th>thời gian (UTC)</th>
-                  <th>loại · mã §108</th>
+                  <th>loại · mã</th>
                   <th className="n">lượng vào</th>
                   <th className="n">lượng ra</th>
                   <th className="n">giá khớp</th>

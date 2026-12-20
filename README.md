@@ -1,6 +1,6 @@
 # ATH Bot V5
 
-Lightweight, local-first quantitative trading engine & desktop app for **Solana** (Jupiter v6), engineered to run smoothly on low-power hardware (**Intel N6000 / 4GB RAM / 120GB SSD**).
+Lightweight, local-first quantitative trading engine & desktop app for **Arbitrum One** and **Solana** (Jupiter v6) — default `config/.env.example` runs Arbitrum One, PAPER, ETH-USDT — engineered to run smoothly on low-power hardware (**Intel N6000 / 4GB RAM / 120GB SSD**).
 
 > **Safety First**: Defaults to `MODE=PAPER` (simulation with live market prices, zero real funds at risk). Loopback-only API (`127.0.0.1:8787`) with constant-time Bearer token auth and native SOL gas protection (`>= 0.01 SOL`).
 

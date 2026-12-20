@@ -1,27 +1,24 @@
 /**
- * StatusPanel — CỘT TRÁI của lưới 260|1fr|340 theo MẪU MỚI (`build/p9/mock_moi/tongquan.html`):
- * nhãn `Trạng thái` + 5 thẻ nhỏ MODE · GAS · RISK · EQUITY (sổ ảo) · TIER — mỗi thẻ `.lbl` + số 22px
- * mono + dòng `.s` (lý do/nguồn). Thiếu số ⇒ `—` + LÝ DO (KHÔNG bao giờ `0`).
- *
- * Các chỉ báo phụ của panel cũ (LOCAL, tuổi quote/feed, giá ETH, broadcasts, egress, đĩa…) KHÔNG mất:
- * chúng nằm nguyên ở khối `#status` (chi tiết đầy đủ, `StatusSection.tsx`). Cờ trạng thái nguồn
- * (API/feed/alert/tx) hiện ở HÀNG PILL của thẻ quyết định (`DecisionCard`).
+ * StatusPanel — cột phụ trong Tổng quan (Pro): nhóm gọn các chỉ số vận hành
+ * (chế độ, tài sản, bậc vốn, cầu dao, dừng khẩn cấp, phí mạng, rủi ro, kết nối RPC).
+ * Thiếu số ⇒ `—` + LÝ DO (KHÔNG bao giờ `0`).
  */
 
 import { useState, type ReactNode } from 'react';
 
-import { str, usd, value, word, type Value } from '../format';
+import { usd, value, type Value } from '../format';
+import { regimeShort } from '../labels';
 import type { Poll } from '../poll';
 import type { AlertsPayload, DashboardStatus, HealthPayload, MarketPayload, V3SignalPayload, V4PortfolioPayload, V4SignalPayload } from '../types';
 import { Btn } from './ui';
 import { Skeleton } from './Skeleton';
 
 function modeValue(mode: string | null | undefined): Value {
-  if (mode === null || mode === undefined || mode === '') return value('—', 'none', 'chưa đọc được MODE từ /api/status');
+  if (mode === null || mode === undefined || mode === '') return value('—', 'none', 'chưa đọc được chế độ chạy');
   const m = mode.toUpperCase();
-  if (m === 'LIVE') return value(m, 'warn', null, 'tiền THẬT đang được dùng (nhãn cẩn trọng)');
-  if (m === 'PAPER') return value(m, 'none', null, 'sổ ảo, không phát giao dịch');
-  return value(m, 'none', null, 'chạy khô / không phát giao dịch');
+  if (m === 'LIVE') return value('Tiền thật', 'warn', null, 'tiền thật đang được dùng (nhãn cẩn trọng)');
+  if (m === 'PAPER') return value('Thử nghiệm', 'none', null, 'sổ ảo, không phát giao dịch');
+  return value('Chạy thử', 'none', null, 'chạy khô / không phát giao dịch');
 }
 
 export interface StatusPanelProps {
@@ -59,82 +56,85 @@ export function StatusPanel({ status, health, market, v4Signal, v4Portfolio, v3S
   const v3Armor = v3Signal?.data?.armor ?? null;
   const v3Meta = v3Signal?.data ?? null;
 
-  const gas = isSolana
-    ? word(s?.gasReady ?? null, 'SOL_READY', 'SOL_STARVED', 'chưa tính được số dư SOL hoặc priority fee')
-    : s?.gasReady !== null && s?.gasReady !== undefined
-      ? word(s.gasReady, 'GAS_READY', 'GAS_STARVED', 'chưa tính được gas')
-      : v4?.estGasUsd !== null && v4?.estGasUsd !== undefined && v4?.maxGasUsd !== null && v4?.maxGasUsd !== undefined
-        ? value(
-            v4.estGasUsd <= v4.maxGasUsd ? `OK ($${v4.estGasUsd.toFixed(3)})` : 'Chặn Gas',
-            v4.estGasUsd <= v4.maxGasUsd ? 'good' : 'bad',
-            null,
-            `Trần gas L2 $${v4.maxGasUsd}`
-          )
-        : v3Armor
-          ? value(
-              v3Armor.gasGuardOk ? `OK ($${v3Armor.estGasUsd.toFixed(3)})` : 'Chặn Gas',
-              v3Armor.gasGuardOk ? 'good' : 'bad',
-              null,
-              `Trần gas L2 $${v3Armor.maxGasUsd}`
-            )
-          : word(null, 'GAS_READY', 'GAS_STARVED', 'chưa tính được gas/micro-mode (thiếu ví hoặc giá ETH)');
-
   const gasHint = isSolana
-    ? (s?.gasReason ?? (s?.solReserve !== null && s?.solReserve !== undefined ? `Dự trữ SOL: ${s.solReserve.toFixed(4)} SOL` : s?.gasReserveUsd !== null && s?.gasReserveUsd !== undefined ? `Dự trữ gas/phí: ${usd(s.gasReserveUsd, '', 2).text}` : '5,000 Lamports base + CU priority fee'))
-    : (s?.gasReason ?? (s?.gasReserveUsd === null || s?.gasReserveUsd === undefined ? null : `Dự trữ gas: ${usd(s.gasReserveUsd, '', 2).text}`));
+    ? (s?.gasReason ?? (s?.solReserve !== null && s?.solReserve !== undefined ? `Dự trữ SOL: ${s.solReserve.toFixed(4)} SOL` : s?.gasReserveUsd !== null && s?.gasReserveUsd !== undefined ? `Dự trữ phí: ${usd(s.gasReserveUsd, '', 2).text}` : null))
+    : (s?.gasReason ?? (s?.gasReserveUsd === null || s?.gasReserveUsd === undefined ? null : `Dự trữ phí: ${usd(s.gasReserveUsd, '', 2).text}`));
 
-  const equity = usd(pf?.equityUsd ?? s?.equityUsd ?? null, 'chưa có báo cáo lượt chạy (paper-summary.json)', 2);
+  const gasReady = s?.gasReady ?? null;
+  const gas: Value =
+    gasReady === true
+      ? value('Đủ phí', 'good', null, gasHint ?? undefined)
+      : gasReady === false
+        ? value('Thiếu phí', 'bad', gasHint ?? 'chưa đủ phí mạng', gasHint ?? undefined)
+        : v4?.estGasUsd !== null && v4?.estGasUsd !== undefined && v4?.maxGasUsd !== null && v4?.maxGasUsd !== undefined
+          ? value(
+              v4.estGasUsd <= v4.maxGasUsd ? `Đủ phí ($${v4.estGasUsd.toFixed(3)})` : `Phí mạng cao ($${v4.estGasUsd.toFixed(3)})`,
+              v4.estGasUsd <= v4.maxGasUsd ? 'good' : 'bad',
+              null,
+              `Trần phí mạng $${v4.maxGasUsd}`
+            )
+          : v3Armor
+            ? value(
+                v3Armor.gasGuardOk ? `Đủ phí ($${v3Armor.estGasUsd.toFixed(3)})` : `Phí mạng cao ($${v3Armor.estGasUsd.toFixed(3)})`,
+                v3Armor.gasGuardOk ? 'good' : 'bad',
+                null,
+                `Trần phí mạng $${v3Armor.maxGasUsd}`
+              )
+            : value('—', 'none', 'chưa tính được phí mạng');
+
+  const equity = usd(pf?.equityUsd ?? s?.equityUsd ?? null, 'chưa có báo cáo lượt chạy', 2);
   const rawRisk = s?.riskState && s.riskState !== 'UNKNOWN' ? s.riskState : null;
   const risk = rawRisk
-    ? str(rawRisk, '')
+    ? value(rawRisk, 'none', null)
     : v4
       ? value(
           v4.regime === 'BEAR_SHIELD' || v4.regime === 'VOL_EXPANSION'
-            ? `Khiên tiền mặt (${v4.regime})`
-            : `${v4.regime} · Dwell ${v4.dwellBars}b`,
+            ? 'Phòng thủ — giữ tiền mặt'
+            : `${regimeShort(v4.regime)} · ${v4.dwellBars} nến`,
           v4.regime === 'TREND_UP' ? 'good' : v4.regime === 'BEAR_SHIELD' ? 'bad' : 'warn',
           null,
-          'Trạng thái bảo vệ vốn V4'
+          'Trạng thái bảo vệ vốn'
         )
       : v3Armor
         ? value(
             v3Armor.bearImpulseBlocked
-              ? 'Khiên tiền mặt (Bear)'
+              ? 'Phòng thủ — giữ tiền mặt'
               : v3Armor.macroCashShieldUp
-                ? 'Uptrend · Sẵn sàng'
-                : 'Khiên tiền mặt (USDT)',
+                ? 'Xu hướng tăng · Sẵn sàng'
+                : 'Phòng thủ — giữ tiền mặt',
             v3Armor.macroCashShieldUp && !v3Armor.bearImpulseBlocked ? 'good' : 'warn',
             null,
             'Trạng thái bảo vệ vốn'
           )
-        : str(null, 'chưa có nguồn cho RISK_STATE');
+        : value('—', 'none', 'chưa có trạng thái rủi ro');
 
   const tier = s?.tier
-    ? str(s.tier, '')
+    ? value(s.tier, 'none')
     : v4?.sizing.finalSizePct !== null && v4?.sizing.finalSizePct !== undefined
       ? value(
-          `V4 · ${v4.sizing.finalSizePct.toFixed(1)}% (σ* ${v4.sizing.targetVolPct}%)`,
+          `Tự động · ${v4.sizing.finalSizePct.toFixed(1)}%`,
           'none',
           null,
-          'Quy mô vị thế V4'
+          `Rủi ro mục tiêu ${v4.sizing.targetVolPct}%`
         )
       : v3Meta?.capitalTier
         ? value(
             `${v3Meta.capitalTier}${v3Meta.effectiveOrderSizePct !== undefined ? ` · ${v3Meta.effectiveOrderSizePct.toFixed(0)}%` : ''}`,
             'none',
             null,
-            'Bậc vốn tự thích nghi'
+            'Bậc vốn tự thích ứng'
           )
-        : str(null, 'chưa đọc được ví read-only');
+        : value('—', 'none', 'chưa đọc được thông tin ví');
+
   const mode = modeValue(pf?.mode ?? s?.mode);
   const rawCb = s?.circuitBreaker && s.circuitBreaker !== 'UNKNOWN' ? s.circuitBreaker : null;
   const cbText =
     rawCb ??
     (v4?.sizing.ddHeatMult !== null && v4?.sizing.ddHeatMult !== undefined
-      ? `Heat ×${v4.sizing.ddHeatMult.toFixed(2)}`
+      ? `Hệ số ×${v4.sizing.ddHeatMult.toFixed(2)}`
       : v3Armor
         ? v3Armor.circuitBreakerOk
-          ? `Sẵn sàng (${v3Armor.consecSl}/${v3Armor.maxConsecSl} SL)`
+          ? `Sẵn sàng (${v3Armor.consecSl}/${v3Armor.maxConsecSl} lần cắt lỗ)`
           : `Khoá ${v3Armor.lockedRemainingH}h`
         : '—');
 
@@ -159,11 +159,23 @@ export function StatusPanel({ status, health, market, v4Signal, v4Portfolio, v3S
       : activeRpcLabel?.startsWith('fallback')
         ? rpc?.fallbackLatencyMs
         : null);
+  const rpcLabelText =
+    activeRpcLabel === null || activeRpcLabel === ''
+      ? '—'
+      : activeRpcLabel === 'primary'
+        ? 'Chính'
+        : activeRpcLabel === 'fallback_1'
+          ? 'Dự phòng 1'
+          : activeRpcLabel === 'fallback_2'
+            ? 'Dự phòng 2'
+            : activeRpcLabel === 'offline'
+              ? 'Mất kết nối'
+              : 'Đang dùng';
   const rpcValue: Value =
     activeRpcLabel === null || activeRpcLabel === ''
       ? value('—', 'none', rpc?.note ?? 'chưa đọc được trạng thái RPC')
       : value(
-          `${activeRpcLabel}${activeRpcLat !== null && activeRpcLat !== undefined && Number.isFinite(activeRpcLat) ? ` · ${Math.round(activeRpcLat)} ms` : ''}`,
+          `${rpcLabelText}${activeRpcLat !== null && activeRpcLat !== undefined && Number.isFinite(activeRpcLat) ? ` · ${Math.round(activeRpcLat)} ms` : ''}`,
           activeRpcLabel === 'offline' ? 'bad' : activeRpcLabel === 'primary' ? 'good' : 'warn',
           null,
           rpc?.note ?? undefined
@@ -173,14 +185,14 @@ export function StatusPanel({ status, health, market, v4Signal, v4Portfolio, v3S
     v.tone === 'bad' ? 'bad-text' : v.tone === 'warn' ? 'warn-text' : v.tone === 'good' ? 'ok-text' : '';
 
   return (
-    <section className="card flex flex-col gap-3" aria-label="Tài khoản và rủi ro">
+    <section className="pro-subsection" aria-label="Tài khoản và rủi ro">
       <div className="flex items-center justify-between gap-2 min-w-0">
         <h2 className="lbl m-0">Tài khoản &amp; rủi ro</h2>
         <Btn
           small
           onClick={onRefresh}
           disabled={status.loading || health.loading}
-          title={status.loading ? 'đang đọc lại /api/status…' : 'Đọc lại /api/status + /health ngay bây giờ'}
+          title={status.loading ? 'đang đọc lại trạng thái…' : 'Đọc lại trạng thái ngay bây giờ'}
           ariaLabel="Đọc lại trạng thái ngay bây giờ"
         >
           {status.loading ? 'Đang đọc…' : 'Đọc lại'}
@@ -188,57 +200,57 @@ export function StatusPanel({ status, health, market, v4Signal, v4Portfolio, v3S
       </div>
 
       {s === null && status.loading ? (
-        <Skeleton rows={4} label="đang tải trạng thái (/api/status)…" />
+        <Skeleton rows={4} label="đang tải trạng thái…" />
       ) : (
         <div className="kv-list">
           <div className="kv-row" title={mode.title ?? mode.reason ?? undefined}>
-            <span className="kv-k">Mode</span>
+            <span className="kv-k">Chế độ</span>
             <span className={`kv-v ${toneCls(mode)}`}>{mode.text}</span>
           </div>
           <div className="kv-row" title={equity.reason ?? undefined}>
-            <span className="kv-k">Equity (Paper)</span>
+            <span className="kv-k">Tài sản (thử nghiệm)</span>
             <span className={`kv-v ${toneCls(equity)}`}>{equity.text}</span>
           </div>
           <div className="kv-row" title={tier.reason ?? undefined}>
-            <span className="kv-k">Tier</span>
+            <span className="kv-k">Bậc vốn</span>
             <span className="kv-v">{tier.text}</span>
           </div>
           <div className="kv-row">
-            <span className="kv-k">Circuit Breaker</span>
+            <span className="kv-k">Cầu dao an toàn</span>
             <span className="kv-v">{cbText}</span>
           </div>
           <div
             className="kv-row"
             title={
               s?.halted === true
-                ? 'Kill Switch đang kích hoạt (halted = true từ /api/status)'
+                ? 'Dừng khẩn cấp đang bật'
                 : s?.halted === false
-                  ? 'Kill Switch đang tắt (halted = false)'
-                  : 'chưa đọc được trạng thái Kill Switch từ /api/status'
+                  ? 'Dừng khẩn cấp đang tắt'
+                  : 'chưa đọc được trạng thái dừng khẩn cấp'
             }
           >
-            <span className="kv-k">Kill Switch</span>
+            <span className="kv-k">Dừng khẩn cấp</span>
             <span className={`kv-v ${s?.halted === true ? 'bad-text' : s?.halted === false ? 'ok-text' : ''}`}>
-              {s?.halted === true ? 'HALTED · DỪNG KHẨN CẤP' : s?.halted === false ? 'Sẵn sàng' : '—'}
+              {s?.halted === true ? 'Đang dừng khẩn cấp' : s?.halted === false ? 'Sẵn sàng' : '—'}
             </span>
           </div>
           <div className="kv-row" title={gasHint ?? gas.reason ?? undefined}>
-            <span className="kv-k">Gas</span>
+            <span className="kv-k">Phí mạng</span>
             <span className={`kv-v ${toneCls(gas)}`}>{gas.text}</span>
           </div>
           <div className="kv-row" title={risk.reason ?? undefined}>
-            <span className="kv-k">Risk</span>
+            <span className="kv-k">Rủi ro</span>
             <span className={`kv-v ${toneCls(risk)}`}>{risk.text}</span>
           </div>
           <div className="kv-row" title={rpcValue.title ?? rpcValue.reason ?? undefined}>
-            <span className="kv-k">RPC</span>
+            <span className="kv-k">Kết nối RPC</span>
             <span className={`kv-v ${toneCls(rpcValue)}`}>{rpcValue.text}</span>
           </div>
         </div>
       )}
 
       <details className="details-disclosure">
-        <summary>Ví, Health &amp; Chẩn đoán</summary>
+        <summary>Ví, kết nối &amp; chẩn đoán</summary>
         <div className="details-disclosure-body">
           {rawWallet ? (
             <div className="flex items-center justify-between gap-2">
@@ -256,13 +268,13 @@ export function StatusPanel({ status, health, market, v4Signal, v4Portfolio, v3S
             </div>
           ) : null}
           {s?.deployableUsd !== null && s?.deployableUsd !== undefined ? (
-            <p className="s m-0">Vốn triển khai: {usd(s.deployableUsd, '', 2).text} · Routing: {s.routing}</p>
+            <p className="s m-0">Vốn triển khai: {usd(s.deployableUsd, '', 2).text} · Luồng lệnh: {s.routing}</p>
           ) : null}
           <p className="s m-0 flex items-center gap-1.5 flex-wrap">
             <span className={`w-1.5 h-1.5 rounded-full ${h?.ok ? 'bg-[var(--color-trading-green)]' : 'bg-[var(--color-warning-amber)]'}`} />
-            <span>{h === null ? 'Health: đang kết nối…' : `Health OK · Uptime ${(h.uptimeMs / 1000).toFixed(1)}s`}</span>
+            <span>{h === null ? 'Đang kiểm tra kết nối…' : `Kết nối ổn định · ${(h.uptimeMs / 1000).toFixed(1)}s`}</span>
           </p>
-          <a className="text-xs" href="#status">Chi tiết chẩn đoán hệ thống (L1–L9) →</a>
+          <a className="text-[13px]" href="#status">Xem chẩn đoán hệ thống chi tiết →</a>
         </div>
       </details>
     </section>

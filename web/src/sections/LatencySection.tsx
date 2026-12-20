@@ -47,7 +47,7 @@ export function LatencySection({
   return (
     <Section
       id="latency"
-      title="§1 Độ trễ (một mẫu) · tuổi quote"
+      title="Độ trễ & tuổi báo giá"
       poll={market}
       what="khối độ trễ (/api/market → latency)"
       right={<Btn onClick={market.refresh} title="Đọc lại /api/market ngay bây giờ">Đọc lại</Btn>}

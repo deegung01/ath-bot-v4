@@ -20,7 +20,7 @@ export function VolumeSection({ market }: { readonly market: Poll<MarketPayload>
   return (
     <Section
       id="volume"
-      title="§6 Khối lượng 24h của cặp"
+      title="Khối lượng 24h"
       subtitle="từ OKX + Kraken, nến ĐÃ ĐÓNG (cộng volume của các nến 1H đã đóng trong cửa sổ 24 h)"
       poll={market}
       what="khối KL24h (/api/market → volume24h)"
@@ -34,7 +34,7 @@ export function VolumeSection({ market }: { readonly market: Poll<MarketPayload>
             v={num(v.bars, { digits: 0, suffix: ` nến ${v.timeframe} trong ${v.windowHours} h`, reason: 'API không trả số nến đã dùng' })}
           />
           <Row k="nguồn nến (API khai)" v={v.sources.length === 0 ? value('—', 'none', 'không nguồn nào trả nến') : value(v.sources.join(' + '))} />
-          <Row k="cờ degraded (§114)" v={word(v.degraded, 'DEGRADED — chỉ 1 nguồn hoặc lệch quá trần', 'ok — 2 nguồn trong trần', 'chưa kết luận được (chưa có nến)')} />
+          <Row k="cờ degraded" v={word(v.degraded, 'DEGRADED — chỉ 1 nguồn hoặc lệch quá trần', 'ok — 2 nguồn trong trần', 'chưa kết luận được (chưa có nến)')} />
           <Row k="cửa sổ — từ (UTC)" v={utc(v.fromMs, 'không có nến đầu ⇒ chưa có mốc bắt đầu cửa sổ')} />
           <Row k="cửa sổ — đến (UTC)" v={utc(v.toMs, 'không có nến cuối ⇒ chưa có mốc kết thúc cửa sổ')} />
           <Row k="số lệnh 24h (bảng txs)" v={int(v.orders24h, 'chưa đọc được SQLite (bảng txs) ⇒ không biết số lệnh 24h', ' lệnh')} />

@@ -156,6 +156,7 @@ export const TradingViewWrapper = memo(function TradingViewWrapper({
 
   return (
     <div className="flex flex-col gap-3 min-w-0">
+      {compact ? null : (
       <div className="flex items-center gap-2 flex-wrap min-w-0">
         <StatusBadge
           state={
@@ -214,6 +215,7 @@ export const TradingViewWrapper = memo(function TradingViewWrapper({
           </Btn>
         </span>
       </div>
+      )}
 
       {!compact ? (
         <p className={`small m-0 flex items-center gap-1.5 ${showTv ? 'ok-text' : 'text-[var(--text-secondary)]'}`}>
@@ -225,31 +227,11 @@ export const TradingViewWrapper = memo(function TradingViewWrapper({
       <div className={compact ? 'chart-canvas-wrap' : undefined}>
         {TV_EXTERNAL_ENABLED ? <div className="tv-host" style={{ height: `${height}px` }} ref={setHost} hidden={!showTv} /> : null}
         <div hidden={showTv}>
-          <InternalChart candles={c} pair={pair} v4Signal={v4Signal} v3Signal={v3Signal} tf={tf} />
+          <InternalChart candles={c} pair={pair} v4Signal={v4Signal} v3Signal={v3Signal} tf={tf} compact={compact} />
         </div>
       </div>
 
-      {compact ? (
-        <details className="details-disclosure">
-          <summary>
-            Thông số nến &amp; nguồn ({c?.count ?? 0} nến · {resolvedSymbol})
-          </summary>
-          <div className="details-disclosure-body">
-            <p className={`small m-0 flex items-center gap-1.5 ${showTv ? 'ok-text' : 'text-[var(--text-secondary)]'}`}>
-              <span className={`w-1.5 h-1.5 rounded-full ${showTv ? 'bg-[var(--color-trading-green)]' : 'bg-[var(--accent)]'}`} />
-              <span>{modeText}</span>
-            </p>
-            {metadataGrid}
-            {c !== null && c.count === 0 ? (
-              <p className="msg warn">/api/candles trả count = 0 ⇒ biểu đồ nội bộ để trống.</p>
-            ) : null}
-            <p className="small m-0">
-              {offline ? `Lightweight Charts từ /vendor (0 CDN) · ${TV_FALLBACK_NOTE}. ` : ''}
-              Xin {CANDLE_BARS} nến mỗi lần đọc.
-            </p>
-          </div>
-        </details>
-      ) : (
+      {!compact ? (
         <>
           {metadataGrid}
           {c !== null && c.count === 0 ? (
@@ -260,7 +242,7 @@ export const TradingViewWrapper = memo(function TradingViewWrapper({
             dashboard xin {CANDLE_BARS} nến mỗi lần đọc cho {resolvedSymbol}; nút “Đọc lại” gọi /api/candles của API nội bộ.
           </p>
         </>
-      )}
+      ) : null}
     </div>
   );
 });

@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from 'react';
 
 import { isSupportedPair, type SupportedTradingPair } from '../components/MarketScannerBar';
+import { PAIR_CATALOG, pairsForNetwork } from '../pairMeta';
 import { TradingViewWrapper } from '../components/TradingViewWrapper';
 import type { Poll } from '../poll';
 import type {
@@ -23,30 +24,17 @@ export interface OverviewV5Props {
   readonly scanner: Poll<MarketScannerPayload>;
   readonly chartPair: SupportedTradingPair;
   readonly activePair: string;
+  readonly strategyVersion?: string | null;
   readonly tf: string;
   readonly nowMs: number;
   readonly onSelectPair: (pair: SupportedTradingPair) => void;
   readonly onTfChange: (tf: string) => void;
+  readonly onSetTradingPair?: (pair: SupportedTradingPair) => Promise<void>;
 }
 
-const DEFAULT_PAIRS: readonly SupportedTradingPair[] = [
-  'CBBTC-USDT',
-  'NVDAX-USDT',
-  'SPCX-USDT',
-  'ANT-USDT'
-];
-
-const PAIR_META: Record<string, { name: string; color: string }> = {
-  'CBBTC-USDT': { name: 'Bitcoin · Solana', color: '#3b82f6' },
-  'NVDAX-USDT': { name: 'NVIDIA Token', color: '#10b981' },
-  'SPCX-USDT': { name: 'SpaceX Token', color: '#8b5cf6' },
-  'ANT-USDT': { name: 'Anthropic Token', color: '#f59e0b' },
-  'SOL-USDT': { name: 'Solana', color: '#14b8a6' },
-  'ETH-USDT': { name: 'Ethereum', color: '#6366f1' },
-  'BTC-USDT': { name: 'Bitcoin', color: '#f59e0b' },
-  'ARB-USDT': { name: 'Arbitrum', color: '#38bdf8' },
-  'LINK-USDT': { name: 'Chainlink', color: '#3b82f6' }
-};
+const PAIR_META: Record<string, { name: string; color: string }> = Object.fromEntries(
+  PAIR_CATALOG.map((m) => [m.pair, { name: m.name, color: m.color }])
+);
 
 function fmtUsd(v: number | null | undefined, digits = 2): string {
   if (typeof v !== 'number' || !Number.isFinite(v)) return '—';
@@ -73,11 +61,29 @@ export function OverviewV5({
   scanner,
   chartPair,
   activePair,
+  strategyVersion = null,
   tf,
   onSelectPair,
-  onTfChange
+  onTfChange,
+  onSetTradingPair
 }: OverviewV5Props): ReactNode {
   const [rightTab, setRightTab] = useState<'positions' | 'history'>('positions');
+  const [pairBusy, setPairBusy] = useState<SupportedTradingPair | null>(null);
+  const [pairMsg, setPairMsg] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const handleSetPair = async (pair: SupportedTradingPair): Promise<void> => {
+    if (onSetTradingPair === undefined || pairBusy !== null) return;
+    setPairBusy(pair);
+    setPairMsg(null);
+    try {
+      await onSetTradingPair(pair);
+      setPairMsg({ ok: true, text: `Đã chuyển bot sang giao dịch ${pair.replace('-', ' / ')}` });
+    } catch (e) {
+      setPairMsg({ ok: false, text: `Không đổi được cặp: ${e instanceof Error ? e.message : String(e)}` });
+    } finally {
+      setPairBusy(null);
+    }
+  };
 
   const port = v4Portfolio.data;
   const totalEquity = port?.equityUsd ?? status.data?.equityUsd ?? null;
@@ -96,231 +102,230 @@ export function OverviewV5({
       : 100;
 
   const scannerPairs = scanner.data?.pairs ?? [];
+  const network = String(port?.network ?? status.data?.network ?? '').toLowerCase();
+  const fallbackPairs: readonly SupportedTradingPair[] = pairsForNetwork(network)
+    .map((m) => m.pair)
+    .filter((p): p is SupportedTradingPair => isSupportedPair(p));
+  const scannerWatchlist = scannerPairs
+    .map((p) => p.pair)
+    .filter((p): p is SupportedTradingPair => isSupportedPair(p));
+  const activePairSupported: SupportedTradingPair | null = isSupportedPair(activePair) ? activePair : null;
+  const watchlistBase: SupportedTradingPair[] =
+    scannerWatchlist.length > 0 ? scannerWatchlist : [...fallbackPairs];
   const watchlistPairs: SupportedTradingPair[] =
-    scannerPairs.length > 0
-      ? scannerPairs
-          .map((p) => p.pair)
-          .filter((p): p is SupportedTradingPair => isSupportedPair(p))
-          .slice(0, 4)
-      : [...DEFAULT_PAIRS];
+    activePairSupported !== null && !watchlistBase.includes(activePairSupported)
+      ? [activePairSupported, ...watchlistBase]
+      : watchlistBase;
 
   const selectedPort = (port?.pairs ?? []).find((p) => p.pair === chartPair);
   const recentTrades = (ledger.data?.rows ?? []).slice(0, 8);
   const signalAction = v4Signal.data?.action ?? 'HOLD';
   const modeLabel = (status.data?.mode ?? 'PAPER').toUpperCase() === 'LIVE' ? 'Tiền thật' : 'Thử nghiệm';
+  const signalLabel =
+    signalAction === 'BUY' ? 'Vào lệnh mua' : signalAction === 'EXIT' ? 'Thoát bảo vệ' : 'Đang theo dõi';
+  const signalTone = signalAction === 'BUY' ? ' is-up' : signalAction === 'EXIT' ? ' is-down' : '';
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 18, minWidth: 0 }}>
-      {/* 1. MINIMAL TOP SUMMARY BAR */}
-      <section
-        style={{
-          background: '#0f131c',
-          border: '1px solid rgba(255,255,255,0.07)',
-          borderRadius: 14,
-          padding: '20px 24px',
-          display: 'flex',
-          flexDirection: 'column',
-          gap: 16
-        }}
-      >
-        <div
-          style={{
-            display: 'grid',
-            gridTemplateColumns: 'repeat(4, minmax(0, 1fr))',
-            gap: 16,
-            alignItems: 'end'
-          }}
-        >
-          <div>
-            <div style={{ fontSize: 12, color: '#8490a6', marginBottom: 4 }}>Tổng tài sản</div>
-            <div
-              className="tabular-nums"
-              style={{ fontSize: 30, fontWeight: 700, letterSpacing: '-0.03em', color: '#f3f6fb', lineHeight: 1.1 }}
-            >
-              {fmtUsd(totalEquity)}
-            </div>
+    <div className="ov-page">
+      {/* 1. Tổng tài sản — một khối phẳng, đường kẻ mảnh thay vì 4 hộp */}
+      <section className="card ov-assets" aria-label="Tổng tài sản">
+        <div className="ov-assets-grid">
+          <div className="ov-asset-main">
+            <div className="ov-label">Tổng tài sản</div>
+            <div className="ov-equity tabular-nums">{fmtUsd(totalEquity)}</div>
           </div>
 
-          <div>
-            <div style={{ fontSize: 12, color: '#8490a6', marginBottom: 4 }}>Lãi / Lỗ ròng</div>
+          <div className="ov-asset-cell">
+            <div className="ov-label">Lãi / Lỗ ròng</div>
             <div
-              className="tabular-nums"
-              style={{
-                fontSize: 18,
-                fontWeight: 700,
-                color: totalPnlUsd === null ? '#8490a6' : pnlPos ? '#10b981' : '#ef4444'
-              }}
+              className={`ov-value tabular-nums${
+                totalPnlUsd === null ? '' : pnlPos ? ' is-up' : ' is-down'
+              }`}
             >
               {totalPnlUsd === null ? '—' : `${pnlPos ? '+' : ''}${fmtUsd(totalPnlUsd)}`}
               {totalPnlPct !== null ? (
-                <span style={{ fontSize: 12.5, fontWeight: 600, marginLeft: 6 }}>({fmtPct(totalPnlPct)})</span>
+                <span className="ov-value-sub">({fmtPct(totalPnlPct)})</span>
               ) : null}
             </div>
           </div>
 
-          <div>
-            <div style={{ fontSize: 12, color: '#8490a6', marginBottom: 4 }}>Đang phân bổ / Tiền mặt</div>
-            <div className="tabular-nums" style={{ fontSize: 16, fontWeight: 600, color: '#e2e8f0' }}>
-              {fmtUsd(deployedUsd)} <span style={{ color: '#5f6b80', fontWeight: 400 }}>/ {fmtUsd(cashUsd)}</span>
+          <div className="ov-asset-cell">
+            <div className="ov-label">Đang phân bổ / Tiền mặt</div>
+            <div className="ov-value tabular-nums">
+              {fmtUsd(deployedUsd)}
+              <span className="ov-value-sub">/ {fmtUsd(cashUsd)}</span>
             </div>
           </div>
 
-          <div style={{ textAlign: 'right' }}>
-            <div style={{ fontSize: 12, color: '#8490a6', marginBottom: 4 }}>Mức sụt giảm (Drawdown)</div>
+          <div className="ov-asset-cell">
+            <div className="ov-label">Mức sụt giảm · {modeLabel}</div>
             <div
-              className="tabular-nums"
-              style={{
-                fontSize: 16,
-                fontWeight: 700,
-                color: (drawdownPct ?? 0) > 8 ? '#f59e0b' : '#10b981'
-              }}
+              className={`ov-value tabular-nums${
+                (drawdownPct ?? 0) > 8 ? ' is-warn' : ' is-up'
+              }`}
             >
               {drawdownPct === null ? '0.00%' : `${drawdownPct.toFixed(2)}%`}
-              <span style={{ fontSize: 11.5, color: '#8490a6', fontWeight: 500, marginLeft: 6 }}>· {modeLabel}</span>
             </div>
           </div>
         </div>
 
-        {/* Clean Allocation Bar */}
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
-          <div style={{ height: 6, borderRadius: 999, overflow: 'hidden', display: 'flex', gap: 2, background: '#19202e' }}>
+        <div className="ov-alloc">
+          <div className="ov-alloc-bar" aria-hidden="true">
             {activePositions.map((p) => {
               const pct = Math.max(0, Math.min(100, ((p.sizeUsd ?? 0) / denom) * 100));
-              const color = PAIR_META[p.pair]?.color ?? '#3b82f6';
-              return <div key={p.pair} style={{ width: `${pct}%`, background: color }} />;
+              return (
+                <div
+                  key={p.pair}
+                  className="ov-alloc-seg"
+                  style={{ width: `${pct}%`, background: PAIR_META[p.pair]?.color ?? 'var(--accent)' }}
+                />
+              );
             })}
-            <div style={{ width: `${cashPct}%`, background: '#334155' }} />
+            <div className="ov-alloc-seg" style={{ width: `${cashPct}%`, background: 'var(--border-strong)' }} />
           </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 16, flexWrap: 'wrap', fontSize: 11.5, color: '#8490a6' }}>
+          <div className="ov-alloc-legend">
             {activePositions.map((p) => {
               const pct = (((p.sizeUsd ?? 0) / denom) * 100).toFixed(1);
-              const color = PAIR_META[p.pair]?.color ?? '#3b82f6';
               return (
-                <span key={p.pair} className="tabular-nums" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                  <span style={{ width: 7, height: 7, borderRadius: 2, background: color }} />
+                <span key={p.pair} className="ov-legend-item tabular-nums">
+                  <span
+                    className="ov-legend-swatch"
+                    style={{ background: PAIR_META[p.pair]?.color ?? 'var(--accent)' }}
+                  />
                   {p.pair.split('-')[0]} {pct}% ({fmtUsd(p.sizeUsd)})
                 </span>
               );
             })}
-            <span className="tabular-nums" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-              <span style={{ width: 7, height: 7, borderRadius: 2, background: '#334155' }} />
+            <span className="ov-legend-item tabular-nums">
+              <span className="ov-legend-swatch" style={{ background: 'var(--border-strong)' }} />
               Tiền mặt {cashPct.toFixed(1)}% ({fmtUsd(cashUsd)})
             </span>
           </div>
         </div>
       </section>
 
-      {/* 2. 4-PAIR WATCHLIST — CLEAN EQUAL GRID */}
-      <section style={{ display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: 12 }}>
-        {watchlistPairs.map((pair) => {
-          const scanItem = scannerPairs.find((s) => s.pair === pair);
-          const portItem = (port?.pairs ?? []).find((p) => p.pair === pair);
-          const isHolding = (portItem?.sizeUsd ?? 0) > 0.01;
-          const isSelected = chartPair === pair;
-          const sym = pair.split('-')[0];
-          const price = scanItem?.priceUsd ?? portItem?.markPrice ?? null;
-          const upnlPct = portItem?.unrealizedPnlPct ?? null;
-
-          return (
-            <button
-              key={pair}
-              type="button"
-              onClick={() => onSelectPair(pair)}
-              style={{
-                background: isSelected ? '#151c2b' : '#0f131c',
-                border: isSelected ? '1px solid #3b82f6' : '1px solid rgba(255,255,255,0.07)',
-                borderRadius: 12,
-                padding: '14px 16px',
-                textAlign: 'left',
-                cursor: 'pointer',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 8,
-                transition: 'border-color 0.15s ease'
-              }}
+      {/* 2. Cặp giao dịch — danh sách dòng phẳng, bấm xem biểu đồ, nút đặt cặp bot */}
+      <section className="card ov-pairs" aria-label="Cặp giao dịch">
+        <div className="ov-pairs-head">
+          <div>
+            <h2 className="ov-title">Cặp giao dịch</h2>
+            <p className="ov-desc">
+              Bot đang giao dịch <strong>{activePair.replace('-', ' / ')}</strong> · Bấm một dòng để xem biểu đồ.
+            </p>
+          </div>
+          {pairMsg !== null ? (
+            <span
+              className={`ov-msg${pairMsg.ok ? ' is-up' : ' is-down'}`}
+              role="status"
+              aria-live="polite"
             >
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <div>
-                  <div style={{ fontSize: 14, fontWeight: 700, color: '#f3f6fb' }}>{sym}</div>
-                  <div style={{ fontSize: 11, color: '#78849b' }}>{PAIR_META[pair]?.name ?? pair}</div>
-                </div>
-                <span
-                  style={{
-                    fontSize: 11,
-                    fontWeight: 600,
-                    padding: '2px 8px',
-                    borderRadius: 999,
-                    background: isHolding ? 'rgba(16,185,129,0.14)' : 'rgba(255,255,255,0.05)',
-                    color: isHolding ? '#10b981' : '#8490a6'
-                  }}
-                >
-                  {isHolding ? 'Đang giữ' : 'Đang chờ'}
-                </span>
-              </div>
+              {pairMsg.text}
+            </span>
+          ) : null}
+        </div>
 
-              <div className="tabular-nums" style={{ fontSize: 18, fontWeight: 700, color: '#f3f6fb' }}>
-                {fmtPrice(price)}
-              </div>
+        <div className="ov-pair-list">
+          {watchlistPairs.map((pair) => {
+            const scanItem = scannerPairs.find((s) => s.pair === pair);
+            const portItem = (port?.pairs ?? []).find((p) => p.pair === pair);
+            const isHolding = (portItem?.sizeUsd ?? 0) > 0.01;
+            const isSelected = chartPair === pair;
+            const isActiveTrade = activePair === pair;
+            const sym = pair.split('-')[0];
+            const price = scanItem?.priceUsd ?? portItem?.markPrice ?? null;
+            const change24h = scanItem?.change24hPct ?? null;
+            const changeTone =
+              change24h === null || Math.abs(change24h) < 0.005
+                ? ''
+                : change24h > 0
+                  ? ' is-up'
+                  : ' is-down';
 
+            return (
               <div
-                className="tabular-nums"
-                style={{
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  fontSize: 11.5,
-                  color: '#78849b',
-                  paddingTop: 8,
-                  borderTop: '1px solid rgba(255,255,255,0.05)'
+                key={pair}
+                data-pair={pair}
+                role="button"
+                tabIndex={0}
+                aria-pressed={isSelected}
+                title={`Xem biểu đồ ${pair.replace('-', ' / ')}`}
+                onClick={() => onSelectPair(pair)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    onSelectPair(pair);
+                  }
                 }}
+                className={`ov-pair-row${isSelected ? ' is-selected' : ''}`}
               >
-                <span>{activePair === pair ? 'Cặp chính' : `Khung ${tf}`}</span>
-                <span style={{ color: upnlPct === null ? '#78849b' : upnlPct >= 0 ? '#10b981' : '#ef4444', fontWeight: 600 }}>
-                  {isHolding && upnlPct !== null ? fmtPct(upnlPct) : '0% vốn'}
-                </span>
+                <div className="ov-pair-id">
+                  <span
+                    className="ov-pair-dot"
+                    style={{ background: PAIR_META[pair]?.color ?? 'var(--accent)' }}
+                  />
+                  <div className="ov-pair-names">
+                    <div className="ov-pair-ticker">
+                      {sym}
+                      <span className="ov-pair-quote">/USDT</span>
+                      {isHolding ? <span className="ov-held">Đang giữ</span> : null}
+                    </div>
+                    <div className="ov-pair-name">{PAIR_META[pair]?.name ?? pair}</div>
+                  </div>
+                </div>
+
+                <div className={`ov-pair-price tabular-nums${price === null && scanner.data === null ? ' is-muted' : ''}`}>
+                  {price === null && scanner.data === null ? 'Đang tải…' : fmtPrice(price)}
+                </div>
+
+                <div className={`ov-pair-change tabular-nums${changeTone}`}>
+                  {change24h === null ? '—' : `${change24h >= 0 ? '+' : ''}${change24h.toFixed(2)}%`}
+                  <span className="ov-pair-change-label">24h</span>
+                </div>
+
+                <div className="ov-pair-action" onClick={(e) => e.stopPropagation()}>
+                  {isActiveTrade ? (
+                    <span className="ov-pair-active">Đang giao dịch</span>
+                  ) : (
+                    <button
+                      type="button"
+                      className="ov-pair-btn"
+                      disabled={pairBusy !== null || onSetTradingPair === undefined}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void handleSetPair(pair);
+                      }}
+                      aria-label={`Đặt ${pair} làm cặp giao dịch`}
+                    >
+                      {pairBusy === pair ? 'Đang đặt…' : `Đặt ${sym}`}
+                    </button>
+                  )}
+                </div>
               </div>
-            </button>
-          );
-        })}
+            );
+          })}
+        </div>
       </section>
 
-      {/* 3. MAIN 2-COLUMN: CHART (62%) + CLEAN POSITIONS/HISTORY (38%) */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1.62fr) minmax(0, 1fr)', gap: 16, alignItems: 'start' }}>
-        {/* Left: Candlestick Chart + 4 Concrete Details */}
-        <section
-          style={{
-            background: '#0f131c',
-            border: '1px solid rgba(255,255,255,0.07)',
-            borderRadius: 14,
-            padding: '18px 20px',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 14,
-            minWidth: 0
-          }}
-        >
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
+      {/* 3. Biểu đồ + Vị thế/Lịch sử */}
+      <div className="ov-main">
+        <section className="card ov-chart" aria-label="Biểu đồ">
+          <div className="ov-section-head">
             <div>
-              <div style={{ fontSize: 15, fontWeight: 700, color: '#f3f6fb' }}>
-                {chartPair.replace('-', ' / ')} <span style={{ color: '#78849b', fontWeight: 500 }}>· {tf}</span>
-              </div>
-              <div style={{ fontSize: 12, color: '#78849b' }}>Biểu đồ nến thời gian thực · Chiến lược Trend-Rider 4H</div>
+              <h2 className="ov-title">
+                {chartPair.replace('-', ' / ')} <span className="ov-tf-label">· {tf}</span>
+              </h2>
+              <p className="ov-desc">
+                {`Biểu đồ nến thời gian thực${strategyVersion !== null && strategyVersion !== '' ? ` · Chiến lược ${strategyVersion}` : ''}`}
+              </p>
             </div>
-            <div style={{ display: 'inline-flex', gap: 4, background: '#090c12', padding: 3, borderRadius: 9, border: '1px solid rgba(255,255,255,0.06)' }}>
+            <div className="segmented" role="group" aria-label="Khung thời gian biểu đồ">
               {(['1H', '4H', '1D'] as const).map((item) => (
                 <button
                   key={item}
                   type="button"
+                  className={`segmented-btn${tf === item ? ' is-active' : ''}`}
+                  aria-pressed={tf === item}
                   onClick={() => onTfChange(item)}
-                  style={{
-                    padding: '4px 10px',
-                    borderRadius: 6,
-                    border: 0,
-                    cursor: 'pointer',
-                    fontSize: 12,
-                    fontWeight: 600,
-                    background: tf === item ? '#1b2334' : 'transparent',
-                    color: tf === item ? '#f3f6fb' : '#78849b'
-                  }}
                 >
                   {item}
                 </button>
@@ -338,79 +343,47 @@ export function OverviewV5({
             v4Signal={v4Signal.data}
           />
 
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: 10 }}>
-            <div style={{ background: '#0a0d14', border: '1px solid rgba(255,255,255,0.06)', borderRadius: 10, padding: '10px 12px' }}>
-              <div style={{ fontSize: 11, color: '#78849b' }}>Trạng thái tín hiệu</div>
-              <div style={{ fontSize: 13, fontWeight: 700, color: '#f3f6fb', marginTop: 3 }}>
-                {signalAction === 'BUY' ? 'Vào lệnh mua' : signalAction === 'EXIT' ? 'Thoát bảo vệ' : 'Đang theo dõi'}
-              </div>
+          <div className="ov-chart-stats">
+            <div className="ov-stat">
+              <div className="ov-stat-label">Trạng thái tín hiệu</div>
+              <div className={`ov-stat-value${signalTone}`}>{signalLabel}</div>
             </div>
-            <div style={{ background: '#0a0d14', border: '1px solid rgba(255,255,255,0.06)', borderRadius: 10, padding: '10px 12px' }}>
-              <div style={{ fontSize: 11, color: '#78849b' }}>Giá vào lệnh</div>
-              <div className="tabular-nums" style={{ fontSize: 13, fontWeight: 700, color: '#f3f6fb', marginTop: 3 }}>
-                {fmtPrice(selectedPort?.entryPrice)}
-              </div>
+            <div className="ov-stat">
+              <div className="ov-stat-label">Giá vào lệnh</div>
+              <div className="ov-stat-value tabular-nums">{fmtPrice(selectedPort?.entryPrice)}</div>
             </div>
-            <div style={{ background: '#0a0d14', border: '1px solid rgba(255,255,255,0.06)', borderRadius: 10, padding: '10px 12px' }}>
-              <div style={{ fontSize: 11, color: '#78849b' }}>Cắt lỗ bảo vệ</div>
-              <div className="tabular-nums" style={{ fontSize: 13, fontWeight: 700, color: '#ef4444', marginTop: 3 }}>
+            <div className="ov-stat">
+              <div className="ov-stat-label">Cắt lỗ bảo vệ</div>
+              <div className="ov-stat-value is-down tabular-nums">
                 {fmtPrice(selectedPort?.hardSlPrice ?? v4Signal.data?.levels?.hardSlPrice)}
               </div>
             </div>
-            <div style={{ background: '#0a0d14', border: '1px solid rgba(255,255,255,0.06)', borderRadius: 10, padding: '10px 12px' }}>
-              <div style={{ fontSize: 11, color: '#78849b' }}>Chốt lời đuổi (Trail)</div>
-              <div className="tabular-nums" style={{ fontSize: 13, fontWeight: 700, color: '#10b981', marginTop: 3 }}>
+            <div className="ov-stat">
+              <div className="ov-stat-label">Chốt lời đuổi (Trail)</div>
+              <div className="ov-stat-value is-up tabular-nums">
                 {fmtPrice(selectedPort?.chandelierStopPrice ?? v4Signal.data?.levels?.chandelierStopPrice)}
               </div>
             </div>
           </div>
         </section>
 
-        {/* Right: Clean Positions & Trade History Panel */}
-        <section
-          style={{
-            background: '#0f131c',
-            border: '1px solid rgba(255,255,255,0.07)',
-            borderRadius: 14,
-            padding: '18px 20px',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 14,
-            minWidth: 0
-          }}
-        >
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <div style={{ fontSize: 15, fontWeight: 700, color: '#f3f6fb' }}>Vị thế &amp; Lịch sử</div>
-            <div style={{ display: 'inline-flex', gap: 3, background: '#090c12', padding: 3, borderRadius: 9, border: '1px solid rgba(255,255,255,0.06)' }}>
+        <section className="card ov-side" aria-label="Vị thế và lịch sử">
+          <div className="ov-section-head">
+            <h2 className="ov-title">Vị thế &amp; Lịch sử</h2>
+            <div className="segmented" role="group" aria-label="Vị thế hoặc lịch sử">
               <button
                 type="button"
+                className={`segmented-btn${rightTab === 'positions' ? ' is-active' : ''}`}
+                aria-pressed={rightTab === 'positions'}
                 onClick={() => setRightTab('positions')}
-                style={{
-                  padding: '4px 10px',
-                  borderRadius: 6,
-                  border: 0,
-                  cursor: 'pointer',
-                  fontSize: 12,
-                  fontWeight: 600,
-                  background: rightTab === 'positions' ? '#1b2334' : 'transparent',
-                  color: rightTab === 'positions' ? '#f3f6fb' : '#78849b'
-                }}
               >
                 Đang giữ ({activePositions.length})
               </button>
               <button
                 type="button"
+                className={`segmented-btn${rightTab === 'history' ? ' is-active' : ''}`}
+                aria-pressed={rightTab === 'history'}
                 onClick={() => setRightTab('history')}
-                style={{
-                  padding: '4px 10px',
-                  borderRadius: 6,
-                  border: 0,
-                  cursor: 'pointer',
-                  fontSize: 12,
-                  fontWeight: 600,
-                  background: rightTab === 'history' ? '#1b2334' : 'transparent',
-                  color: rightTab === 'history' ? '#f3f6fb' : '#78849b'
-                }}
               >
                 Lịch sử ({recentTrades.length})
               </button>
@@ -419,51 +392,28 @@ export function OverviewV5({
 
           {rightTab === 'positions' ? (
             activePositions.length === 0 ? (
-              <div
-                style={{
-                  padding: '28px 16px',
-                  textAlign: 'center',
-                  borderRadius: 10,
-                  background: '#0a0d14',
-                  border: '1px dashed rgba(255,255,255,0.08)',
-                  color: '#78849b',
-                  fontSize: 13
-                }}
-              >
+              <div className="ov-empty">
                 Chưa có vị thế đang mở — bot đang giữ 100% tiền mặt chờ tín hiệu đẹp.
               </div>
             ) : (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <div className="ov-list">
                 {activePositions.map((p) => {
                   const upnl = p.unrealizedPnlUsd ?? 0;
                   const pos = upnl >= 0;
                   return (
-                    <div
-                      key={p.pair}
-                      style={{
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        alignItems: 'center',
-                        padding: '11px 13px',
-                        borderRadius: 10,
-                        background: '#0a0d14',
-                        border: '1px solid rgba(255,255,255,0.06)'
-                      }}
-                    >
-                      <div>
-                        <div style={{ fontWeight: 700, fontSize: 13.5, color: '#f3f6fb' }}>{p.pair.replace('-', ' / ')}</div>
-                        <div className="tabular-nums" style={{ fontSize: 11.5, color: '#78849b' }}>
+                    <div key={p.pair} className="ov-list-row">
+                      <div className="ov-list-main">
+                        <div className="ov-list-title">{p.pair.replace('-', ' / ')}</div>
+                        <div className="ov-list-sub tabular-nums">
                           Vào {fmtPrice(p.entryPrice)} · Vốn {fmtUsd(p.sizeUsd)}
                         </div>
                       </div>
-                      <div className="tabular-nums" style={{ textAlign: 'right' }}>
-                        <div style={{ fontWeight: 700, fontSize: 13.5, color: pos ? '#10b981' : '#ef4444' }}>
+                      <div className={`ov-list-num tabular-nums${pos ? ' is-up' : ' is-down'}`}>
+                        <div className="ov-list-title">
                           {pos ? '+' : ''}
                           {fmtUsd(upnl)}
                         </div>
-                        <div style={{ fontSize: 11.5, color: pos ? '#10b981' : '#ef4444' }}>
-                          {fmtPct(p.unrealizedPnlPct)}
-                        </div>
+                        <div className="ov-list-sub">{fmtPct(p.unrealizedPnlPct)}</div>
                       </div>
                     </div>
                   );
@@ -471,65 +421,36 @@ export function OverviewV5({
               </div>
             )
           ) : recentTrades.length === 0 ? (
-            <div
-              style={{
-                padding: '28px 16px',
-                textAlign: 'center',
-                borderRadius: 10,
-                background: '#0a0d14',
-                border: '1px dashed rgba(255,255,255,0.08)',
-                color: '#78849b',
-                fontSize: 13
-              }}
-            >
-              Chưa có giao dịch nào trong khoảng thời gian này.
-            </div>
+            <div className="ov-empty">Chưa có giao dịch nào trong khoảng thời gian này.</div>
           ) : (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <div className="ov-list">
               {recentTrades.map((t, idx) => {
                 const pnl = t.realizedPnlUsd ?? null;
                 const pos = typeof pnl === 'number' && pnl >= 0;
-                const rawSide = (t as unknown as { side?: string; action?: string }).side ?? (t as unknown as { action?: string }).action ?? '';
+                const rawSide =
+                  (t as unknown as { side?: string; action?: string }).side ??
+                  (t as unknown as { action?: string }).action ??
+                  '';
                 const isBuy = rawSide.toUpperCase() === 'BUY';
                 const ts = t.atMs ?? null;
                 return (
-                  <div
-                    key={idx}
-                    style={{
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'center',
-                      padding: '10px 12px',
-                      borderRadius: 10,
-                      background: '#0a0d14',
-                      border: '1px solid rgba(255,255,255,0.06)'
-                    }}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                      <span
-                        style={{
-                          width: 44,
-                          textAlign: 'center',
-                          padding: '3px 0',
-                          borderRadius: 6,
-                          fontSize: 11,
-                          fontWeight: 700,
-                          background: isBuy ? 'rgba(16,185,129,0.14)' : 'rgba(239,68,68,0.14)',
-                          color: isBuy ? '#10b981' : '#ef4444'
-                        }}
-                      >
-                        {isBuy ? 'MUA' : 'BÁN'}
-                      </span>
-                      <div>
-                        <div style={{ fontSize: 13, fontWeight: 600, color: '#f3f6fb' }}>{activePair.replace('-', ' / ')}</div>
-                        <div style={{ fontSize: 11, color: '#78849b' }}>{ts ? new Date(ts).toLocaleString('vi-VN') : '—'}</div>
+                  <div key={idx} className="ov-list-row">
+                    <div className="ov-list-main">
+                      <div className="ov-list-title">
+                        <span className={`ov-tag${isBuy ? ' is-buy' : ' is-sell'}`}>{isBuy ? 'MUA' : 'BÁN'}</span>
+                        {(t.symbol ?? activePair).replace('-', ' / ')}
                       </div>
+                      <div className="ov-list-sub">{ts ? new Date(ts).toLocaleString('vi-VN') : '—'}</div>
                     </div>
-                    <div className="tabular-nums" style={{ textAlign: 'right' }}>
-                      <div style={{ fontSize: 13, fontWeight: 700, color: pnl === null ? '#f3f6fb' : pos ? '#10b981' : '#ef4444' }}>
+                    <div
+                      className={`ov-list-num tabular-nums${
+                        pnl === null ? '' : pos ? ' is-up' : ' is-down'
+                      }`}
+                    >
+                      <div className="ov-list-title">
                         {pnl === null ? '—' : `${pos ? '+' : ''}${fmtUsd(pnl)}`}
                       </div>
-                      <div style={{ fontSize: 11, color: '#78849b' }}>{t.fillPrice ? `$${t.fillPrice}` : 'Đã khớp'}</div>
+                      <div className="ov-list-sub">{t.fillPrice ? `$${t.fillPrice}` : 'Đã khớp'}</div>
                     </div>
                   </div>
                 );

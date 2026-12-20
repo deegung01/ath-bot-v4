@@ -55,10 +55,23 @@ const FIXTURE_LEGACY: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../build/p9/fixtures/candles_p9_5.json"
 );
+/// Bản lưu legacy dưới `bot_ban_moi/` (cùng sha256) sau khi restructure workspace.
+const FIXTURE_V5_FALLBACK: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../bot_ban_moi/build/p9/fixtures/candles_p9_5.json"
+);
 const ENV_FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../argx/.env");
 const ENV_FILE_LEGACY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../argx/.env");
+const ENV_FILE_V5_FALLBACK: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../bot_ban_moi/argx/.env"
+);
 const ATH_ENV_FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../ath_bot/.env");
 const ATH_ENV_FILE_LEGACY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../ath_bot/.env");
+const ATH_ENV_FILE_V5_FALLBACK: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../bot_ban_moi/ath_bot/.env"
+);
 const REPORT_PATH: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../build/p9/backtest_report.md"
@@ -67,6 +80,10 @@ const REPORT_PATH: &str = concat!(
 const REPORT_PATH_LEGACY: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../build/p9/backtest_report.md"
+);
+const REPORT_PATH_V5_FALLBACK: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../bot_ban_moi/build/p9/backtest_report.md"
 );
 
 /// md5 dataset P9-5 mà chủ dự án chỉ định (nguồn sự thật: notes_P9-5 §1 / đề bài).
@@ -137,6 +154,8 @@ fn load_bt_env() -> BtEnv {
         ATH_ENV_FILE_LEGACY,
         ENV_FILE,
         ENV_FILE_LEGACY,
+        ATH_ENV_FILE_V5_FALLBACK,
+        ENV_FILE_V5_FALLBACK,
     ];
     let mut chosen = ATH_ENV_FILE;
     for cand in candidates {
@@ -1259,8 +1278,21 @@ fn sha256_file(path: &str) -> String {
 fn fixture_file() -> &'static str {
     if std::path::Path::new(FIXTURE).is_file() {
         FIXTURE
-    } else {
+    } else if std::path::Path::new(FIXTURE_LEGACY).is_file() {
         FIXTURE_LEGACY
+    } else {
+        FIXTURE_V5_FALLBACK
+    }
+}
+
+fn report_path() -> &'static str {
+    if std::path::Path::new(REPORT_PATH)
+        .parent()
+        .is_some_and(|p| p.is_dir())
+    {
+        REPORT_PATH
+    } else {
+        REPORT_PATH_V5_FALLBACK
     }
 }
 
@@ -1287,6 +1319,11 @@ fn fixture_dong_bang_p9_5_md5_khong_doi() {
 /// Chạy TOÀN BỘ 899 nến qua ĐÚNG đường quyết định, kiểm bất biến sổ cái, xuất `backtest_report.md`.
 #[test]
 fn backtest_chay_toan_bo_899_nen_va_xuat_bao_cao() {
+    let fix = fixture_file();
+    assert!(
+        std::path::Path::new(fix).is_file(),
+        "thiếu fixture {fix}"
+    );
     let env = load_bt_env();
     let (candles, _) = load_fixture(fixture_file());
     assert_eq!(candles.len(), 899);
@@ -1385,11 +1422,12 @@ fn backtest_chay_toan_bo_899_nen_va_xuat_bao_cao() {
     );
 
     let md = build_report(&env, &candles, &scenarios, &dips);
-    std::fs::write(REPORT_PATH, &md).expect("ghi build/p9/backtest_report.md");
+    let report_out = report_path();
+    std::fs::write(report_out, &md).expect("ghi build/p9/backtest_report.md");
     assert!(md.contains("## 4. ĐIỂM VÀO ĐẸP"), "báo cáo thiếu mục dip");
     assert!(md.contains("Top 5"), "báo cáo thiếu bảng top 5 dip");
 
-    println!("== BACKTEST P9-5: 899 chu kỳ × 3 kịch bản = OK, báo cáo đã ghi {REPORT_PATH}");
+    println!("== BACKTEST P9-5: 899 chu kỳ × 3 kịch bản = OK, báo cáo đã ghi {report_out}");
     for s in &scenarios {
         println!(
             "{}: ENTRY={} EXIT={} required={} bps · reasons: {}",

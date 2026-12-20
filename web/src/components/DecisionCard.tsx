@@ -9,6 +9,7 @@ import type { ReactNode } from 'react';
 
 import { buildDecision, simulationValue, swapNumbers, type Gate } from '../decision';
 import { ageOf, utc, value as fmtVal, type Value } from '../format';
+import { friendlyReason, regimeShort } from '../labels';
 import type { Poll } from '../poll';
 import type { DashboardStatus, MarketPayload, V3SignalPayload, V4SignalPayload } from '../types';
 import { MetricCard } from './MetricCard';
@@ -41,36 +42,6 @@ function fmtPrice(px: number | null | undefined): string {
   return px >= 10 ? `$${px.toFixed(2)}` : `$${px.toFixed(4)}`;
 }
 
-function humanV4Reason(reason: string | undefined, regime?: string): string {
-  if (!reason || reason.trim() === '') {
-    return regime
-      ? `Đang theo dõi thị trường ở trạng thái ${regime}.`
-      : 'Đang chờ tín hiệu định lượng từ /api/v4/signal.';
-  }
-  switch (reason) {
-    case 'CASH_SHIELD_BEAR':
-    case 'BEAR_IMPULSE_BLOCKED':
-    case 'MACRO_CASH_SHIELD_USDT':
-      return 'Cash Shield (BEAR_SHIELD) — bảo toàn 100% USDT, không mở vị thế mới.';
-    case 'CASH_SHIELD_VOL_EXPANSION':
-      return 'Cash Shield (VOL_EXPANSION) — biến động tăng đột biến, tạm đứng ngoài bảo toàn vốn.';
-    case 'RANGE_MR_CHOP_GATE':
-      return 'RANGE_MR — đang kiểm tra cổng CHOP24 ≥ 52 & P_vol(505) ≤ 78% trước khi vào Mean Reversion.';
-    case 'WAIT_PULLBACK_GREEN':
-      return 'TREND_UP xác nhận — chờ nhịp hồi hợp lệ (zPullback) với lợi thế ròng đạt min edge.';
-    case 'MIN_EDGE_BLOCKED':
-      return 'Bị chặn bởi economics::requiredTargetBps — biên lợi nhuận dự kiến chưa bù đủ phí & trượt giá.';
-    case 'GAS_SPIKE_GUARD':
-      return 'Tạm chờ — phí gas vượt ngưỡng bảo vệ.';
-    case 'CIRCUIT_BREAKER_LOCKED':
-      return 'Circuit Breaker đang khoá an toàn — bảo vệ tài khoản.';
-    case 'COOLDOWN_ACTIVE':
-      return 'Đang trong thời gian nghỉ (Cooldown) giữa các chu kỳ lệnh.';
-    default:
-      return reason;
-  }
-}
-
 function v4FallbackKpis(v4: V4SignalPayload): readonly { readonly k: string; readonly v: Value }[] {
   const px = v4.indicators.close;
   const sizePct = v4.sizing.finalSizePct;
@@ -81,50 +52,45 @@ function v4FallbackKpis(v4: V4SignalPayload): readonly { readonly k: string; rea
 
   const hardSlVal =
     hardSlPrice !== null && Number.isFinite(hardSlPrice) && hardSlPrice > 0
-      ? fmtVal(
-          `${fmtPrice(hardSlPrice)}${hardSlBps !== null ? ` (-${hardSlBps} bps)` : ''}`,
-          'none',
-          null,
-          'Ngưỡng cắt lỗ thích nghi theo biến động V4'
-        )
+      ? fmtVal(fmtPrice(hardSlPrice), 'none', null, 'Ngưỡng cắt lỗ thích nghi theo biến động')
       : hardSlBps !== null && Number.isFinite(hardSlBps)
         ? fmtVal(
-            `-${(hardSlBps / 100).toFixed(2)}% (${hardSlBps} bps)`,
+            `-${(hardSlBps / 100).toFixed(2)}%`,
             'none',
             null,
-            'Biên Hard SL thích nghi V4 (chưa có giá vào)'
+            'Biên cắt lỗ thích nghi (chưa có giá vào)'
           )
-        : fmtVal('—', 'none', 'Chưa tính được Hard SL (thiếu biến động hoặc vị thế)');
+        : fmtVal('—', 'none', 'Chưa tính được mức cắt lỗ (thiếu biến động hoặc vị thế)');
 
   const chandelierVal =
     chandelier !== null && Number.isFinite(chandelier) && chandelier > 0
-      ? fmtVal(fmtPrice(chandelier), 'good', null, 'Mốc Chandelier Trailing Stop hiện tại')
-      : fmtVal('—', 'none', 'Chandelier Stop chỉ kích hoạt khi có vị thế mở');
+      ? fmtVal(fmtPrice(chandelier), 'good', null, 'Mốc chốt lời đuổi hiện tại')
+      : fmtVal('—', 'none', 'Chốt lời đuổi chỉ bật khi có vị thế mở');
 
   return [
     {
-      k: 'GIÁ HIỆN TẠI',
+      k: 'Giá hiện tại',
       v: px !== null && Number.isFinite(px)
         ? fmtVal(fmtPrice(px), 'none', null, `Giá đóng nến 1H (${v4.pair})`)
-        : fmtVal('—', 'none', 'API chưa trả giá đóng nến')
+        : fmtVal('—', 'none', 'Chưa có giá đóng nến')
     },
     {
-      k: 'CỠ LỆNH V4',
+      k: 'Tỷ trọng vốn',
       v: sizePct !== null && Number.isFinite(sizePct)
-        ? fmtVal(`${sizePct.toFixed(1)}%`, 'none', null, `σ* ${v4.sizing.targetVolPct}% · λK ${v4.sizing.kellyFraction}`)
-        : fmtVal('—', 'none', 'Chưa tính được tỷ trọng vốn V4')
+        ? fmtVal(`${sizePct.toFixed(1)}%`, 'none', null, `Rủi ro mục tiêu ${v4.sizing.targetVolPct}% · Kelly ${v4.sizing.kellyFraction}`)
+        : fmtVal('—', 'none', 'Chưa tính được tỷ trọng vốn')
     },
-    { k: 'HARD STOP-LOSS', v: hardSlVal },
-    { k: 'CHANDELIER STOP', v: chandelierVal },
+    { k: 'Cắt lỗ', v: hardSlVal },
+    { k: 'Chốt lời đuổi', v: chandelierVal },
     {
-      k: 'EDGE TỐI THIỂU',
+      k: 'Lợi nhuận tối thiểu',
       v: reqBps !== null && Number.isFinite(reqBps)
-        ? fmtVal(`${reqBps.toFixed(1)} bps`, 'none', null, 'Ngưỡng hoà vốn + biên an toàn (economics)')
-        : fmtVal('—', 'none', 'Chưa đo được requiredTargetBps')
+        ? fmtVal(`${(reqBps / 100).toFixed(2)}%`, 'none', null, 'Ngưỡng hoà vốn + biên an toàn')
+        : fmtVal('—', 'none', 'Chưa đo được mức lợi nhuận tối thiểu')
     },
     {
-      k: 'REGIME · DWELL',
-      v: fmtVal(`${v4.regime} (${v4.dwellBars}b)`, 'none', null, `Online Bayesian Filter (${v4.pair})`)
+      k: 'Trạng thái',
+      v: fmtVal(`${regimeShort(v4.regime)} (${v4.dwellBars} nến)`, 'none', null, `Trạng thái thị trường (${v4.pair})`)
     }
   ];
 }
@@ -137,32 +103,32 @@ function v3FallbackKpis(v3: V3SignalPayload): readonly { readonly k: string; rea
   const hardSl = v3.signal.hardSlPx;
   return [
     {
-      k: 'GIÁ HIỆN TẠI',
+      k: 'Giá hiện tại',
       v: px !== null && Number.isFinite(px)
         ? fmtVal(fmtPrice(px), 'none', null, 'Giá đóng nến 1H đồng thuận')
-        : fmtVal('—', 'none', 'Thiếu closePx từ /api/v3/signal')
+        : fmtVal('—', 'none', 'Chưa có giá đóng nến')
     },
     {
-      k: 'CỠ LỆNH',
+      k: 'Tỷ trọng vốn',
       v: effPct !== undefined && Number.isFinite(effPct)
-        ? fmtVal(`${effPct.toFixed(0)}% (${v3.capitalTier ?? 'AUTO'})`, 'none', null, 'Tỷ trọng vốn mỗi lệnh')
-        : fmtVal('—', 'none', 'Thiếu effectiveOrderSizePct')
+        ? fmtVal(`${effPct.toFixed(0)}%`, 'none', null, `Bậc vốn ${v3.capitalTier ?? 'tự động'}`)
+        : fmtVal('—', 'none', 'Chưa tính được tỷ trọng vốn')
     },
     {
-      k: 'HARD STOP-LOSS',
+      k: 'Cắt lỗ',
       v: hardSl !== null && Number.isFinite(hardSl)
         ? fmtVal(fmtPrice(hardSl), 'none', null, 'Ngưỡng cắt lỗ cứng bảo vệ vốn')
-        : fmtVal('—', 'none', 'Chưa có mức Hard SL từ signal')
+        : fmtVal('—', 'none', 'Chưa có mức cắt lỗ')
     },
     {
-      k: 'CHANDELIER / TRAIL',
-      v: fmtVal('—', 'none', 'Chỉ kích hoạt khi có vị thế mở')
+      k: 'Chốt lời đuổi',
+      v: fmtVal('—', 'none', 'Chỉ bật khi có vị thế mở')
     },
     {
-      k: 'GAS L2 ƯỚC TÍNH',
+      k: 'Phí mạng ước tính',
       v: fmtVal(`$${estGas.toFixed(3)}`, estGas <= v3.armor.maxGasUsd ? 'good' : 'bad', null, `Trần $${v3.armor.maxGasUsd}`)
     },
-    { k: 'SLIPPAGE TRẦN', v: fmtVal(`${slip} bps`, 'none', null, 'Trần trượt giá tối đa') }
+    { k: 'Trượt giá tối đa', v: fmtVal(`${(slip / 100).toFixed(2)}%`, 'none', null, 'Trần trượt giá tối đa') }
   ];
 }
 
@@ -202,17 +168,17 @@ export function DecisionCard({ status, market, v4Signal, v3Signal, activePair, n
 
   const statusPillLabel = v4Data
     ? v4Data.levels.active
-      ? `Đang giữ vị thế · SL ${fmtPrice(v4Data.levels.hardSlPrice)}`
-      : `${v4Data.regime} (${v4Data.dwellBars}b)`
+      ? `Đang giữ vị thế · Cắt lỗ ${fmtPrice(v4Data.levels.hardSlPrice)}`
+      : `${regimeShort(v4Data.regime)} (${v4Data.dwellBars} nến)`
     : v3
       ? v3.locked_until_h > nowHour
-        ? `Khoá Circuit Breaker (${v3.locked_until_h - nowHour}h)`
+        ? `Cầu dao khoá (${v3.locked_until_h - nowHour}h)`
         : v3.active
-          ? `Đang giữ vị thế · SL $${v3.hard_sl_px.toFixed(2)}`
+          ? `Đang giữ vị thế · Cắt lỗ $${v3.hard_sl_px.toFixed(2)}`
           : v3.cooldown_until_h > nowHour
-            ? `Cooldown (${v3.cooldown_until_h - nowHour}h)`
-            : 'Cash Shield (USDT)'
-      : 'Cash Shield';
+            ? `Nghỉ chờ (${v3.cooldown_until_h - nowHour}h)`
+            : 'Phòng thủ (tiền mặt)'
+      : 'Phòng thủ';
 
   const statusPillTone: PillTone = v4Data
     ? v4Data.levels.active || v4Data.regime === 'TREND_UP'
@@ -260,25 +226,30 @@ export function DecisionCard({ status, market, v4Signal, v3Signal, activePair, n
   const useV3Fallback = !isDisconnected && !useV4Fallback && !isPreviewPair && market.data?.swap?.available !== true && v3Data !== null;
   const posActive = isPreviewPair ? Boolean(v4Data?.levels.active) : Boolean(v4Data?.levels.active || v3?.active);
 
+  const rawFallbackReason = d.reason.replace(/^swap\.available = false — lý do API nêu:\s*/i, '');
+  const fallbackReasonIsTechnical =
+    /[._]/.test(rawFallbackReason) && /(api|env|usd|bps|pool|quoter|gas|swap|v4|v3|notional)/i.test(rawFallbackReason);
   const conciseReason = isDisconnected
     ? 'Chưa kết nối API — nhập API Token để đọc quyết định realtime.'
     : useV4Fallback
-      ? humanV4Reason(v4Data.reason, v4Data.regime)
+      ? friendlyReason(v4Data.reason, v4Data.regime)
       : useV3Fallback
-        ? humanV4Reason(v3Data.signal.reason)
-        : d.reason.replace(/^swap\.available = false — lý do API nêu:\s*/i, '');
+        ? friendlyReason(v3Data.signal.reason)
+        : fallbackReasonIsTechnical
+          ? 'Chưa có kế hoạch lệnh — bot đang chờ đủ dữ liệu báo giá và phí mạng an toàn.'
+          : rawFallbackReason;
 
-  const intentShortCode = effectiveIntent === 'ENTRY' ? 'ENTRY' : effectiveIntent === 'EXIT' ? 'EXIT' : 'HOLD';
+  const intentShortCode = effectiveIntent === 'ENTRY' ? 'MUA' : effectiveIntent === 'EXIT' ? 'THOÁT' : 'CHỜ';
   const friendlyIntent =
     effectiveIntent === 'ENTRY'
-      ? 'SẴN SÀNG MUA'
+      ? 'Sẵn sàng mua'
       : effectiveIntent === 'EXIT'
-        ? 'CẦN THOÁT LỆNH'
+        ? 'Cần thoát lệnh'
         : posActive
-          ? 'ĐANG GIỮ VỊ THẾ'
+          ? 'Đang giữ vị thế'
           : v4Data?.regime === 'BEAR_SHIELD' || v4Data?.regime === 'VOL_EXPANSION'
-            ? 'KHIÊN TIỀN MẶT (USDT)'
-            : 'THEO DÕI (HOLD)';
+            ? 'Giữ tiền mặt (USDT)'
+            : 'Đang theo dõi';
 
   const kpiRows = useV4Fallback
     ? v4FallbackKpis(v4Data)
@@ -296,7 +267,7 @@ export function DecisionCard({ status, market, v4Signal, v3Signal, activePair, n
           <span className="flex items-center gap-2 flex-wrap min-w-0">
             {isPreviewPair ? (
               <Pill tone="default" title={`Đang xem trước ${v4Data.pair}; bot hiện chạy cặp ${activePair}`}>
-                Xem trước {v4Data.pair} · Active: {activePair}
+                Xem trước {v4Data.pair} · Đang chạy: {activePair}
               </Pill>
             ) : null}
             <Pill tone={statusPillTone} title={`Chiến lược ${strategyLabel}: ${statusPillLabel}`}>
@@ -327,33 +298,27 @@ export function DecisionCard({ status, market, v4Signal, v3Signal, activePair, n
         </div>
         <p className="decision-reason">{conciseReason}</p>
 
-        {visibleGates.length === 0 && (status.loading || market.loading) ? (
-          <Skeleton rows={2} label="đang đọc cổng quyết định…" />
-        ) : visibleGates.length > 0 ? (
-          <div className="flex flex-wrap gap-2 min-w-0" role="list" aria-label="trạng thái các cổng quyết định">
-            {visibleGates.slice(0, 5).map((g) => (
-              <span role="listitem" key={g.id} className="flex min-w-0">
-                <GatePill g={g} />
-              </span>
-            ))}
-          </div>
-        ) : null}
-
         <details className="details-disclosure">
           <summary>
-            Chi tiết cổng &amp; nguồn dữ liệu ({visibleBlockersCount} chặn)
+            Chi tiết trạng thái &amp; nguồn dữ liệu ({visibleBlockersCount} điều kiện chưa đạt)
           </summary>
           <div className="details-disclosure-body">
-            <div className="flex items-center gap-2 flex-wrap">
+            <div className="flex items-center gap-2 flex-wrap" role="list" aria-label="trạng thái các điều kiện quyết định">
+              {visibleGates.length === 0 && (status.loading || market.loading) ? (
+                <Skeleton rows={2} label="đang đọc trạng thái quyết định…" />
+              ) : (
+                visibleGates.map((g) => (
+                  <span role="listitem" key={g.id} className="flex min-w-0">
+                    <GatePill g={g} />
+                  </span>
+                ))
+              )}
               <Pill tone={headlineTone} title={isPreviewPair ? conciseReason : d.headline}>
-                {isPreviewPair ? `${v4Data.pair} · ${v4Data.regime}` : d.headline}
+                {isPreviewPair ? `${v4Data.pair} · ${regimeShort(v4Data.regime)}` : d.headline}
               </Pill>
               {!isPreviewPair ? (
                 <Pill tone={simTone} title={sim.reason ?? sim.title ?? undefined}>{sim.text}</Pill>
               ) : null}
-              {visibleGates.slice(5).map((g) => (
-                <GatePill key={g.id} g={g} />
-              ))}
             </div>
             {notedGates.length > 0 ? (
               <div className="gate-notes">

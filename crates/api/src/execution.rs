@@ -8,6 +8,11 @@
 //! - Không bao giờ giả lập thành công ở `DRY_RUN` (`filled = false`).
 //! - Lệnh `LIVE` lỗi/unknown/reverted/expired PHẢI giữ `filled = false` để worker KHÔNG lật `position = Some(...)`.
 //! - Chỉ phát tối đa 1 lần cho mỗi order (không retry mù sau `BROADCAST`).
+//! - Spec rotation §5.2 (Solana DEX): lệnh MUA LIVE cần dữ liệu thanh khoản pool ≥ `$250,000`
+//!   (`LOW_POOL_LIQUIDITY`, thiếu dữ liệu cũng từ chối — fail-closed) và price-impact ≤ `50 bps`
+//!   (`PRICE_IMPACT_TOO_HIGH`); lệnh thoát PHÒNG VỆ bị revert do trượt giá được leo thang
+//!   `50 → 100 → 200 bps` tối đa 3 lần ([`ProtectiveExitEscalation`]) — mỗi lần là MỘT order mới, chỉ
+//!   sau khi order trước CHẮC CHẮN không khớp (không bao giờ retry khi trạng thái là "có thể đã ghi ra chain").
 
 use std::str::FromStr;
 use std::time::Duration;
@@ -209,6 +214,230 @@ pub struct OrderExecRequest {
     pub cooldown_active: bool,
     pub breaker: BreakerState,
     pub now_ms: i64,
+    /// An toàn khớp lệnh trên Solana DEX (spec §5.2): thanh khoản pool đã đọc + hai ngưỡng. Mặc định
+    /// `pool_liquidity_usd = None` ⇒ lệnh MUA LIVE trên Solana bị từ chối `LOW_POOL_LIQUIDITY` (fail-closed).
+    pub dex: DexSafetyInput,
+}
+
+/// Ngưỡng thanh khoản pool tối thiểu cho lệnh MUA trên Solana DEX — `$250,000` (spec §5.2).
+pub const DEFAULT_MIN_POOL_LIQUIDITY_USD: f64 = 250_000.0;
+/// Trần price-impact tối đa cho lệnh MUA trên Solana DEX — `50 bps` (spec §5.2).
+pub const DEFAULT_MAX_PRICE_IMPACT_BPS: f64 = 50.0;
+/// Trần ABSOLUTE của `max_price_impact_bps` khi đọc env: không được lỏng hơn mức hard-code cũ (150 bps).
+pub const MAX_PRICE_IMPACT_BPS_CEILING: f64 = 150.0;
+
+/// Dữ liệu + ngưỡng an toàn DEX đi kèm MỖI lệnh (mặc định đúng spec §5.2).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DexSafetyInput {
+    /// Thanh khoản USD của pool giàu nhất của cặp (DexScreener) do tầng gọi đọc về. `None` = KHÔNG có dữ liệu.
+    pub pool_liquidity_usd: Option<f64>,
+    pub min_pool_liquidity_usd: f64,
+    pub max_price_impact_bps: f64,
+}
+
+impl Default for DexSafetyInput {
+    fn default() -> Self {
+        Self {
+            pool_liquidity_usd: None,
+            min_pool_liquidity_usd: DEFAULT_MIN_POOL_LIQUIDITY_USD,
+            max_price_impact_bps: DEFAULT_MAX_PRICE_IMPACT_BPS,
+        }
+    }
+}
+
+impl DexSafetyInput {
+    /// Đọc override từ env qua `get` (`MIN_POOL_LIQUIDITY_USD` > 0, `MAX_PRICE_IMPACT_BPS` trong `1..=150`).
+    /// Giá trị thiếu/lạ/`NaN`/`<= 0` ⇒ giữ mặc định — không bao giờ vô hiệu hoá cổng bằng env hỏng.
+    pub fn from_env_with(mut self, mut get: impl FnMut(&str) -> Option<f64>) -> Self {
+        if let Some(v) = get("MIN_POOL_LIQUIDITY_USD").filter(|v| v.is_finite() && *v > 0.0) {
+            self.min_pool_liquidity_usd = v;
+        }
+        if let Some(v) = get("MAX_PRICE_IMPACT_BPS").filter(|v| v.is_finite()) {
+            self.max_price_impact_bps = v.clamp(1.0, MAX_PRICE_IMPACT_BPS_CEILING);
+        }
+        self
+    }
+
+    /// Trần impact (bps) áp cho lệnh MUA trên Solana; mọi lệnh khác giữ trần cũ 150 bps của cổng.
+    pub fn buy_impact_cap_bps(&self, network: Network, side: ExecSide) -> f64 {
+        if network.is_solana() && side == ExecSide::Buy {
+            if self.max_price_impact_bps.is_finite() {
+                self.max_price_impact_bps.clamp(1.0, MAX_PRICE_IMPACT_BPS_CEILING)
+            } else {
+                DEFAULT_MAX_PRICE_IMPACT_BPS
+            }
+        } else {
+            MAX_PRICE_IMPACT_BPS_CEILING
+        }
+    }
+}
+
+/// Cổng thanh khoản cho lệnh MUA trên Solana DEX — **fail-closed**: thiếu dữ liệu (`None`), số không hợp
+/// lệ, hoặc dưới ngưỡng ⇒ từ chối `LOW_POOL_LIQUIDITY` (bỏ lệnh, giữ tiền USDC).
+pub fn check_pool_liquidity(
+    pool_liquidity_usd: Option<f64>,
+    min_usd: f64,
+) -> Result<(), (&'static str, String)> {
+    let min = if min_usd.is_finite() && min_usd > 0.0 {
+        min_usd
+    } else {
+        DEFAULT_MIN_POOL_LIQUIDITY_USD
+    };
+    match pool_liquidity_usd {
+        Some(usd) if usd.is_finite() && usd >= min => Ok(()),
+        Some(usd) if usd.is_finite() => Err((
+            "LOW_POOL_LIQUIDITY",
+            format!("pool liquidity ${usd:.0} < ngưỡng ${min:.0} — bỏ lệnh mua, giữ USDC"),
+        )),
+        Some(_) => Err((
+            "LOW_POOL_LIQUIDITY",
+            "thanh khoản pool không hợp lệ (NaN/∞) — bỏ lệnh mua, giữ USDC".to_string(),
+        )),
+        None => Err((
+            "LOW_POOL_LIQUIDITY",
+            "THIẾU dữ liệu thanh khoản pool (không đọc được DexScreener) — bỏ lệnh mua, giữ USDC".to_string(),
+        )),
+    }
+}
+
+/// Trần trượt giá tuyệt đối của MỘT lệnh thoát (trùng `slippage.max_bps` của PROTECTIVE trong cổng).
+pub const PROTECTIVE_EXIT_SLIPPAGE_HARD_CAP_BPS: f64 = 250.0;
+
+/// Chính sách leo thang trượt giá cho lệnh thoát PHÒNG VỆ trên Solana (spec §5.2): `50 → 100 → 200 bps`,
+/// tối đa 3 lần thử, mỗi lần cách nhau 3 giây.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProtectiveExitEscalation {
+    /// Trần trượt giá của lần thử 1, 2, 3 (bps).
+    pub steps_bps: [f64; 3],
+    /// Khoảng nghỉ giữa hai lần thử.
+    pub interval: Duration,
+}
+
+impl Default for ProtectiveExitEscalation {
+    fn default() -> Self {
+        Self {
+            steps_bps: [50.0, 100.0, 200.0],
+            interval: Duration::from_secs(3),
+        }
+    }
+}
+
+impl ProtectiveExitEscalation {
+    /// Số lần thử tối đa (kể cả lần đầu).
+    pub const MAX_ATTEMPTS: usize = 3;
+
+    /// Bậc thang trượt giá của 3 lần thử, với `first_bps` là trần CHÍNH CHÍNH chiến lược yêu cầu cho lần
+    /// đầu (lần đầu KHÔNG bị nới): mỗi bậc sau không THẤP hơn bậc trước và không vượt trần cứng
+    /// [`PROTECTIVE_EXIT_SLIPPAGE_HARD_CAP_BPS`]. `first_bps = 50` ⇒ đúng `50 → 100 → 200`.
+    pub fn ladder(&self, first_bps: f64) -> [f64; 3] {
+        let cap = PROTECTIVE_EXIT_SLIPPAGE_HARD_CAP_BPS;
+        let first = if first_bps.is_finite() && first_bps > 0.0 {
+            first_bps.min(cap)
+        } else {
+            self.steps_bps[0]
+        };
+        let mut out = [first; 3];
+        for idx in 1..Self::MAX_ATTEMPTS {
+            out[idx] = self.steps_bps[idx].max(out[idx - 1]).min(cap);
+        }
+        out
+    }
+}
+
+/// Một lần thử thoát phòng vệ (để ghi event/audit).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProtectiveExitAttempt {
+    /// Thứ tự lần thử, bắt đầu từ 0.
+    pub attempt: usize,
+    pub slippage_bps: f64,
+    pub gate_code: Option<String>,
+    pub filled: bool,
+}
+
+/// Lần thử thoát phòng vệ thất bại có được leo thang trượt giá hay không (spec §5.2 — "bị revert do
+/// trượt giá"): CHỈ khi order **chắc chắn KHÔNG khớp** (trạng thái cuối Failed/Expired/Cancelled hoặc bị
+/// chặn trước khi lập order) VÀ lý do thuộc họ trượt giá/quote tạm thời. Trạng thái "có thể đã ghi ra
+/// chain" (`Unknown`, `Broadcast`, `Signed`…), hết gas, hoặc lỗi cấu trúc ⇒ TUYỆT ĐỐI không thử lại.
+pub fn is_slippage_escalatable_failure(gate_code: Option<&str>, order_state: Option<OrderState>) -> bool {
+    let Some(code) = gate_code else {
+        return false;
+    };
+    let definitely_not_executed = matches!(
+        order_state,
+        None | Some(OrderState::Failed | OrderState::Expired | OrderState::Cancelled)
+    );
+    definitely_not_executed
+        && matches!(
+            code,
+            "SOLANA_TX_FAILED"
+                | "TX_EXPIRED"
+                | "PRICE_IMPACT_TOO_HIGH"
+                | "FEED_QUOTE_DEVIATION"
+                | "STALE_QUOTE"
+                | "SLIPPAGE_TOO_TIGHT"
+                | "ZERO_LIQUIDITY"
+                | "QUOTE_ERROR"
+                | "NO_POOL"
+                | "SIMULATION_FAILED"
+                | "JUPITER_QUOTE_ERROR"
+                | "JUPITER_SWAP_ERROR"
+                | "SIGN_ERROR"
+                | "SOL_RESERVE_CHECK_FAILED"
+        )
+}
+
+/// Thực hiện lệnh thoát PHÒNG VỆ trên Solana với leo thang trượt giá (spec §5.2). `exec` chạy MỖI lần thử
+/// (nhận request đã có trượt giá + `client_order_id` riêng cho lần thử). Chỉ áp cho lệnh THOÁT
+/// `ProtectiveExit` trên Solana — mọi lệnh khác chạy đúng MỘT lần như cũ.
+pub fn run_protective_exit_with_escalation<F>(
+    first_request: &OrderExecRequest,
+    policy: ProtectiveExitEscalation,
+    mut exec: F,
+) -> (OrderExecOutcome, Vec<ProtectiveExitAttempt>)
+where
+    F: FnMut(&OrderExecRequest) -> OrderExecOutcome,
+{
+    let applicable = first_request.network.is_solana()
+        && first_request.side == ExecSide::Exit
+        && first_request.intent_type == IntentType::ProtectiveExit;
+    let ladder = policy.ladder(first_request.max_slippage_bps);
+    let mut attempts = Vec::with_capacity(ProtectiveExitEscalation::MAX_ATTEMPTS);
+
+    let mut outcome = exec(first_request);
+    attempts.push(ProtectiveExitAttempt {
+        attempt: 0,
+        slippage_bps: ladder[0],
+        gate_code: outcome.gate_code.clone(),
+        filled: outcome.filled,
+    });
+    if !applicable {
+        return (outcome, attempts);
+    }
+
+    for attempt in 1..ProtectiveExitEscalation::MAX_ATTEMPTS {
+        if outcome.filled
+            || !is_slippage_escalatable_failure(
+                outcome.gate_code.as_deref(),
+                outcome.order_state,
+            )
+        {
+            break;
+        }
+        if !policy.interval.is_zero() {
+            std::thread::sleep(policy.interval);
+        }
+        let mut req = first_request.clone();
+        req.client_order_id = format!("{}-ESCAL{attempt}", first_request.client_order_id);
+        req.max_slippage_bps = ladder[attempt];
+        outcome = exec(&req);
+        attempts.push(ProtectiveExitAttempt {
+            attempt,
+            slippage_bps: ladder[attempt],
+            gate_code: outcome.gate_code.clone(),
+            filled: outcome.filled,
+        });
+    }
+    (outcome, attempts)
 }
 
 #[derive(Debug, Clone)]
@@ -405,7 +634,10 @@ fn build_gate_input(
         ExecSide::Exit => Side::Sell,
     };
     let base_scale = match req.pair.as_str() {
-        "BTC-USDT" | "CBBTC-USDT" | "NVDAX-USDT" | "SPCX-USDT" | "ANT-USDT" => 1e8,
+        "BTC-USDT" | "CBBTC-USDT" | "NVDAX-USDT" | "SPCX-USDT" | "ANT-USDT" | "AAPLX-USDT"
+        | "MSFTX-USDT" | "TSLAX-USDT" | "GOOGLX-USDT" | "AMZNX-USDT" | "METAX-USDT"
+        | "SPYX-USDT" | "QQQX-USDT" | "COINX-USDT" | "MSTRX-USDT" | "GLDX-USDT"
+        | "CRCLX-USDT" => 1e8,
         "SOL-USDT" => 1e9,
         _ => 1e18,
     };
@@ -482,7 +714,8 @@ fn build_gate_input(
         exit_readiness: ExitReadinessState { ready: true },
         limits: GateLimits {
             max_quote_age_ms: 15_000,
-            max_price_impact_bps: 150.0,
+            // Lệnh MUA trên Solana: trần 50 bps mặc định (spec §5.2); lệnh khác giữ trần cũ 150 bps.
+            max_price_impact_bps: req.dex.buy_impact_cap_bps(req.network, req.side),
             max_feed_deviation_bps: req.max_feed_deviation_bps.max(10.0),
             max_gas_bps_of_notional: if req.max_gas_usd > 0.0 && notional_usd > 0.0 {
                 ((req.max_gas_usd / notional_usd) * 10_000.0).max(50.0)
@@ -499,7 +732,9 @@ fn build_gate_input(
 /// Reference pool liquidity depth (USD) used for realistic `MODE=PAPER` price-impact simulation.
 pub fn reference_pool_depth_usd(canonical_pair: &str) -> f64 {
     match canonical_pair {
-        "NVDAX-USDT" | "SPCX-USDT" | "ANT-USDT" => 50_000.0,
+        "NVDAX-USDT" | "SPCX-USDT" | "ANT-USDT" | "AAPLX-USDT" | "MSFTX-USDT" | "TSLAX-USDT"
+        | "GOOGLX-USDT" | "AMZNX-USDT" | "METAX-USDT" | "SPYX-USDT" | "QQQX-USDT"
+        | "COINX-USDT" | "MSTRX-USDT" | "GLDX-USDT" | "CRCLX-USDT" => 50_000.0,
         "ARB-USDT" | "LINK-USDT" => 500_000.0,
         _ => 2_000_000.0,
     }
@@ -1196,6 +1431,18 @@ pub fn solana_base_token_key_for_pair(canonical_pair: &str) -> Option<&'static s
         "NVDAX-USDT" => Some("NVDAX"),
         "SPCX-USDT" => Some("SPCX"),
         "ANT-USDT" => Some("ANT"),
+        "AAPLX-USDT" => Some("AAPLX"),
+        "MSFTX-USDT" => Some("MSFTX"),
+        "TSLAX-USDT" => Some("TSLAX"),
+        "GOOGLX-USDT" => Some("GOOGLX"),
+        "AMZNX-USDT" => Some("AMZNX"),
+        "METAX-USDT" => Some("METAX"),
+        "SPYX-USDT" => Some("SPYX"),
+        "QQQX-USDT" => Some("QQQX"),
+        "COINX-USDT" => Some("COINX"),
+        "MSTRX-USDT" => Some("MSTRX"),
+        "GLDX-USDT" => Some("GLDX"),
+        "CRCLX-USDT" => Some("CRCLX"),
         _ => None,
     }
 }
@@ -1234,6 +1481,40 @@ fn execute_solana_live<T: SolanaTransport>(
             format!("Solana allowlist missing tradable {base_key} mint"),
         );
     };
+
+    // Fail-closed anti-spoofing: the allowlist entry's mint MUST match the canonical hardcoded
+    // mint for this pair. A tampered/corrupted allowlist token map must never reach quote/sign.
+    let Some(canonical_mint) = crate::feeds::solana_mint_for_pair(canonical_pair) else {
+        return rejected_outcome(
+            "TOKEN_NOT_ALLOWED",
+            format!("Solana canonical mint missing for pair `{canonical_pair}`"),
+        );
+    };
+    if base_tok.mint != canonical_mint {
+        return rejected_outcome(
+            "TOKEN_NOT_ALLOWED",
+            format!(
+                "Solana allowlist mint mismatch for {base_key} ({canonical_pair}): allowlist={} expected={canonical_mint} — refusing to trade",
+                base_tok.mint
+            ),
+        );
+    }
+
+    // Spec §5.2 — cổng thanh khoản cho lệnh MUA: THIẾU dữ liệu hoặc pool quá mỏng ⇒ từ chối TRƯỚC khi lập
+    // order/quote/sign (bỏ lệnh, giữ tiền USDC). Fail-closed: `None` cũng bị từ chối.
+    if req.side == ExecSide::Buy {
+        if let Err((code, detail)) =
+            check_pool_liquidity(req.dex.pool_liquidity_usd, req.dex.min_pool_liquidity_usd)
+        {
+            tracing::warn!(
+                pair = canonical_pair,
+                code,
+                note = %detail,
+                "Solana BUY rejected by pool-liquidity guard — holding USDC"
+            );
+            return rejected_outcome(code, detail);
+        }
+    }
 
     let (token_in, token_out, amount_in_u64) = match req.side {
         ExecSide::Buy => {
@@ -1320,6 +1601,38 @@ fn execute_solana_live<T: SolanaTransport>(
         ..Default::default()
     };
     let _ = transition_order(conn, &order_id, OrderState::Quoted, &quote_patch, req.now_ms);
+
+    // Spec §5.2 — trần price-impact (mặc định 50 bps) cho lệnh MUA: vượt ⇒ huỷ TRƯỚC khi dựng/ký tx.
+    // (`!(a <= cap)` nên impact NaN/∞ cũng bị từ chối — fail-closed.)
+    let impact_bps = quote.price_impact_pct.abs() * 10_000.0;
+    if req.side == ExecSide::Buy && !(impact_bps <= req.dex.buy_impact_cap_bps(req.network, req.side)) {
+        let cap = req.dex.buy_impact_cap_bps(req.network, req.side);
+        let detail = format!("{:.1} bps > {} bps", impact_bps, cap);
+        let patch = OrderPatch {
+            error_code: Some("PRICE_IMPACT_TOO_HIGH".to_string()),
+            error_message: Some(detail.clone()),
+            ..Default::default()
+        };
+        let _ = transition_order(conn, &order_id, OrderState::Cancelled, &patch, req.now_ms);
+        tracing::warn!(
+            pair = canonical_pair,
+            impact_bps,
+            cap,
+            "Solana BUY rejected: PRICE_IMPACT_TOO_HIGH — holding USDC"
+        );
+        return OrderExecOutcome {
+            filled: false,
+            order_id: Some(order_id),
+            order_state: Some(OrderState::Cancelled),
+            tx_hash: None,
+            fill_price: 0.0,
+            filled_base_qty: 0.0,
+            filled_notional_usd: 0.0,
+            gas_usd: est_gas_usd,
+            gate_code: Some("PRICE_IMPACT_TOO_HIGH".to_string()),
+            note: detail,
+        };
+    }
 
     // 2. Check SOL gas/rent reserve
     let gas_ready = match sol.client.has_sufficient_sol_reserve(
@@ -1421,7 +1734,6 @@ fn execute_solana_live<T: SolanaTransport>(
         Err(_) => (false, None),
     };
 
-    let impact_bps = quote.price_impact_pct.abs() * 10_000.0;
     let in_units = (quote.in_amount as f64) / 10f64.powi(i32::from(token_in.decimals));
     let out_units_quote = (quote.out_amount as f64) / 10f64.powi(i32::from(token_out.decimals));
     let quote_price_usd = match req.side {
@@ -1440,13 +1752,20 @@ fn execute_solana_live<T: SolanaTransport>(
     } else {
         (quote.out_amount as f64) / 10f64.powi(i32::from(usd.decimals))
     };
+    // Thanh khoản thật (USD) khi tầng gọi đã đọc được; lệnh thoát không cần ⇒ giữ giá trị chỗ > 0 cũ.
+    let pool_liquidity = req
+        .dex
+        .pool_liquidity_usd
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .and_then(|v| u128::try_from(v.round() as i64).ok())
+        .unwrap_or(1);
     let sol_quote_input = QuoteInput {
         pool: Address::ZERO,
         fee: 2500,
         amount_out: u128::from(quote.out_amount),
         gas_estimate: u128::from(sim_units.unwrap_or(SOLANA_DEFAULT_SWAP_COMPUTE_UNITS)),
         age_ms: 0,
-        liquidity: 1,
+        liquidity: pool_liquidity,
         price_impact_bps: impact_bps,
         feed_quote_deviation_bps: feed_quote_dev_bps,
     };
@@ -2167,6 +2486,8 @@ mod tests {
         skip_credit_on_send: Mutex<bool>,
         last_quote_output_mint: Mutex<String>,
         last_quote_out_amount: Mutex<u64>,
+        /// `priceImpactPct` Jupiter trả về (tỉ số: `0.0005` = 5 bps) — test của cổng impact ghi đè.
+        quote_price_impact_pct: Mutex<f64>,
     }
 
     impl MockSolTransport {
@@ -2188,6 +2509,7 @@ mod tests {
                 skip_credit_on_send: Mutex::new(false),
                 last_quote_output_mint: Mutex::new(wsol_mint.to_string()),
                 last_quote_out_amount: Mutex::new(500_000_000),
+                quote_price_impact_pct: Mutex::new(0.0005),
             }
         }
     }
@@ -2195,6 +2517,7 @@ mod tests {
     impl SolanaTransport for MockSolTransport {
         fn get_json(&self, url: &str) -> Result<SolanaHttpResponse, String> {
             if url.contains("/v6/quote") {
+                let price_impact_pct = *self.quote_price_impact_pct.lock().unwrap();
                 let is_exit = url.contains("inputMint=So11111111111111111111111111111111111111112");
                 if is_exit {
                     *self.last_quote_output_mint.lock().unwrap() =
@@ -2209,7 +2532,7 @@ mod tests {
                             "outAmount": "100000000",
                             "otherAmountThreshold": "99000000",
                             "slippageBps": 50,
-                            "priceImpactPct": "0.0005"
+                            "priceImpactPct": price_impact_pct.to_string()
                         })
                         .to_string(),
                     });
@@ -2226,7 +2549,7 @@ mod tests {
                         "outAmount": "500000000",
                         "otherAmountThreshold": "495000000",
                         "slippageBps": 50,
-                        "priceImpactPct": "0.0005"
+                        "priceImpactPct": price_impact_pct.to_string()
                     })
                     .to_string(),
                 });
@@ -2365,7 +2688,19 @@ mod tests {
                 "CBBTC": { "mint": "cbbtcf3aa214zXHbiAZQwf4122FBYbraNdFqgw4iMij", "decimals": 8, "tradable": true, "pricing": "btc" },
                 "NVDAX": { "mint": "Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh", "decimals": 8, "tradable": true, "pricing": "nvda" },
                 "SPCX": { "mint": "SPCXxcqXj6e5dJDVNovHN8744zkbhM2bYudU45BimGb", "decimals": 8, "tradable": true, "pricing": "spcx" },
-                "ANT": { "mint": "ANTBTZQ1EUuTxUs3tfeampxdqTWPHmwyJmcWj4xoAyNe", "decimals": 8, "tradable": true, "pricing": "ant" }
+                "ANT": { "mint": "ANTBTZQ1EUuTxUs3tfeampxdqTWPHmwyJmcWj4xoAyNe", "decimals": 8, "tradable": true, "pricing": "ant" },
+                "AAPLX": { "mint": "XsbEhLAtcf6HdfpFZ5xEMdqW8nfAvcsP5bdudRLJzJp", "decimals": 8, "tradable": true, "pricing": "aaplx" },
+                "MSFTX": { "mint": "XspzcW1PRtgf6Wj92HCiZdjzKCyFekVD8P5Ueh3dRMX", "decimals": 8, "tradable": true, "pricing": "msftx" },
+                "TSLAX": { "mint": "XsDoVfqeBukxuZHWhdvWHBhgEHjGNst4MLodqsJHzoB", "decimals": 8, "tradable": true, "pricing": "tslax" },
+                "GOOGLX": { "mint": "XsCPL9dNWBMvFtTmwcCA5v3xWPSMEBCszbQdiLLq6aN", "decimals": 8, "tradable": true, "pricing": "googlx" },
+                "AMZNX": { "mint": "Xs3eBt7uRfJX8QUs4suhyU8p2M6DoUDrJyWBa8LLZsg", "decimals": 8, "tradable": true, "pricing": "amznx" },
+                "METAX": { "mint": "Xsa62P5mvPszXL1krVUnU5ar38bBSVcWAB6fmPCo5Zu", "decimals": 8, "tradable": true, "pricing": "metax" },
+                "SPYX": { "mint": "XsoCS1TfEyfFhfvj8EtZ528L3CaKBDBRqRapnBbDF2W", "decimals": 8, "tradable": true, "pricing": "spyx" },
+                "QQQX": { "mint": "Xs8S1uUs1zvS2p7iwtsG3b6fkhpvmwz4GYU3gWAmWHZ", "decimals": 8, "tradable": true, "pricing": "qqqx" },
+                "COINX": { "mint": "Xs7ZdzSHLU9ftNJsii5fCeJhoRWSC32SQGzGQtePxNu", "decimals": 8, "tradable": true, "pricing": "coinx" },
+                "MSTRX": { "mint": "XsP7xzNPvEHS1m6qfanPUGjNmdnmsLKEoNAnHjdxxyZ", "decimals": 8, "tradable": true, "pricing": "mstrx" },
+                "GLDX": { "mint": "Xsv9hRk1z5ystj9MhnA7Lq4vjSsLwzL2nxrwmwtD3re", "decimals": 8, "tradable": true, "pricing": "gldx" },
+                "CRCLX": { "mint": "XsueG8BtpquVJX9LVLLEGuViXUungE6WmK5YZ3p3bd1", "decimals": 8, "tradable": true, "pricing": "crclx" }
             }
         }"#;
         parse_solana_allowlist_json(raw).unwrap()
@@ -2399,6 +2734,391 @@ mod tests {
             cooldown_active: false,
             breaker: BREAKER_IDLE,
             now_ms: 1_700_000_000_000,
+            dex: DexSafetyInput {
+                // Fixture mặc định: pool đủ sâu ($2M ≥ $250k) để các test LUỒNG KHỚP cũ đi qua cổng mới;
+                // test của chính cổng thanh khoản sẽ ghi đè bằng `None` / giá trị thấp.
+                pool_liquidity_usd: Some(2_000_000.0),
+                ..Default::default()
+            },
+        }
+    }
+
+    // ─────────────────── Spec §5.2: an toàn khớp lệnh trên Solana DEX ───────────────────
+
+    /// Cổng thanh khoản fail-closed: `None` (thiếu dữ liệu) / NaN / dưới ngưỡng ⇒ `LOW_POOL_LIQUIDITY`.
+    #[test]
+    fn pool_liquidity_guard_is_fail_closed() {
+        assert_eq!(check_pool_liquidity(Some(250_000.0), 250_000.0), Ok(()));
+        assert_eq!(check_pool_liquidity(Some(2_000_000.0), 250_000.0), Ok(()));
+        for (liq, why) in [
+            (None, "thiếu dữ liệu"),
+            (Some(249_999.99), "dưới ngưỡng"),
+            (Some(0.0), "pool rỗng"),
+            (Some(-5.0), "số âm"),
+            (Some(f64::NAN), "NaN"),
+            (Some(f64::INFINITY), "∞"),
+        ] {
+            let (code, detail) = check_pool_liquidity(liq, 250_000.0).expect_err(why);
+            assert_eq!(code, "LOW_POOL_LIQUIDITY", "{why}");
+            assert!(!detail.is_empty());
+        }
+        // Ngưỡng env hỏng (NaN/âm) ⇒ dùng lại mặc định $250k, không tắt cổng.
+        let (code, _) = check_pool_liquidity(Some(100_000.0), f64::NAN).expect_err("ngưỡng NaN giữ mặc định");
+        assert_eq!(code, "LOW_POOL_LIQUIDITY");
+        assert_eq!(check_pool_liquidity(Some(250_000.0), -1.0), Ok(()));
+    }
+
+    /// Env override: chỉ nhận trong khoảng hợp lệ; giá trị lạ giữ mặc định; trần không vượt 150 bps.
+    #[test]
+    fn dex_safety_env_overrides_are_clamped_and_never_disable_guard() {
+        let d = DexSafetyInput::default();
+        assert_eq!(d.min_pool_liquidity_usd, DEFAULT_MIN_POOL_LIQUIDITY_USD);
+        assert_eq!(d.max_price_impact_bps, DEFAULT_MAX_PRICE_IMPACT_BPS);
+        assert!(d.pool_liquidity_usd.is_none(), "mặc định KHÔNG có dữ liệu ⇒ LIVE mua bị từ chối");
+
+        let over = DexSafetyInput::default().from_env_with(|key| match key {
+            "MIN_POOL_LIQUIDITY_USD" => Some(100_000.0),
+            "MAX_PRICE_IMPACT_BPS" => Some(9_999.0),
+            _ => None,
+        });
+        assert_eq!(over.min_pool_liquidity_usd, 100_000.0);
+        assert_eq!(over.max_price_impact_bps, MAX_PRICE_IMPACT_BPS_CEILING);
+
+        let bad = DexSafetyInput::default().from_env_with(|key| match key {
+            "MIN_POOL_LIQUIDITY_USD" => Some(-1.0),
+            "MAX_PRICE_IMPACT_BPS" => Some(f64::NAN),
+            _ => None,
+        });
+        assert_eq!(bad, DexSafetyInput::default(), "env hỏng giữ mặc định");
+        let zero_cap = DexSafetyInput::default().from_env_with(|_| Some(0.0));
+        assert_eq!(zero_cap.max_price_impact_bps, 1.0, "trần 0 ⇒ kẹp về 1 bps, không tắt cổng");
+        assert_eq!(
+            zero_cap.min_pool_liquidity_usd, DEFAULT_MIN_POOL_LIQUIDITY_USD,
+            "ngưỡng 0/âm không được tắt cổng thanh khoản — giữ mặc định $250k"
+        );
+        let (code, _) = check_pool_liquidity(Some(1_000.0), 0.0)
+            .expect_err("ngưỡng 0 phải lùi về mặc định $250k, không được mở cổng");
+        assert_eq!(code, "LOW_POOL_LIQUIDITY");
+
+        // Trần impact chỉ THẮT cho lệnh MUA trên Solana; lệnh thoát và Arbitrum giữ trần cũ.
+        let d = DexSafetyInput::default();
+        assert_eq!(d.buy_impact_cap_bps(Network::Solana, ExecSide::Buy), 50.0);
+        assert_eq!(d.buy_impact_cap_bps(Network::Solana, ExecSide::Exit), MAX_PRICE_IMPACT_BPS_CEILING);
+        assert_eq!(d.buy_impact_cap_bps(Network::Arbitrum, ExecSide::Buy), MAX_PRICE_IMPACT_BPS_CEILING);
+    }
+
+    /// Solana LIVE MUA: thiếu dữ liệu thanh khoản ⇒ từ chối TRƯỚC khi lập order/quote/sign.
+    #[test]
+    fn live_solana_buy_without_pool_liquidity_is_rejected_before_quote_or_sign() {
+        let conn = db::open_in_memory().unwrap();
+        db::migrate(&conn).unwrap();
+        let al = sol_allowlist();
+        let kp = test_solana_keypair();
+        let transport_arc = Arc::new(MockSolTransport::new(
+            "So11111111111111111111111111111111111111112",
+            "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+        ));
+        let shared_transport = SharedMockSol(Arc::clone(&transport_arc));
+        let client = SolanaChainClient::new(
+            vec![SolanaRpcEndpoint {
+                label: "mock".to_string(),
+                url: "https://mock-solana-rpc.local".to_string(),
+            }],
+            shared_transport.clone(),
+        )
+        .unwrap();
+        let mut ctx = ExecutionContext {
+            arb: None,
+            sol: Some(SolanaLiveContext {
+                client: &client,
+                transport: &shared_transport,
+                keypair: &kp,
+                allowlist: &al,
+                jupiter_base_url: "https://mock-jup.local".to_string(),
+                jito_enabled: false,
+                jito_url: None,
+                jito_tip_lamports: None,
+                cu_price_micro_lamports: Some(10_000),
+                sol_usd: 200.0,
+                receipt_poll_attempts: 1,
+                receipt_poll_interval: Duration::from_millis(0),
+            }),
+        };
+
+        // (a) THIẾU dữ liệu thanh khoản (mặc định) ⇒ LOW_POOL_LIQUIDITY, không lập order, không gọi quote/sign.
+        let mut no_data = base_req(Network::Solana, Mode::Live, "sol-buy-no-liq");
+        no_data.dex = DexSafetyInput::default();
+        let out_none = ExecutionAdapter::execute_order(&conn, &no_data, &mut ctx);
+        assert!(!out_none.filled);
+        assert_eq!(out_none.gate_code.as_deref(), Some("LOW_POOL_LIQUIDITY"));
+        assert!(out_none.note.contains("THIẾU"), "{}", out_none.note);
+        assert!(out_none.order_id.is_none(), "phải bị từ chối TRƯỚC khi lập order");
+        assert!(db::list_orders(&conn, None, 10).unwrap().is_empty());
+
+        // (b) Pool quá mỏng ($50k < $250k — đúng độ sâu tham chiếu của tokenized stock) ⇒ từ chối.
+        let mut thin = base_req(Network::Solana, Mode::Live, "sol-buy-thin");
+        thin.dex.pool_liquidity_usd = Some(50_000.0);
+        let out_thin = ExecutionAdapter::execute_order(&conn, &thin, &mut ctx);
+        assert!(!out_thin.filled);
+        assert_eq!(out_thin.gate_code.as_deref(), Some("LOW_POOL_LIQUIDITY"));
+        assert!(out_thin.order_id.is_none());
+        assert!(db::list_orders(&conn, None, 10).unwrap().is_empty());
+
+        // (c) Đủ thanh khoản (fixture $2M) ⇒ đi tiếp tới Jupiter quote và khớp như cũ.
+        let out_ok = ExecutionAdapter::execute_order(&conn, &base_req(Network::Solana, Mode::Live, "sol-buy-liq-ok"), &mut ctx);
+        assert!(out_ok.filled, "Solana LIVE mock BUY must reconcile: {}", out_ok.note);
+        assert_eq!(out_ok.order_state, Some(OrderState::Reconciled));
+
+        // (d) Lệnh THOÁT không cần dữ liệu thanh khoản (ưu tiên thoát về USDC).
+        let mut exit = base_req(Network::Solana, Mode::Live, "sol-exit-no-liq");
+        exit.side = ExecSide::Exit;
+        exit.intent_type = IntentType::ProtectiveExit;
+        exit.base_qty = 0.5;
+        exit.dex = DexSafetyInput::default();
+        let out_exit = ExecutionAdapter::execute_order(&conn, &exit, &mut ctx);
+        assert!(out_exit.filled, "Solana LIVE EXIT failed: {}", out_exit.note);
+    }
+
+    /// Solana LIVE MUA với quote bị impact vượt trần ⇒ huỷ TRƯỚC khi dựng/ký tx (PRICE_IMPACT_TOO_HIGH).
+    #[test]
+    fn live_solana_buy_rejects_high_price_impact_before_sign() {
+        let conn = db::open_in_memory().unwrap();
+        db::migrate(&conn).unwrap();
+        let al = sol_allowlist();
+        let kp = test_solana_keypair();
+        let transport_arc = Arc::new(MockSolTransport::new(
+            "So11111111111111111111111111111111111111112",
+            "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+        ));
+        // priceImpactPct = 0.006 = 0.6 % = 60 bps: vượt trần 50 bps của lệnh MUA, nhưng vẫn trong
+        // trần nới ×3 (450 bps) của lệnh THOÁT phòng vệ.
+        *transport_arc.quote_price_impact_pct.lock().unwrap() = 0.006;
+        let shared_transport = SharedMockSol(Arc::clone(&transport_arc));
+        let client = SolanaChainClient::new(
+            vec![SolanaRpcEndpoint {
+                label: "mock".to_string(),
+                url: "https://mock-solana-rpc.local".to_string(),
+            }],
+            shared_transport.clone(),
+        )
+        .unwrap();
+        let mut ctx = ExecutionContext {
+            arb: None,
+            sol: Some(SolanaLiveContext {
+                client: &client,
+                transport: &shared_transport,
+                keypair: &kp,
+                allowlist: &al,
+                jupiter_base_url: "https://mock-jup.local".to_string(),
+                jito_enabled: false,
+                jito_url: None,
+                jito_tip_lamports: None,
+                cu_price_micro_lamports: Some(10_000),
+                sol_usd: 200.0,
+                receipt_poll_attempts: 1,
+                receipt_poll_interval: Duration::from_millis(0),
+            }),
+        };
+
+        let out_hi = ExecutionAdapter::execute_order(&conn, &base_req(Network::Solana, Mode::Live, "sol-buy-hi-impact"), &mut ctx);
+        assert!(!out_hi.filled);
+        assert_eq!(out_hi.gate_code.as_deref(), Some("PRICE_IMPACT_TOO_HIGH"));
+        assert_eq!(out_hi.order_state, Some(OrderState::Cancelled));
+        assert!(out_hi.tx_hash.is_none(), "KHÔNG được ký/phát tx khi impact vượt trần");
+        let row = db::list_orders(&conn, None, 10).unwrap();
+        assert_eq!(row.len(), 1);
+        assert_eq!(row[0].error_code.as_deref(), Some("PRICE_IMPACT_TOO_HIGH"));
+
+        // Cùng quote đó cho lệnh THOÁT phòng vệ vẫn đi qua (trần impact thoát được nới ×3 như cũ).
+        let mut exit = base_req(Network::Solana, Mode::Live, "sol-exit-hi-impact");
+        exit.side = ExecSide::Exit;
+        exit.intent_type = IntentType::ProtectiveExit;
+        exit.base_qty = 0.5;
+        let out_exit = ExecutionAdapter::execute_order(&conn, &exit, &mut ctx);
+        assert_ne!(out_exit.gate_code.as_deref(), Some("PRICE_IMPACT_TOO_HIGH"), "lệnh thoát không bị chặn bởi trần impact của lệnh mua");
+    }
+
+    // ─────────────────── Spec §5.2: leo thang trượt giá cho lệnh thoát phòng vệ ───────────────────
+
+    /// Đúng chuỗi leo thang 50 → 100 → 200 bps, tối đa 3 lần thử, lần sau luôn ≥ lần trước.
+    #[test]
+    fn protective_exit_escalation_ladder_is_50_100_200() {
+        let policy = ProtectiveExitEscalation::default();
+        assert_eq!(policy.steps_bps, [50.0, 100.0, 200.0]);
+        assert_eq!(policy.interval, Duration::from_secs(3));
+        assert_eq!(ProtectiveExitEscalation::MAX_ATTEMPTS, 3);
+        assert_eq!(policy.ladder(50.0), [50.0, 100.0, 200.0]);
+        // Lần đầu giữ ĐÚNG trần chiến lược (không nới), các bậc sau không thấp hơn bậc trước.
+        assert_eq!(policy.ladder(30.0), [30.0, 100.0, 200.0]);
+        assert_eq!(policy.ladder(100.0), [100.0, 100.0, 200.0]);
+        assert_eq!(policy.ladder(150.0), [150.0, 150.0, 200.0]);
+        // Không bao giờ vượt trần cứng 250 bps của cổng PROTECTIVE.
+        assert_eq!(policy.ladder(300.0), [250.0, 250.0, 250.0]);
+        // Trần chiến lược hỏng ⇒ về đúng bậc thang mặc định.
+        assert_eq!(policy.ladder(f64::NAN), [50.0, 100.0, 200.0]);
+        assert_eq!(policy.ladder(0.0), [50.0, 100.0, 200.0]);
+    }
+
+    /// Chỉ những thất bại "chắc chắn KHÔNG khớp + họ trượt giá/quote tạm thời" mới được leo thang.
+    #[test]
+    fn protective_exit_escalation_retries_only_definitive_slippage_failures() {
+        use OrderState::*;
+        for code in ["SOLANA_TX_FAILED", "TX_EXPIRED", "PRICE_IMPACT_TOO_HIGH", "STALE_QUOTE", "SLIPPAGE_TOO_TIGHT"] {
+            assert!(is_slippage_escalatable_failure(Some(code), Some(Failed)), "{code}/Failed");
+            assert!(is_slippage_escalatable_failure(Some(code), Some(Expired)), "{code}/Expired");
+            assert!(is_slippage_escalatable_failure(Some(code), None), "{code} chặn trước khi lập order");
+        }
+        // "Có thể đã ghi ra chain" ⇒ tuyệt đối không thử lại.
+        for code in ["UNKNOWN_TX_STATE", "BROADCAST_UNCERTAIN", "BALANCE_MISMATCH", "SOLANA_TX_FAILED", "PRICE_IMPACT_TOO_HIGH"] {
+            assert!(!is_slippage_escalatable_failure(Some(code), Some(Unknown)), "{code}/Unknown");
+            assert!(!is_slippage_escalatable_failure(Some(code), Some(Broadcast)), "{code}/Broadcast");
+            assert!(!is_slippage_escalatable_failure(Some(code), Some(Signed)), "{code}/Signed");
+        }
+        // Hết gas / lỗi cấu trúc / đã khớp ⇒ không leo thang.
+        for code in [
+            "GAS_NOT_READY",
+            "INSUFFICIENT_SOL_RESERVE",
+            "TOKEN_NOT_ALLOWED",
+            "UNSUPPORTED_PAIR",
+            "BAD_AMOUNT",
+            "NO_PENDING_TX",
+            "DUPLICATE_INTENT",
+            "DB_ERROR",
+            "LIVE_GUARD_BLOCKED",
+            "TX_REVERTED",
+        ] {
+            assert!(!is_slippage_escalatable_failure(Some(code), Some(Failed)), "{code}");
+            assert!(!is_slippage_escalatable_failure(Some(code), None), "{code}");
+        }
+        assert!(!is_slippage_escalatable_failure(None, Some(Failed)));
+    }
+
+    /// Lệnh thoát phòng vệ Solana thất bại do trượt giá ⇒ thử lại đúng 50 → 100 → 200 (không quá 3 lần),
+    /// mỗi lần là một `client_order_id` riêng; thất bại "không chắc" thì DỪNG ngay sau 1 lần.
+    #[test]
+    fn protective_exit_runner_escalates_50_100_200_then_stops() {
+        let base = base_req(Network::Solana, Mode::Live, "v4-solana-SOL-USDT-42-EXIT");
+        let exit_req = OrderExecRequest {
+            side: ExecSide::Exit,
+            intent_type: IntentType::ProtectiveExit,
+            base_qty: 0.5,
+            max_slippage_bps: 50.0,
+            ..base.clone()
+        };
+        let mut policy = ProtectiveExitEscalation::default();
+        policy.interval = Duration::ZERO; // test: không chờ 3 giây thật
+
+        // (1) Hai lần đầu revert do trượt giá, lần 3 khớp ⇒ đúng chuỗi 50 → 100 → 200 rồi DỪNG.
+        let mut seen: Vec<(String, f64)> = Vec::new();
+        let (out, attempts) = run_protective_exit_with_escalation(&exit_req, policy, |req| {
+            seen.push((req.client_order_id.clone(), req.max_slippage_bps));
+            if seen.len() < 3 {
+                rejected_terminal("SOLANA_TX_FAILED", OrderState::Failed)
+            } else {
+                filled_outcome()
+            }
+        });
+        assert!(out.filled);
+        assert_eq!(
+            seen.iter().map(|(_, b)| *b).collect::<Vec<_>>(),
+            vec![50.0, 100.0, 200.0],
+            "đúng chuỗi escalations"
+        );
+        assert_eq!(
+            seen.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+            vec![
+                "v4-solana-SOL-USDT-42-EXIT",
+                "v4-solana-SOL-USDT-42-EXIT-ESCAL1",
+                "v4-solana-SOL-USDT-42-EXIT-ESCAL2"
+            ]
+        );
+        assert_eq!(attempts.len(), 3);
+        assert_eq!(attempts[1].slippage_bps, 100.0);
+        assert_eq!(attempts[2].slippage_bps, 200.0);
+
+        // (2) Revert cả 3 lần ⇒ DỪNG ở đúng 3 lần (không lặp vô hạn), không vượt 200 bps.
+        let mut count = 0usize;
+        let (out, attempts) = run_protective_exit_with_escalation(&exit_req, policy, |_| {
+            count += 1;
+            rejected_terminal("SOLANA_TX_FAILED", OrderState::Failed)
+        });
+        assert!(!out.filled);
+        assert_eq!(count, 3, "tối đa 3 lần thử");
+        assert_eq!(attempts.iter().map(|a| a.slippage_bps).collect::<Vec<_>>(), vec![50.0, 100.0, 200.0]);
+
+        // (3) Thất bại "có thể đã ghi ra chain" ⇒ đúng MỘT lần, không bao giờ thử lại.
+        let mut count = 0usize;
+        let (out, attempts) = run_protective_exit_with_escalation(&exit_req, policy, |_| {
+            count += 1;
+            rejected_terminal("UNKNOWN_TX_STATE", OrderState::Unknown)
+        });
+        assert!(!out.filled);
+        assert_eq!(count, 1);
+        assert_eq!(attempts.len(), 1);
+
+        // (4) Hết gas ⇒ không leo thang (thử lại vô nghĩa).
+        let mut count = 0usize;
+        run_protective_exit_with_escalation(&exit_req, policy, |_| {
+            count += 1;
+            rejected_terminal("GAS_NOT_READY", OrderState::Failed)
+        });
+        assert_eq!(count, 1);
+
+        // (5) Khớp ngay lần đầu ⇒ không có lần thử nào khác.
+        let mut count = 0usize;
+        let (out, attempts) = run_protective_exit_with_escalation(&exit_req, policy, |_| {
+            count += 1;
+            filled_outcome()
+        });
+        assert!(out.filled);
+        assert_eq!(count, 1);
+        assert_eq!(attempts.len(), 1);
+
+        // (6) Lệnh thoát KHÔNG phòng vệ hoặc ngoài Solana ⇒ giữ hành vi cũ: đúng MỘT lần.
+        for other in [
+            OrderExecRequest { intent_type: IntentType::TrailExit, ..exit_req.clone() },
+            OrderExecRequest { intent_type: IntentType::TargetExit, ..exit_req.clone() },
+            OrderExecRequest { network: Network::Arbitrum, ..exit_req.clone() },
+            OrderExecRequest { side: ExecSide::Buy, intent_type: IntentType::Entry, ..exit_req.clone() },
+        ] {
+            let mut count = 0usize;
+            let (out, attempts) = run_protective_exit_with_escalation(&other, policy, |_| {
+                count += 1;
+                rejected_terminal("SOLANA_TX_FAILED", OrderState::Failed)
+            });
+            assert!(!out.filled);
+            assert_eq!(count, 1, "không leo thang cho intent/side/network này");
+            assert_eq!(attempts.len(), 1);
+        }
+    }
+
+    fn rejected_terminal(code: &str, state: OrderState) -> OrderExecOutcome {
+        OrderExecOutcome {
+            filled: false,
+            order_id: Some(format!("ord-{code}")),
+            order_state: Some(state),
+            tx_hash: None,
+            fill_price: 0.0,
+            filled_base_qty: 0.0,
+            filled_notional_usd: 0.0,
+            gas_usd: 0.0,
+            gate_code: Some(code.to_string()),
+            note: format!("{code} (mock)"),
+        }
+    }
+
+    fn filled_outcome() -> OrderExecOutcome {
+        OrderExecOutcome {
+            filled: true,
+            order_id: Some("ord-filled".to_string()),
+            order_state: Some(OrderState::Reconciled),
+            tx_hash: Some("sig".to_string()),
+            fill_price: 200.0,
+            filled_base_qty: 0.5,
+            filled_notional_usd: 100.0,
+            gas_usd: 0.0,
+            gate_code: None,
+            note: "filled (mock)".to_string(),
         }
     }
 
@@ -3014,11 +3734,151 @@ mod tests {
         );
         assert_eq!(out_whale.gate_code.as_deref(), Some("PRICE_IMPACT_TOO_HIGH"));
 
-        // 5) Solana tokenized equity pair mapping resolves CBBTC, NVDAX, SPCX, ANT cleanly
+        // 5) Solana tokenized equity pair mapping resolves CBBTC, NVDAX, SPCX, ANT and all xStocks cleanly
         assert_eq!(solana_base_token_key_for_pair("CBBTC-USDT"), Some("CBBTC"));
         assert_eq!(solana_base_token_key_for_pair("NVDAX-USDT"), Some("NVDAX"));
         assert_eq!(solana_base_token_key_for_pair("SPCX-USDT"), Some("SPCX"));
         assert_eq!(solana_base_token_key_for_pair("ANT-USDT"), Some("ANT"));
+        for (pair, key) in [
+            ("AAPLX-USDT", "AAPLX"),
+            ("MSFTX-USDT", "MSFTX"),
+            ("TSLAX-USDT", "TSLAX"),
+            ("GOOGLX-USDT", "GOOGLX"),
+            ("AMZNX-USDT", "AMZNX"),
+            ("METAX-USDT", "METAX"),
+            ("SPYX-USDT", "SPYX"),
+            ("QQQX-USDT", "QQQX"),
+            ("COINX-USDT", "COINX"),
+            ("MSTRX-USDT", "MSTRX"),
+            ("GLDX-USDT", "GLDX"),
+            ("CRCLX-USDT", "CRCLX"),
+        ] {
+            assert_eq!(solana_base_token_key_for_pair(pair), Some(key));
+        }
         assert_eq!(solana_base_token_key_for_pair("ETH-USDT"), None);
+    }
+
+    #[test]
+    fn solana_allowlist_mismatch_against_canonical_mint_is_rejected_before_quote_or_sign() {
+        let raw = include_str!("../../../config/allowlist.solana.json");
+        let shipped = parse_solana_allowlist_json(raw).unwrap();
+
+        // Shipped allowlist parses and every supported Solana equity pair maps to its exact
+        // canonical mint, with 8 decimals and tradable=true.
+        for pair in [
+            "CBBTC-USDT",
+            "NVDAX-USDT",
+            "SPCX-USDT",
+            "ANT-USDT",
+            "AAPLX-USDT",
+            "MSFTX-USDT",
+            "TSLAX-USDT",
+            "GOOGLX-USDT",
+            "AMZNX-USDT",
+            "METAX-USDT",
+            "SPYX-USDT",
+            "QQQX-USDT",
+            "COINX-USDT",
+            "MSTRX-USDT",
+            "GLDX-USDT",
+            "CRCLX-USDT",
+        ] {
+            let key = solana_base_token_key_for_pair(pair).expect("pair must map to token key");
+            let tok = shipped
+                .find_token_by_key(key)
+                .unwrap_or_else(|| panic!("shipped allowlist missing {key}"));
+            assert!(tok.tradable, "{key} must be tradable");
+            assert_eq!(tok.decimals, 8, "{key} decimals");
+            assert_eq!(
+                Some(tok.mint.as_str()),
+                crate::feeds::solana_mint_for_pair(pair),
+                "shipped allowlist mint for {pair} must equal canonical mint"
+            );
+            assert!(!tok.pricing.trim().is_empty(), "{key} pricing must be non-empty");
+        }
+
+        // Tamper the allowlist: swap AAPLX mint to an attacker-controlled valid Solana address.
+        let canonical_aaplx = "XsbEhLAtcf6HdfpFZ5xEMdqW8nfAvcsP5bdudRLJzJp";
+        let attacker_mint = "11111111111111111111111111111111";
+        let tampered_raw = raw.replacen(canonical_aaplx, attacker_mint, 1);
+        assert_ne!(tampered_raw, raw);
+        let tampered = parse_solana_allowlist_json(&tampered_raw).unwrap();
+        assert_eq!(
+            tampered.find_token_by_key("AAPLX").unwrap().mint,
+            attacker_mint
+        );
+
+        let conn = db::open_in_memory().unwrap();
+        db::migrate(&conn).unwrap();
+        let kp = test_solana_keypair();
+        let transport_arc = Arc::new(MockSolTransport::new(
+            "So11111111111111111111111111111111111111112",
+            "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+        ));
+        let shared_transport = SharedMockSol(Arc::clone(&transport_arc));
+        let client = SolanaChainClient::new(
+            vec![SolanaRpcEndpoint {
+                label: "mock".to_string(),
+                url: "https://mock-solana-rpc.local".to_string(),
+            }],
+            shared_transport.clone(),
+        )
+        .unwrap();
+        let mut ctx = ExecutionContext {
+            arb: None,
+            sol: Some(SolanaLiveContext {
+                client: &client,
+                transport: &shared_transport,
+                keypair: &kp,
+                allowlist: &tampered,
+                jupiter_base_url: "https://mock-jup.local".to_string(),
+                jito_enabled: false,
+                jito_url: None,
+                jito_tip_lamports: None,
+                cu_price_micro_lamports: Some(10_000),
+                sol_usd: 200.0,
+                receipt_poll_attempts: 1,
+                receipt_poll_interval: Duration::from_millis(0),
+            }),
+        };
+        let mut req = base_req(Network::Solana, Mode::Live, "sol-spoof-aaplx");
+        req.pair = "AAPLX-USDT".to_string();
+        req.mid_price = 200.0;
+        let out = ExecutionAdapter::execute_order(&conn, &req, &mut ctx);
+        assert!(!out.filled, "tampered allowlist mint must never fill");
+        assert_eq!(out.gate_code.as_deref(), Some("TOKEN_NOT_ALLOWED"), "{}", out.note);
+        assert!(out.note.contains("mint mismatch"), "{}", out.note);
+        assert!(
+            out.order_id.is_none(),
+            "mismatch must be rejected BEFORE order insert/quote/sign"
+        );
+        assert!(db::list_orders(&conn, None, 10).unwrap().is_empty());
+
+        // Sanity check: the shipped (untampered) allowlist reaches Jupiter quote path for the same pair.
+        let mut ctx_ok = ExecutionContext {
+            arb: None,
+            sol: Some(SolanaLiveContext {
+                client: &client,
+                transport: &shared_transport,
+                keypair: &kp,
+                allowlist: &shipped,
+                jupiter_base_url: "https://mock-jup.local".to_string(),
+                jito_enabled: false,
+                jito_url: None,
+                jito_tip_lamports: None,
+                cu_price_micro_lamports: Some(10_000),
+                sol_usd: 200.0,
+                receipt_poll_attempts: 1,
+                receipt_poll_interval: Duration::from_millis(0),
+            }),
+        };
+        let mut ok_req = base_req(Network::Solana, Mode::Live, "sol-ok-aaplx");
+        ok_req.pair = "AAPLX-USDT".to_string();
+        ok_req.mid_price = 200.0;
+        let out_ok = ExecutionAdapter::execute_order(&conn, &ok_req, &mut ctx_ok);
+        // Mock Jupiter hardcodes WSOL/USDT mints, so the canonical pair passes the allowlist
+        // guard and fails later at the quote-response mint check (NOT TOKEN_NOT_ALLOWED).
+        assert_ne!(out_ok.gate_code.as_deref(), Some("TOKEN_NOT_ALLOWED"), "{}", out_ok.note);
+        assert_ne!(out_ok.gate_code.as_deref(), Some("UNSUPPORTED_PAIR"), "{}", out_ok.note);
     }
 }

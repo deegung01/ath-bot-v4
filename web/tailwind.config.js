@@ -60,8 +60,9 @@ export default {
         '3xl': 'var(--space-3xl)'
       },
       fontSize: {
-        /* 12px = sàn của luật §6 (không có chữ nhỏ hơn) */
-        label: ['12px', { lineHeight: '1.4', letterSpacing: '0.04em' }],
+        /* 13px = sàn chữ dễ hiểu cho toàn bộ dashboard */
+        xs: ['13px', { lineHeight: '1.4' }],
+        label: ['13px', { lineHeight: '1.4', letterSpacing: '0.04em' }],
         body: ['13px', { lineHeight: '1.45' }],
         head: ['15px', { lineHeight: '1.35' }],
         hero: ['28px', { lineHeight: '1.15' }]

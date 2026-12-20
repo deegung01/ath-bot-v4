@@ -19,11 +19,9 @@ interface PresetDef {
 const PRESETS: readonly PresetDef[] = [
   {
     id: 'conservative',
-    label: 'Bảo thủ V4',
-    desc: 'V4 · σ* 12% · λK 0.25 · Gas ≤ $0.020',
+    label: 'Bảo thủ',
+    desc: 'Rủi ro 12% · Kelly 0.25',
     patch: {
-      strategyVersion: 'V4',
-      strategyProfile: 'TREND_ONLY',
       capitalMode: 'AUTO',
       targetVolPct: 12,
       kellyFraction: 0.25,
@@ -32,11 +30,9 @@ const PRESETS: readonly PresetDef[] = [
   },
   {
     id: 'standard',
-    label: 'Chuẩn V4 (Khuyên dùng)',
-    desc: 'V4 · σ* 18% · λK 0.35 · Gas ≤ $0.025',
+    label: 'Chuẩn (khuyên dùng)',
+    desc: 'Rủi ro 18% · Kelly 0.35',
     patch: {
-      strategyVersion: 'V4',
-      strategyProfile: 'HYBRID',
       capitalMode: 'AUTO',
       targetVolPct: 18,
       kellyFraction: 0.35,
@@ -45,14 +41,12 @@ const PRESETS: readonly PresetDef[] = [
   },
   {
     id: 'growth',
-    label: 'Tăng trưởng V4',
-    desc: 'V4 · σ* 24% · λK 0.50 · Gas ≤ $0.040',
+    label: 'Tăng trưởng',
+    desc: 'Rủi ro 24% · Kelly 0.50',
     patch: {
-      strategyVersion: 'V4',
-      strategyProfile: 'HYBRID',
       capitalMode: 'AUTO',
       targetVolPct: 24,
-      kellyFraction: 0.50,
+      kellyFraction: 0.5,
       maxGasUsd: 0.04
     }
   }
@@ -87,7 +81,7 @@ export function QuickPresetsCard({
     const ac = new AbortController();
     try {
       const updated = await updateRuntimeConfig(token, preset.patch, ac.signal);
-      setStatusMsg(`Đã kích hoạt cấu hình "${preset.label}" (hiệu lực ngay).`);
+      setStatusMsg(`Đã kích hoạt cấu hình "${preset.label}".`);
       onApplied(updated);
     } catch (e) {
       setStatusMsg(`Lỗi áp dụng: ${describeFailure(toFailure(e))}`);
@@ -97,17 +91,17 @@ export function QuickPresetsCard({
   };
 
   return (
-    <section className="card flex flex-col gap-2.5 min-w-0" aria-label="Cấu hình nhanh V4 1-Click">
+    <section className="pro-subsection" aria-label="Cấu hình nhanh">
       <div className="flex items-center justify-between gap-2 flex-wrap">
-        <h2 className="lbl m-0">Cấu hình Nhanh V4 (1-Click)</h2>
+        <h2 className="lbl m-0">Cấu hình nhanh</h2>
         <Pill tone={configSummary ? 'ok' : 'default'}>
           {configSummary
-            ? `${configSummary.strategyVersion || 'V4'} · σ* ${(configSummary.targetVolPct ?? 18).toFixed(0)}% · λK ${(configSummary.kellyFraction ?? 0.35).toFixed(2)}`
-            : 'Chưa nạp token'}
+            ? `Rủi ro ${(configSummary.targetVolPct ?? 18).toFixed(0)}% · Kelly ${(configSummary.kellyFraction ?? 0.35).toFixed(2)}`
+            : 'Chưa kết nối'}
         </Pill>
       </div>
 
-      <div className="flex flex-col gap-2">
+      <div className="preset-list">
         {PRESETS.map((preset) => {
           const active = matchesPreset(configSummary, preset);
           const busy = savingId === preset.id;
@@ -117,29 +111,21 @@ export function QuickPresetsCard({
               type="button"
               disabled={token === '' || savingId !== null}
               onClick={() => void handleSelect(preset)}
-              className={`w-full text-left p-2.5 rounded-lg border transition-colors flex flex-col gap-1 min-h-[44px] ${
-                active
-                  ? 'border-[var(--accent)] bg-[var(--accent-subtle)]'
-                  : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[var(--border-default)]'
-              } disabled:opacity-55`}
+              className={`preset-btn${active ? ' is-active' : ''}`}
               aria-pressed={active}
             >
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-semibold text-xs text-[var(--text-primary)]">
-                  {busy ? `Đang áp dụng ${preset.label}…` : preset.label}
-                </span>
-                {active ? <Pill tone="ok">Đang dùng</Pill> : null}
-              </div>
-              <span className="text-xs font-mono tabular-nums text-[var(--text-secondary)]">{preset.desc}</span>
+              <span className="preset-name">{busy ? `Đang áp dụng ${preset.label}…` : preset.label}</span>
+              <span className="preset-desc">{preset.desc}</span>
+              {active ? <Pill tone="ok">Đang dùng</Pill> : null}
             </button>
           );
         })}
       </div>
 
       {statusMsg !== null ? (
-        <div className="text-xs text-[var(--accent)]">{statusMsg}</div>
+        <div className="text-[13px] text-[var(--accent)]">{statusMsg}</div>
       ) : token === '' ? (
-        <div className="text-xs text-[var(--text-muted)]">Nhập API Token để chuyển nhanh cấu hình.</div>
+        <div className="text-[13px] text-[var(--text-muted)]">Kết nối API để chuyển nhanh cấu hình.</div>
       ) : null}
     </section>
   );
