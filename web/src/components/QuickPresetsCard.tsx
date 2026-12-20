@@ -5,6 +5,7 @@ import { Pill } from './ui';
 
 export interface QuickPresetsCardProps {
   readonly token: string;
+  readonly sessionAuth?: boolean;
   readonly configSummary: ConfigSummaryPayload | null;
   readonly onApplied: (updated: ConfigSummaryPayload) => void;
 }
@@ -68,14 +69,16 @@ function matchesPreset(cfg: ConfigSummaryPayload | null, preset: PresetDef): boo
 
 export function QuickPresetsCard({
   token,
+  sessionAuth = false,
   configSummary,
   onApplied
 }: QuickPresetsCardProps): ReactNode {
+  const connected = token !== '' || sessionAuth;
   const [savingId, setSavingId] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
   const handleSelect = async (preset: PresetDef): Promise<void> => {
-    if (token === '') return;
+    if (!connected) return;
     setSavingId(preset.id);
     setStatusMsg(null);
     const ac = new AbortController();
@@ -109,7 +112,7 @@ export function QuickPresetsCard({
             <button
               key={preset.id}
               type="button"
-              disabled={token === '' || savingId !== null}
+              disabled={!connected || savingId !== null}
               onClick={() => void handleSelect(preset)}
               className={`preset-btn${active ? ' is-active' : ''}`}
               aria-pressed={active}
@@ -124,7 +127,7 @@ export function QuickPresetsCard({
 
       {statusMsg !== null ? (
         <div className="text-[13px] text-[var(--accent)]">{statusMsg}</div>
-      ) : token === '' ? (
+      ) : !connected ? (
         <div className="text-[13px] text-[var(--text-muted)]">Kết nối API để chuyển nhanh cấu hình.</div>
       ) : null}
     </section>

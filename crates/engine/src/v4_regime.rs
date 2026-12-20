@@ -350,7 +350,7 @@ mod tests {
     fn green_expansion_bar_does_not_trigger_vol_expansion() {
         let mut rf = V4RegimeFilter::new();
         // Warm up past regime filter warmup
-        let mut bull = base_features(505);
+        let bull = base_features(505);
         for _ in 0..4 {
             rf.step(&bull);
         }

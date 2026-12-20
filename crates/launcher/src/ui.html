@@ -1440,11 +1440,11 @@
                   <input id="in-supabase-url" type="text" placeholder="https://xxxx.supabase.co" autocomplete="off" spellcheck="false" />
                 </div>
                 <div class="field">
-                  <label for="in-supabase-key" title="SUPABASE_SERVICE_ROLE_KEY">
-                    <span>Service Role Key</span>
-                    <span class="hint-sec">Được che</span>
+                  <label for="in-supabase-anon-key" title="SUPABASE_ANON_KEY">
+                    <span>Anon Key (RLS)</span>
+                    <span class="hint-sec">Desktop an toàn</span>
                   </label>
-                  <input id="in-supabase-key" type="password" placeholder="Nhập Service Role Key (được che)" autocomplete="off" spellcheck="false" />
+                  <input id="in-supabase-anon-key" type="text" data-env="SUPABASE_ANON_KEY" placeholder="Nhập Supabase Anon Key (dùng cùng Row Level Security)" autocomplete="off" spellcheck="false" />
                 </div>
                 <div class="field-row">
                   <div class="field">
@@ -1997,7 +1997,7 @@
         arbRpcFallback1: document.getElementById("in-arb-rpc-fallback-1").value,
         arbRpcFallback2: document.getElementById("in-arb-rpc-fallback-2").value,
         supabaseUrl: document.getElementById("in-supabase-url").value,
-        supabaseServiceRoleKey: document.getElementById("in-supabase-key").value,
+        supabaseAnonKey: document.getElementById("in-supabase-anon-key").value,
         athLicenseKey: "",
         v3CapitalMode: document.getElementById("in-v3-capital-mode").value,
         v3OrderSizePct: document.getElementById("in-v3-order-size-pct").value,
@@ -2057,7 +2057,7 @@
         tgToken: document.getElementById("in-tg-token").value,
         tgChat: document.getElementById("in-tg-chat").value,
         supabaseUrl: document.getElementById("in-supabase-url").value,
-        supabaseServiceRoleKey: document.getElementById("in-supabase-key").value,
+        supabaseAnonKey: document.getElementById("in-supabase-anon-key").value,
         athLicenseKey: "",
         v3CapitalMode: document.getElementById("in-v3-capital-mode").value,
         v3OrderSizePct: document.getElementById("in-v3-order-size-pct").value,
@@ -2355,7 +2355,8 @@
       document.getElementById("in-arb-rpc-fallback-1").value = typeof cfg.arbRpcFallback1 === "string" ? cfg.arbRpcFallback1 : "https://arb1.arbitrum.io/rpc";
       document.getElementById("in-arb-rpc-fallback-2").value = typeof cfg.arbRpcFallback2 === "string" ? cfg.arbRpcFallback2 : "https://1rpc.io/arb";
       document.getElementById("in-supabase-url").value = typeof cfg.supabaseUrl === "string" ? cfg.supabaseUrl : "";
-      document.getElementById("in-supabase-key").value = cfg.supabaseServiceRoleKey || (cfg.hasSupabaseKey ? MASK : "");
+      document.getElementById("in-supabase-anon-key").value =
+        typeof cfg.supabaseAnonKey === "string" ? cfg.supabaseAnonKey : "";
       document.getElementById("in-host").value = cfg.host || "127.0.0.1";
       document.getElementById("in-port").value = cfg.port || "8787";
       document.getElementById("in-token").value = cfg.token || "";
@@ -2434,10 +2435,6 @@
         const tgEl = document.getElementById("in-tg-token");
         if (tgEl.value.trim() && tgEl.value.trim() !== MASK) {
           tgEl.value = MASK;
-        }
-        const sbEl = document.getElementById("in-supabase-key");
-        if (sbEl.value.trim() && sbEl.value.trim() !== MASK) {
-          sbEl.value = MASK;
         }
       }
       updateChecklist();

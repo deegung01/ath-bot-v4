@@ -2660,6 +2660,59 @@ td.n {
   color: var(--text-secondary);
 }
 
+/* Phase 2.1 — banner cảnh báo bảo mật (minimal/light, dùng token semantic sẵn có) */
+.svc-banner {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-control);
+  background: var(--bg-elevated);
+  min-width: 0;
+}
+
+.svc-banner.warn {
+  background: var(--warning-subtle);
+  border-color: var(--warning-border);
+}
+
+.svc-banner.danger {
+  background: var(--danger-subtle);
+  border-color: var(--danger-border);
+}
+
+.svc-banner-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 260px;
+}
+
+.svc-banner-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.svc-banner-text {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.svc-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 .svc-msg {
   font-size: 13px;
   font-weight: 600;

@@ -149,6 +149,10 @@ pub const NEVER_RETRY_CODES: &[&str] = &[
     "BROADCAST_ALREADY_ATTEMPTED",
     // ─── M2 (Arbitrum / Solana hardening) ───
     "ZERO_AMOUNT_OUT_MIN",
+    // ─── V5 (Phase 1.2 — V4.2 symbol map) ───
+    // Signal symbol không có execution pair khả dụng trên mạng/allowlist (vd Tech trên Arbitrum):
+    // lỗi cấu hình tất định ⇒ bỏ qua tín hiệu an toàn, không retry mù.
+    "EXEC_PAIR_UNAVAILABLE_ON_NETWORK",
 ];
 
 /// Dừng sớm vì mã NÀY thì **phải rung chuông**: chúng nghĩa là *"có thể đã ghi ra chain"*, *"thế giới không
@@ -490,6 +494,7 @@ pub const NON_ERROR_LITERALS: &[(&str, &str)] = &[
     ("SPOT_GRID", "alias tên hồ sơ chiến lược V3 Grid"),
     ("V3_STRATEGY_PROFILE", "tên biến môi trường chọn hồ sơ chiến lược V3"),
     ("V3_CAPITAL_MODE", "tên biến môi trường chọn chế độ vốn V3"),
+    ("AUTO", "giá trị CapitalMode::Auto"),
     ("MANUAL", "giá trị CapitalMode::Manual"),
     ("MICRO", "nhãn tier vốn V3 (< $200)"),
     ("SMALL", "nhãn tier vốn V3 ($200-$2k)"),
@@ -607,6 +612,12 @@ pub const NON_ERROR_LITERALS: &[(&str, &str)] = &[
     ("SOLANA_RPC_URL", "khoá biến môi trường RPC Solana dự phòng mặc định"),
     ("SUPERSECRET", "chuỗi bí mật giả lập trong test ẩn URL RPC Solana"),
     ("OTHERSECRET", "chuỗi bí mật giả lập trong test ẩn URL RPC Solana"),
+    // ── V5 Phase 2.1 — secret_store DPAPI ──
+    ("SOLANA_PRIVATE_KEY", "khoá biến môi trường chứa secret (mã hóa DPAPI — không phải mã lỗi §108)"),
+    ("TELEGRAM_BOT_TOKEN", "khoá biến môi trường chứa secret (mã hóa DPAPI — không phải mã lỗi §108)"),
+    ("SUPABASE_SERVICE_ROLE_KEY", "khoá biến môi trường chứa secret (mã hóa DPAPI — không phải mã lỗi §108)"),
+    ("WALLET_ADDRESS", "khoá biến môi trường địa chỉ ví trong test secret_store — không phải mã lỗi"),
+    ("PLAINTEXT_SECRET_DETECTED", "mã CẢNH BÁO Dashboard khi secret còn plaintext — không phải mã lỗi exit §108"),
 ];
 
 /// Danh sách literal được allowlist (tên, lý do).

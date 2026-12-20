@@ -17,6 +17,7 @@
 #![recursion_limit = "256"]
 
 mod app;
+mod auth;
 mod execution;
 mod feeds;
 mod halt;
@@ -25,12 +26,12 @@ mod ledger;
 mod license;
 mod market;
 mod offline;
+mod security;
 mod status;
 mod store;
 mod supabase;
 mod telegram;
 mod v3_live;
-mod v3_worker;
 mod v4_live;
 mod v4_worker;
 
@@ -104,7 +105,33 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         })?
     };
     let config: RuntimeConfig = config::load_from_env_text(&text)?;
-    let env = Arc::new(config::parse_env(&text));
+    let env_path_for_state = if cloud_mode && !env_path.exists() {
+        None
+    } else {
+        Some(env_path.clone())
+    };
+    let raw_env_map = config::parse_env(&text);
+    // Phase 2.1: giải mã secret `dpapi:...` trong RAM + chụp cảnh báo plaintext/service_role.
+    let (decrypted_env_map, security_status) = crate::security::prepare_env(
+        &raw_env_map,
+        cloud_mode,
+        env_path_for_state.is_some(),
+    )
+    .map_err(|error| format!("env_secret_prepare_failed: {error}"))?;
+    if !security_status.plaintext_secret_keys.is_empty() {
+        tracing::warn!(
+            code = engine::secret_store::PLAINTEXT_SECRET_DETECTED,
+            keys = ?security_status.plaintext_secret_keys,
+            "secret còn lưu plaintext trong .env — bấm 'Mã hóa secret ngay' (POST /api/security/encrypt-secrets)"
+        );
+    }
+    if security_status.service_role_in_desktop {
+        tracing::warn!(
+            code = crate::security::SERVICE_ROLE_IN_DESKTOP_CODE,
+            "SUPABASE_SERVICE_ROLE_KEY đang cấu hình trong chế độ desktop — rủi ro cao; dùng SUPABASE_ANON_KEY + RLS"
+        );
+    }
+    let env = Arc::new(decrypted_env_map);
     if config.mode == config::Mode::Live && !config::live_confirmed(&env) {
         // Spec rotation §5.3: LIVE chỉ có hiệu lực khi có biến xác nhận rõ ràng. Thiếu `LIVE_CONFIRM`
         // ⇒ worker KHÔNG dựng ngữ cảnh ký/phát (mọi lệnh bị `LIVE_GUARD_BLOCKED`) — nói rõ chứ không im.
@@ -227,9 +254,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         solana_client,
         solana_note,
         arbitrum_nonce_lane: Arc::new(std::sync::Mutex::new(None)),
-        wfo_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         wfo_job: Arc::new(tokio::sync::RwLock::new(None)),
         worker_wakeup: Arc::new(tokio::sync::Notify::new()),
+        env_path: env_path_for_state,
+        security: Arc::new(std::sync::RwLock::new(security_status)),
+        auth: Arc::new(std::sync::Mutex::new(crate::auth::AuthState::default())),
+        mutation_rate: Arc::new(std::sync::Mutex::new(crate::app::MutationRateLimiter::default())),
     };
 
     let active_telegram_status = crate::telegram::init_telegram_bot(&state);

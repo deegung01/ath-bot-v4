@@ -37,7 +37,8 @@ interface KeyedResult {
   readonly error: ApiFailure | null;
 }
 
-export function useBasketAdvisor(token: string, pairs: readonly string[]): BasketAdvisorState {
+export function useBasketAdvisor(token: string, pairs: readonly string[], sessionAuth = false): BasketAdvisorState {
+  const connected = token !== '' || sessionAuth;
   const key = basketKey(pairs);
   // Danh sách ổn định theo khoá: đổi THỨ TỰ cặp không gọi lại API.
   const stablePairs = useMemo((): readonly string[] => (key === '' ? [] : key.split('\u0000')), [key]);
@@ -46,7 +47,7 @@ export function useBasketAdvisor(token: string, pairs: readonly string[]): Baske
   const [retryTick, setRetryTick] = useState(0);
 
   useEffect(() => {
-    if (token === '' || stablePairs.length === 0) {
+    if (!connected || stablePairs.length === 0) {
       setPending(false);
       return undefined;
     }
@@ -69,7 +70,7 @@ export function useBasketAdvisor(token: string, pairs: readonly string[]): Baske
       window.clearTimeout(timer);
       ac.abort();
     };
-  }, [token, key, stablePairs, retryTick]);
+  }, [connected, token, key, stablePairs, retryTick]);
 
   const fresh = result !== null && result.key === key ? result : null;
   return {
@@ -77,7 +78,7 @@ export function useBasketAdvisor(token: string, pairs: readonly string[]): Baske
     evaluation: fresh?.evaluation ?? null,
     error: fresh?.error ?? null,
     pending,
-    enabled: token !== '',
+    enabled: connected,
     refresh: () => setRetryTick((t) => t + 1)
   };
 }

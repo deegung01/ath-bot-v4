@@ -647,16 +647,6 @@ impl Feeds {
         (until > now).then(|| until - now)
     }
 
-    fn gecko_rate_limited(&self) -> bool {
-        self.gecko_cooldown_remaining().is_some()
-    }
-
-    fn gecko_mark_cooldown(&self, secs: u64) {
-        if let Ok(mut guard) = self.gecko_cooldown_until.lock() {
-            *guard = Some(std::time::Instant::now() + Duration::from_secs(secs.clamp(1, 300)));
-        }
-    }
-
     fn gecko_mark_cooldown_for(&self, wait: Duration) {
         if let Ok(mut guard) = self.gecko_cooldown_until.lock() {
             let wait = wait.clamp(Duration::from_secs(1), Duration::from_secs(65));
@@ -2014,15 +2004,139 @@ pub fn top_solana_pool_liquidity_usd(v: &Value) -> Option<f64> {
         })
 }
 
-/// `true` nếu ngày UTC của `ts_ms` là Thứ 2–Thứ 6 (phiên chứng khoán Mỹ). KHÔNG biết lịch ngày lễ —
-/// ngày lễ do dữ liệu thiếu nến và forward-fill của `engine::v4_rotation` xử lý.
+/// Số ngày kể từ 1970-01-01 của ngày dương lịch UTC (Howard Hinnant days-from-civil).
+fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
+    let y = year as i64 - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = month as i64 + if month > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn civil_from_day_index(day: i64) -> (i32, u32, u32) {
+    let z = day + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    (year as i32, m as u32, d as u32)
+}
+
+/// Thứ trong tuần theo UTC, quy ước `0 = Thứ 2 … 6 = Chủ nhật`.
+fn weekday_mon0(day: i64) -> u32 {
+    // 1970-01-01 là Thứ 5 ⇒ day 0 = 3.
+    (day + 3).rem_euclid(7) as u32
+}
+
+fn observed_fixed_holiday(year: i32, month: u32, day: u32, observe_saturday: bool) -> i64 {
+    let base = days_from_civil(year, month, day);
+    match weekday_mon0(base) {
+        // Thứ 7: NYSE nghỉ Thứ 6 trước đó cho hầu hết ngày lễ (New Year's Day là ngoại lệ).
+        5 if observe_saturday => base - 1,
+        // Chủ nhật: nghỉ Thứ 2 kế tiếp.
+        6 => base + 1,
+        _ => base,
+    }
+}
+
+fn nth_weekday_of_month(year: i32, month: u32, weekday: u32, nth: i64) -> i64 {
+    let first = days_from_civil(year, month, 1);
+    let offset = (weekday as i64 - weekday_mon0(first) as i64).rem_euclid(7);
+    first + offset + 7 * (nth - 1)
+}
+
+fn last_weekday_of_month(year: i32, month: u32, weekday: u32) -> i64 {
+    let next_first = if month == 12 {
+        days_from_civil(year + 1, 1, 1)
+    } else {
+        days_from_civil(year, month + 1, 1)
+    };
+    let last = next_first - 1;
+    last - (weekday_mon0(last) as i64 - weekday as i64).rem_euclid(7)
+}
+
+/// Chủ nhật Phục sinh (thuật toán Gregorian Meeus/Jones/Butcher) — dùng suy ra Good Friday.
+fn easter_sunday_day_index(year: i32) -> i64 {
+    let y = i64::from(year);
+    let a = y % 19;
+    let b = y / 100;
+    let c = y % 100;
+    let d = b / 4;
+    let e = b % 4;
+    let f = (b + 8) / 25;
+    let g = (b - f + 1) / 3;
+    let h = (19 * a + b - d - g + 15) % 30;
+    let i = c / 4;
+    let k = c % 4;
+    let l = (32 + 2 * e + 2 * i - h - k) % 7;
+    let m = (a + 11 * h + 22 * l) / 451;
+    let month = (h + l - 7 * m + 114) / 31;
+    let day = ((h + l - 7 * m + 114) % 31) + 1;
+    days_from_civil(year, month as u32, day as u32)
+}
+
+/// `true` nếu ngày UTC `day` là ngày nghỉ của sàn chứng khoán Mỹ (NYSE). Gồm các ngày lễ liên bang
+/// với quy tắc quan sát Thứ 6/Thứ 2 và Good Friday; ngày đặc biệt lịch sử được thêm thủ công.
+fn is_us_equity_holiday(day: i64) -> bool {
+    let (year, month, _d) = civil_from_day_index(day);
+    let holidays = [
+        // New Year's Day: không quan sát Thứ 6 khi rơi Thứ 7.
+        observed_fixed_holiday(year, 1, 1, false),
+        // Martin Luther King Jr. Day: Thứ 2 thứ 3 của tháng 1.
+        nth_weekday_of_month(year, 1, 0, 3),
+        // Washington's Birthday / Presidents' Day: Thứ 2 thứ 3 của tháng 2.
+        nth_weekday_of_month(year, 2, 0, 3),
+        // Good Friday: Thứ 6 trước Chủ nhật Phục sinh (2 ngày).
+        easter_sunday_day_index(year) - 2,
+        // Memorial Day: Thứ 2 cuối cùng của tháng 5.
+        last_weekday_of_month(year, 5, 0),
+        // Juneteenth: NYSE bắt đầu nghỉ từ 2022.
+        if year >= 2022 {
+            observed_fixed_holiday(year, 6, 19, true)
+        } else {
+            i64::MIN
+        },
+        // Independence Day: Thứ 6 trước nếu rơi Thứ 7, Thứ 2 kế tiếp nếu rơi Chủ nhật.
+        observed_fixed_holiday(year, 7, 4, true),
+        // Labor Day: Thứ 2 đầu tiên của tháng 9.
+        nth_weekday_of_month(year, 9, 0, 1),
+        // Thanksgiving: Thứ 5 thứ 4 của tháng 11.
+        nth_weekday_of_month(year, 11, 3, 4),
+        // Christmas Day.
+        observed_fixed_holiday(year, 12, 25, true),
+    ];
+    if holidays.contains(&day) {
+        return true;
+    }
+    // Các lần đóng cửa đặc biệt của NYSE.
+    match (year, month) {
+        (2001, 9) => (11..=14).contains(&_d),
+        (2012, 10) => _d == 29 || _d == 30,
+        (2018, 12) => _d == 5,
+        (2025, 1) => _d == 9,
+        _ => false,
+    }
+}
+
+/// `true` nếu ngày UTC của `ts_ms` là phiên chứng khoán Mỹ mở cửa (Thứ 2–Thứ 6 và không phải ngày
+/// lễ NYSE — New Year, MLK, Presidents, Good Friday, Memorial, Juneteenth, Independence, Labor,
+/// Thanksgiving, Christmas — kể cả ngày quan sát Thứ 2/Thứ 6).
 pub fn is_us_equity_market_day(ts_ms: i64) -> bool {
-    // 1970-01-01 là Thứ 5 ⇒ day % 7: 0=Thứ 5, 1=Thứ 6, 2=Thứ 7, 3=Chủ nhật.
-    !matches!(ts_ms.div_euclid(DAY_MS).rem_euclid(7), 2 | 3)
+    let day = ts_ms.div_euclid(DAY_MS);
+    weekday_mon0(day) < 5 && !is_us_equity_holiday(day)
 }
 
 /// Parse Yahoo Finance `/v8/finance/chart` → nến 1D đã đóng (cũ → mới). Bỏ phần tử `null` của
-/// `indicators.quote[0]`, bỏ nến ngày đang chạy, chuẩn hoá `ts` về 00:00 UTC.
+/// `indicators.quote[0]`, ưu tiên `indicators.adjclose[0].adjclose` làm giá đóng cửa (đã điều chỉnh
+/// stock split/cổ tức) nếu hữu hạn và > 0, fallback về `quote[0].close` khi adjclose null/thiếu;
+/// bỏ nến ngày đang chạy, chuẩn hoá `ts` về 00:00 UTC.
 pub fn parse_yahoo_chart_json(v: &Value, now_ms: i64) -> Vec<Candle> {
     let Some(result) = v.pointer("/chart/result/0") else {
         return Vec::new();
@@ -2043,6 +2157,10 @@ pub fn parse_yahoo_chart_json(v: &Value, now_ms: i64) -> Vec<Candle> {
     ) else {
         return Vec::new();
     };
+    // Spec §3.1: chuỗi giá điều chỉnh (adjclose) chống cú sập giả khi stock split/cổ tức.
+    let adj_closes: Option<&Vec<Value>> = result
+        .pointer("/indicators/adjclose/0/adjclose")
+        .and_then(Value::as_array);
     let mut out: Vec<Candle> = Vec::with_capacity(timestamps.len());
     for (index, ts) in timestamps.iter().enumerate() {
         let Some(ts_sec) = int(ts) else { continue };
@@ -2051,11 +2169,16 @@ pub fn parse_yahoo_chart_json(v: &Value, now_ms: i64) -> Vec<Candle> {
                 .and_then(num)
                 .filter(|px| px.is_finite() && *px > 0.0)
         };
+        let adj_close = adj_closes
+            .and_then(|col| col.get(index))
+            .and_then(num)
+            .filter(|px| px.is_finite() && *px > 0.0);
+        let close = adj_close.or_else(|| price(closes));
         let (Some(open), Some(high), Some(low), Some(close)) = (
             price(opens),
             price(highs),
             price(lows),
-            price(closes),
+            close,
         ) else {
             continue; // `null` (ngày nghỉ / thiếu dữ liệu) ⇒ bỏ
         };
@@ -2654,9 +2777,8 @@ mod tests {
             "POOL_TEST",
             "pool đã cache phải trả ngay, không gọi mạng"
         );
-        assert!(!feeds.gecko_rate_limited());
-        feeds.gecko_mark_cooldown(30);
-        assert!(feeds.gecko_rate_limited());
+        assert!(feeds.gecko_cooldown_remaining().is_none());
+        feeds.gecko_mark_cooldown_for(Duration::from_secs(30));
         let remaining = feeds.gecko_cooldown_remaining().expect("cooldown phải còn hiệu lực");
         assert!(remaining > Duration::from_secs(25) && remaining <= Duration::from_secs(30));
         assert!(is_dex_only_pair("AAPLX-USDT"));
@@ -2830,6 +2952,64 @@ mod tests {
     }
 
     #[test]
+    fn parse_yahoo_chart_prefers_adjclose_and_falls_back_to_close() {
+        // 2024-01-01 00:00 UTC
+        let d0 = 1_704_067_200_i64;
+        let at_open = |day: i64| (day + 52_200).to_string();
+        let sample = json!({
+            "chart": {
+                "result": [{
+                    "meta": {"symbol": "NVDA"},
+                    "timestamp": [
+                        at_open(d0), at_open(d0 + 86_400), at_open(d0 + 2 * 86_400),
+                        at_open(d0 + 3 * 86_400)
+                    ],
+                    "indicators": {
+                        "quote": [{
+                            "open":   [10.0, 11.0, 12.0, 13.0],
+                            "high":   [15.0, 16.0, 17.0, 18.0],
+                            "low":    [9.0, 10.0, 11.0, 12.0],
+                            "close":  [10.5, 11.5, 12.5, 13.5],
+                            "volume": [100.0, 110.0, 120.0, 130.0]
+                        }],
+                        "adjclose": [{
+                            // Ngày 0: adjclose hợp lệ (đã điều chỉnh split).
+                            // Ngày 1: null ⇒ fallback quote.close.
+                            // Ngày 2: <= 0 ⇒ fallback quote.close.
+                            // Ngày 3: adjclose hợp lệ.
+                            "adjclose": [5.25, null, -1.0, 6.75]
+                        }]
+                    }
+                }],
+                "error": null
+            }
+        });
+        let now_ms = (d0 + 4 * 86_400) * 1_000 + 3_600_000;
+        let candles = parse_yahoo_chart_json(&sample, now_ms);
+        assert_eq!(candles.len(), 4);
+        let closes: Vec<f64> = candles.iter().map(|c| c.close).collect();
+        assert_eq!(closes, vec![5.25, 11.5, 12.5, 6.75]);
+        // OHLC khác vẫn lấy từ quote (chỉ close dùng adjclose).
+        assert_eq!(candles[0].open, 10.0);
+        assert_eq!(candles[0].high, 15.0);
+        assert_eq!(candles[0].low, 9.0);
+
+        // Không có khối adjclose ⇒ fallback toàn bộ về quote.close (tương thích dữ liệu cũ).
+        let no_adj = json!({
+            "chart": {"result": [{
+                "timestamp": [at_open(d0)],
+                "indicators": {"quote": [{
+                    "open": [10.0], "high": [12.0], "low": [9.0],
+                    "close": [11.0], "volume": [100.0]
+                }]}
+            }], "error": null}
+        });
+        let fallback = parse_yahoo_chart_json(&no_adj, now_ms);
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].close, 11.0);
+    }
+
+    #[test]
     fn parse_okx_daily_rows_keeps_only_closed_utc_days() {
         let d0 = 1_704_067_200_000_i64; // 2024-01-01 00:00 UTC
         let now_ms = d0 + 4 * DAY_MS + 3_600_000; // 2024-01-05 01:00 UTC
@@ -2884,6 +3064,33 @@ mod tests {
         assert!(!is_us_equity_market_day(day(6)));
         assert!(is_us_equity_market_day(day(7)));
         assert!(is_us_equity_market_day(day(4)));
+
+        // Lịch ngày lễ NYSE: ngày lễ trong tuần KHÔNG phải ngày thị trường mở.
+        let md = |y: i32, m: u32, d: u32| days_from_civil(y, m, d) * DAY_MS;
+        for (y, m, d) in [
+            (2024, 1, 1),   // New Year's Day (Mon)
+            (2024, 1, 15),  // MLK
+            (2024, 2, 19),  // Presidents' Day
+            (2024, 3, 29),  // Good Friday
+            (2024, 5, 27),  // Memorial Day
+            (2024, 6, 19),  // Juneteenth
+            (2024, 7, 4),   // Independence Day
+            (2024, 9, 2),   // Labor Day
+            (2024, 11, 28), // Thanksgiving
+            (2024, 12, 25), // Christmas
+            (2023, 1, 2),   // Jan 1 2023 (Sun) observed Mon
+            (2021, 7, 5),   // Jul 4 2021 (Sun) observed Mon
+            (2020, 7, 3),   // Jul 4 2020 (Sat) observed Fri
+        ] {
+            assert!(
+                !is_us_equity_market_day(md(y, m, d)),
+                "{y}-{m:02}-{d:02} must be closed"
+            );
+        }
+        assert!(is_us_equity_market_day(md(2024, 7, 5)));
+        assert!(is_us_equity_market_day(md(2024, 1, 2)));
+        // New Year's Day rơi Thứ 7: không nghỉ bù Thứ 6.
+        assert!(is_us_equity_market_day(md(2021, 12, 31)));
     }
 
     /// Spec §5.3: cùng một phép đo stale cho cờ rotation live VÀ cổng "không mua mới mã stale" của worker.
@@ -3036,7 +3243,7 @@ mod tests {
             &json!({"chart": {"result": [{"timestamp": ts, "indicators": {"quote": [{"open": open, "high": high, "low": low, "close": close, "volume": volume}]}}]}}),
             now_ms,
         );
-        assert_eq!(tech.len(), 10, "10 ngày làm việc trong 2 tuần");
+        assert_eq!(tech.len(), 9, "9 ngày làm việc trong 2 tuần (trừ New Year's Day 2024-01-01)");
 
         let matrix = engine::v4_rotation::align_daily_series(&[
             engine::v4_rotation::RotationSeries {

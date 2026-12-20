@@ -1,50 +1,18 @@
-//! `GET /api/v3/signal` & `GET /api/v3/backtest` — route V3 legacy đã ngừng phục vụ công khai.
+//! Legacy `/api/v3/*` routes kept for backward compatibility.
 //!
-//! Chiến lược V3 cũ đã bị xóa khỏi API; mọi request đã xác thực nhận 410 `strategy_retired`.
-//! Signal/backtest canonical dùng `GET /api/v4/signal` và `POST /api/v4/backtest`.
+//! - `GET /api/v3/signal` and `GET /api/v3/backtest` always return 410 `strategy_retired`
+//!   (the V3 strategy engine has been removed). Canonical signal/backtest live at
+//!   `GET /api/v4/signal` and `POST /api/v4/backtest`.
+//! - `/api/market/scanner`, `/api/execution/readiness` and `/api/paper/reset` remain active.
 
-use axum::extract::{Query, State};
+use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::response::Response;
-use engine::chain::{resolve_rpc_endpoints, rpc_host_only};
-use engine::v3_engine::{
-    compute_v3_indicators, evaluate_v3_bar, run_v3_backtest, Candle1H, V3Action, V3Config,
-    V3State, V3_WARMUP_CANDLES_1H,
-};
+use engine::legacy_v3::V3State;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::app::{ok_json, require_token, AppState};
-use crate::supabase::SupabaseConfig;
-
-#[derive(Debug, Deserialize)]
-#[allow(dead_code)]
-pub struct BacktestQuery {
-    pub bars: Option<String>,
-    pub equity: Option<String>,
-    #[serde(rename = "capitalMode")]
-    pub capital_mode: Option<String>,
-    pub pair: Option<String>,
-    #[serde(rename = "strategyProfile")]
-    pub strategy_profile: Option<String>,
-}
-
-fn rpc_hosts_sanitized(state: &AppState) -> Vec<String> {
-    if let Some(ref fo) = state.failover {
-        return fo
-            .telemetry()
-            .endpoints
-            .into_iter()
-            .map(|ep| ep.host)
-            .filter(|h| !h.is_empty())
-            .collect();
-    }
-    resolve_rpc_endpoints(&state.env)
-        .into_iter()
-        .map(|ep| rpc_host_only(&ep.url))
-        .filter(|h| !h.is_empty())
-        .collect()
-}
 
 pub async fn v3_signal_handler(
     State(state): State<AppState>,
@@ -56,343 +24,15 @@ pub async fn v3_signal_handler(
     crate::v4_live::strategy_retired_gone_response()
 }
 
-#[allow(dead_code)]
-fn build_v3_signal(state: &AppState) -> Value {
-    let overrides = state.runtime_v3.blocking_read().clone();
-    let mut cfg = V3Config::from_env(&state.env);
-    overrides.apply_to_v3_config(&mut cfg);
-    let cloud_mode = std::env::var("CLOUD_MODE")
-        .map(|v| v.trim().eq_ignore_ascii_case("true") || v.trim() == "1")
-        .unwrap_or(false);
-
-    let (mut v3_state, storage, storage_note): (V3State, &'static str, Option<String>) =
-        if let Some(sb) = SupabaseConfig::from_env_map(&state.env) {
-            match sb.fetch_v3_state() {
-                Ok(Some(st)) => (st, "supabase", None),
-                Ok(None) => (
-                    V3State::default(),
-                    "supabase",
-                    Some("chưa có hàng v3_state trên Supabase".to_string()),
-                ),
-                Err(e) => (V3State::default(), "supabase", Some(e)),
-            }
-        } else {
-            let db_path = state.db_path();
-            if db_path.exists() {
-                match crate::store::open_read_only(&db_path) {
-                    Ok(conn) => match engine::db::load_v3_state(&conn) {
-                        Ok(st) => (st, "sqlite", None),
-                        Err(e) => (V3State::default(), "sqlite", Some(e.to_string())),
-                    },
-                    Err(e) => (V3State::default(), "sqlite", Some(e)),
-                }
-            } else {
-                (
-                    V3State::default(),
-                    "sqlite",
-                    Some("chưa có file SQLite".to_string()),
-                )
-            }
-        };
-
-    let mut feed_note: Option<String> = None;
-    let candles_1h: Vec<Candle1H> = match state
-        .feeds
-        .consensus_candles_for_pair(&overrides.trading_pair, "1H", V3_WARMUP_CANDLES_1H, 100.0)
-    {
-        Ok(res) => res
-            .candles
-            .into_iter()
-            .map(|c| Candle1H {
-                hour_index: (c.ts_ms.max(0) as u64) / 3_600_000,
-                open: c.open,
-                high: c.high,
-                low: c.low,
-                close: c.close,
-            })
-            .collect(),
-        Err(e) => {
-            feed_note = Some(e);
-            Vec::new()
-        }
-    };
-
-    let candles_loaded = candles_1h.len();
-    let warmup_ready = candles_loaded >= V3_WARMUP_CANDLES_1H;
-
-    let (indicators_json, signal_json, armor_json) =
-        if let (Some(ind), Some(&last_bar)) = (compute_v3_indicators(&candles_1h), candles_1h.last()) {
-            let mut preview_state = v3_state.clone();
-            let est_gas_usd = crate::v3_worker::estimate_l2_gas_usd(state, last_bar.close);
-            let equity_usd = v3_state.effective_equity_usd(1_000.0);
-            let action = evaluate_v3_bar(
-                &cfg,
-                &mut preview_state,
-                last_bar,
-                ind,
-                equity_usd,
-                est_gas_usd,
-            );
-
-            let (action_str, reason_str, notional_usd, hard_sl_px, max_slip, rem_lock) =
-                match action {
-                    V3Action::Buy {
-                        notional_usd,
-                        hard_sl_px,
-                        max_slippage_bps,
-                    } => (
-                        "BUY",
-                        "PULLBACK_GREEN_CONFIRMED",
-                        Some(notional_usd),
-                        Some(hard_sl_px),
-                        max_slippage_bps,
-                        0,
-                    ),
-                    V3Action::Exit {
-                        reason,
-                        max_slippage_bps,
-                    } => {
-                        let r = reason.as_str();
-                        ("EXIT", r, None, None, max_slippage_bps, 0)
-                    }
-                    V3Action::HoldPosition => (
-                        "HOLD",
-                        "HOLDING_POSITION",
-                        None,
-                        Some(v3_state.hard_sl_px),
-                        cfg.max_slippage_bps.min(50),
-                        0,
-                    ),
-                    V3Action::WaitCashShield(reason) => (
-                        "NO_TRADE",
-                        reason,
-                        None,
-                        None,
-                        cfg.max_slippage_bps.min(50),
-                        0,
-                    ),
-                    V3Action::CircuitBreakerLocked { remaining_hours } => (
-                        "LOCKED",
-                        "CIRCUIT_BREAKER_LOCKED",
-                        None,
-                        None,
-                        cfg.max_slippage_bps.min(50),
-                        remaining_hours,
-                    ),
-                };
-
-            let slope_bps = if ind.ema20d_prev24 > 0.0 {
-                (ind.ema20d - ind.ema20d_prev24) / ind.ema20d_prev24 * 10_000.0
-            } else {
-                0.0
-            };
-            let dist_ema7_bps = if ind.ema7d > 0.0 {
-                (last_bar.close - ind.ema7d) / ind.ema7d * 10_000.0
-            } else {
-                0.0
-            };
-            let dist_ema20_bps = if ind.ema20d > 0.0 {
-                (last_bar.close - ind.ema20d) / ind.ema20d * 10_000.0
-            } else {
-                0.0
-            };
-            let macro_up = last_bar.close > ind.ema20d
-                && ind.ema7d > ind.ema20d
-                && ind.ema20d > ind.ema20d_prev24;
-            let bear_blocked = ind.minus_di14 > 1.25 * ind.plus_di14;
-            let locked_rem = v3_state.locked_until_h.saturating_sub(last_bar.hour_index);
-            let drawdown_pct = if preview_state.peak_equity_usd > 0.0 {
-                ((preview_state.peak_equity_usd - equity_usd) / preview_state.peak_equity_usd * 100.0)
-                    .max(0.0)
-            } else {
-                0.0
-            };
-
-            v3_state = preview_state;
-
-            (
-                json!({
-                    "ema7d": ind.ema7d,
-                    "ema20d": ind.ema20d,
-                    "ema20dPrev24": ind.ema20d_prev24,
-                    "ema20dSlopeBps": slope_bps,
-                    "plusDi14": ind.plus_di14,
-                    "minusDi14": ind.minus_di14,
-                    "atr14Pct": ind.atr14_pct,
-                    "closePx": last_bar.close,
-                    "distEma7Bps": dist_ema7_bps,
-                    "distEma20Bps": dist_ema20_bps,
-                }),
-                json!({
-                    "action": action_str,
-                    "reason": reason_str,
-                    "notionalUsd": notional_usd,
-                    "hardSlPx": hard_sl_px,
-                    "maxSlippageBps": max_slip,
-                    "remainingLockHours": rem_lock,
-                }),
-                json!({
-                    "circuitBreakerOk": locked_rem == 0,
-                    "consecSl": v3_state.consec_sl,
-                    "maxConsecSl": cfg.max_consec_sl,
-                    "lockedRemainingH": locked_rem,
-                    "gasGuardOk": est_gas_usd <= cfg.max_gas_usd_per_tx,
-                    "estGasUsd": est_gas_usd,
-                    "maxGasUsd": cfg.max_gas_usd_per_tx,
-                    "macroCashShieldUp": macro_up,
-                    "bearImpulseBlocked": bear_blocked,
-                    "pullbackReady": last_bar.low <= ind.ema7d * 1.006 && last_bar.close > last_bar.open,
-                    "volatilityStormShield": ind.atr14_pct > 3.0,
-                    "drawdownPct": drawdown_pct,
-                    "peakEquityUsd": v3_state.peak_equity_usd,
-                }),
-            )
-        } else {
-            (
-                Value::Null,
-                json!({
-                    "action": "NO_TRADE",
-                    "reason": "WARMUP_INSUFFICIENT_505",
-                    "notionalUsd": Value::Null,
-                    "hardSlPx": Value::Null,
-                    "maxSlippageBps": cfg.max_slippage_bps.min(50),
-                    "remainingLockHours": 0,
-                }),
-                json!({
-                    "circuitBreakerOk": true,
-                    "consecSl": v3_state.consec_sl,
-                    "maxConsecSl": cfg.max_consec_sl,
-                    "lockedRemainingH": 0,
-                    "gasGuardOk": true,
-                    "estGasUsd": 0.008,
-                    "maxGasUsd": cfg.max_gas_usd_per_tx,
-                    "macroCashShieldUp": false,
-                    "bearImpulseBlocked": false,
-                    "pullbackReady": false,
-                }),
-            )
-        };
-
-    let notes: Vec<String> = [storage_note, feed_note].into_iter().flatten().collect();
-    let eff_eq = v3_state.effective_equity_usd(1_000.0);
-    let capital_mode_str = match cfg.capital_mode {
-        engine::v3_engine::CapitalMode::Auto => "AUTO",
-        engine::v3_engine::CapitalMode::Manual => "MANUAL",
-    };
-    let eff_size_pct = match cfg.capital_mode {
-        engine::v3_engine::CapitalMode::Auto => {
-            engine::v3_engine::adaptive_order_size_pct(eff_eq, v3_state.consec_sl) * 100.0
-        }
-        engine::v3_engine::CapitalMode::Manual => cfg.order_size_pct.clamp(0.05, 0.95) * 100.0,
-    };
-    let strategy_profile_str = cfg.strategy_profile.as_str();
-    json!({
-        "strategyVersion": "V3",
-        "tradingPair": overrides.trading_pair,
-        "strategyProfile": strategy_profile_str,
-        "capitalMode": capital_mode_str,
-        "capitalTier": engine::v3_engine::adaptive_capital_tier_label(eff_eq),
-        "effectiveOrderSizePct": (eff_size_pct * 10.0).round() / 10.0,
-        "storage": storage,
-        "cloudMode": cloud_mode,
-        "candlesLoaded": candles_loaded,
-        "warmupRequired": V3_WARMUP_CANDLES_1H,
-        "warmupReady": warmup_ready,
-        "signal": signal_json,
-        "indicators": indicators_json,
-        "armor": armor_json,
-        "state": v3_state,
-        "rpcEndpoints": rpc_hosts_sanitized(state),
-        "notes": notes,
-    })
-}
-
 /// `GET /api/v3/backtest` — route V3 legacy đã ngừng phục vụ công khai (410 `strategy_retired`).
 pub async fn v3_backtest_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Query(_query): Query<BacktestQuery>,
 ) -> Response {
     if let Some(reject) = require_token(&state, &headers) {
         return reject;
     }
     crate::v4_live::strategy_retired_gone_response()
-}
-
-#[allow(dead_code)]
-pub fn build_v3_backtest(
-    state: &AppState,
-    bars: usize,
-    equity: f64,
-    capital_mode_override: Option<engine::v3_engine::CapitalMode>,
-    pair_override: Option<String>,
-    strategy_profile_override: Option<engine::v3_engine::StrategyProfile>,
-) -> Value {
-    let overrides = state.runtime_v3.blocking_read().clone();
-    let mut cfg = V3Config::from_env(&state.env);
-    overrides.apply_to_v3_config(&mut cfg);
-    if let Some(mode) = capital_mode_override {
-        cfg.capital_mode = mode;
-    }
-    if let Some(profile) = strategy_profile_override {
-        cfg.strategy_profile = profile;
-    }
-    let pair = pair_override.unwrap_or(overrides.trading_pair);
-    let cap_bps = state
-        .env_f64("MAX_FEED_QUOTE_DEVIATION_BPS")
-        .unwrap_or(100.0);
-
-    let (candles_1h, sources, degraded, feed_note): (
-        Vec<Candle1H>,
-        Vec<&'static str>,
-        bool,
-        Option<String>,
-    ) = match state.feeds.consensus_candles_for_pair(&pair, "1H", bars, cap_bps) {
-        Ok(res) => {
-            let mut mapped: Vec<Candle1H> = res
-                .candles
-                .into_iter()
-                .map(|c| Candle1H {
-                    hour_index: (c.ts_ms.max(0) as u64) / 3_600_000,
-                    open: c.open,
-                    high: c.high,
-                    low: c.low,
-                    close: c.close,
-                })
-                .collect();
-            mapped.sort_by_key(|c| c.hour_index);
-            mapped.dedup_by_key(|c| c.hour_index);
-            (mapped, res.sources, res.degraded, None)
-        }
-        Err(err) => (Vec::new(), Vec::new(), true, Some(format!("feed: {err}"))),
-    };
-
-    let mut result = run_v3_backtest(&cfg, &candles_1h, equity, 0.008, 5.0);
-    if let Some(note) = feed_note {
-        result.notes.push(note);
-    }
-    let capital_mode_str = match cfg.capital_mode {
-        engine::v3_engine::CapitalMode::Auto => "AUTO",
-        engine::v3_engine::CapitalMode::Manual => "MANUAL",
-    };
-
-    let strategy_profile_str = cfg.strategy_profile.as_str();
-    json!({
-        "strategyVersion": "V3",
-        "tradingPair": pair,
-        "strategyProfile": strategy_profile_str,
-        "capitalMode": capital_mode_str,
-        "timeframe": "1H",
-        "candlesLoaded": result.candles_loaded,
-        "warmupRequired": result.warmup_required,
-        "warmupReady": result.warmup_ready,
-        "sources": sources,
-        "degraded": degraded,
-        "summary": result.summary,
-        "equityCurve": result.equity_curve,
-        "trades": result.trades,
-        "notes": result.notes,
-    })
 }
 
 /// `GET /api/market/scanner` — 24h multi-pair scanner (`ETH-USDT`, `BTC-USDT`, `SOL-USDT`) with 15s cache.
@@ -806,6 +446,8 @@ pub async fn paper_reset_handler(
             let _ = engine::db::delete_runtime_config(&conn, crate::v4_worker::PORTFOLIO_DD_HALTED_SINCE_KEY);
             let _ = engine::db::delete_runtime_config(&conn, crate::v4_worker::PORTFOLIO_DD_REARM_STREAK_KEY);
             let _ = engine::db::delete_runtime_config(&conn, crate::v4_worker::PORTFOLIO_DD_REARM_LAST_DAY_KEY);
+            let _ = engine::db::delete_runtime_config(&conn, crate::v4_worker::LAST_REBALANCE_DAY_INDEX_KEY);
+            let _ = engine::db::delete_runtime_config(&conn, crate::v4_worker::PENDING_REBALANCE_DAY_INDEX_KEY);
             engine::db::save_pair_state(&conn, net.as_str(), canonical_pair, &new_v4_state, now_ms)
                 .map_err(|e| format!("paper_reset_save_pair_state: {e}"))?;
             let _ = conn.execute("DELETE FROM trades WHERE mode = 'PAPER'", []);

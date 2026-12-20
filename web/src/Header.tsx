@@ -3,7 +3,8 @@
  *
  * Bất biến:
  *  - token là `type="password"`, nhãn `<label>` thật (không chỉ placeholder), giữ **trong bộ nhớ JS**;
- *    KHÔNG `localStorage`, KHÔNG cookie, KHÔNG query-string, KHÔNG log (xem `api.ts`);
+ *    KHÔNG `localStorage`, KHÔNG query-string, KHÔNG log (xem `api.ts`). Phiên cookie `HttpOnly`
+ *    (nếu có) chỉ do backend cấp qua `POST /api/auth/exchange` — JS không đọc/ghi token;
  *  - nút "Xoá token" **xác nhận 2 bước** (DESIGN_RULES §8) và Esc huỷ bước xác nhận;
  *  - **401 hiện NGAY CẠNH ô nhập** (không dồn lên đầu trang, không nói chung chung);
  *  - `/health` miễn token ⇒ vẫn thấy được tiến trình API sống hay chết kể cả khi chưa có token.
@@ -239,7 +240,7 @@ export function Header({
           {applied && unauthorized === null ? (
             <>
               <span id="token-state" role="status" aria-live="polite">
-                <Pill tone="ok" title="Token giữ trong bộ nhớ JS của phiên (KHÔNG localStorage/cookie/URL)">
+                <Pill tone="ok" title="Phiên đăng nhập giữ trong bộ nhớ JS hoặc cookie HttpOnly (KHÔNG localStorage/URL)">
                   Đã kết nối
                 </Pill>
               </span>

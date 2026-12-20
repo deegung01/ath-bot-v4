@@ -20,8 +20,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::v4_basket::{classify_asset_sector, AssetSector};
 use crate::v4_features::CandleBar;
-use crate::v4_portfolio::{compute_rotation_plan_with_vol, PairSnapshot, PortfolioConfig};
+use crate::v4_portfolio::{PairSnapshot, PortfolioConfig};
 use crate::v4_regime::V4Regime;
+
+/// V4.2 plan builder (single source of truth) — re-exported here so live worker and backtest
+/// import the exact same function from `engine::v4_rotation`.
+pub use crate::v4_portfolio::compute_rotation_plan_with_vol;
 
 pub const DAY_MS: i64 = 86_400_000;
 pub const ROTATION_WARMUP_DAYS: usize = 55;
@@ -215,11 +219,9 @@ fn normalize_ts_ms(ts: i64) -> i64 {
     }
 }
 
-fn day_start_ms(ts_ms: i64) -> i64 {
-    ts_ms.div_euclid(DAY_MS) * DAY_MS
-}
-
-fn utc_day_index(ts_ms: i64) -> i64 {
+/// UTC day index (days since 1970-01-01). Shared with the live worker to evaluate the biweekly
+/// rebalance calendar `(utc_day_index - REBALANCE_ANCHOR_DAY) % rebalance_days == 0`.
+pub fn utc_day_index(ts_ms: i64) -> i64 {
     ts_ms.div_euclid(DAY_MS)
 }
 
@@ -357,16 +359,68 @@ pub fn align_daily_series(series: &[RotationSeries]) -> AlignedDailyMatrix {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-struct DayIndicators {
-    close: f64,
-    ema50: f64,
-    ret7: f64,
-    ret14: f64,
-    ret30: f64,
-    ret63: f64,
-    ret126: f64,
-    vol20: f64,
+impl AlignedDailyMatrix {
+    /// Position of `symbol` in [`Self::symbols`] (case-insensitive, trimmed).
+    pub fn symbol_index(&self, symbol: &str) -> Option<usize> {
+        let target = symbol.trim();
+        if target.is_empty() {
+            return None;
+        }
+        self.symbols
+            .iter()
+            .position(|s| s.eq_ignore_ascii_case(target))
+    }
+
+    /// Index of the last aligned UTC day, or `None` for an empty matrix.
+    pub fn last_day_index(&self) -> Option<usize> {
+        self.days_ms.len().checked_sub(1)
+    }
+}
+
+/// Indicator snapshot for `symbol` on a specific aligned day. Returns `None` when the symbol/day is
+/// out of range or the symbol has no close yet (before its first candle).
+pub fn indicator_at_day(
+    matrix: &AlignedDailyMatrix,
+    indicators: &[Vec<DayIndicators>],
+    symbol: &str,
+    day_index: usize,
+) -> Option<DayIndicators> {
+    let s = matrix.symbol_index(symbol)?;
+    matrix.closes.get(day_index)?.get(s)?.as_ref()?;
+    indicators.get(s)?.get(day_index).copied()
+}
+
+/// Indicator snapshot at the last aligned day for each symbol, in [`AlignedDailyMatrix::symbols`]
+/// order (parallel vector of `Option<DayIndicators>`; `None` when empty or symbol has no close).
+pub fn latest_indicators(
+    matrix: &AlignedDailyMatrix,
+    indicators: &[Vec<DayIndicators>],
+) -> Vec<Option<DayIndicators>> {
+    let Some(last_day) = matrix.last_day_index() else {
+        return vec![None; matrix.symbols.len()];
+    };
+    (0..matrix.symbols.len())
+        .map(|s| {
+            matrix.closes.get(last_day)?.get(s)?.as_ref()?;
+            indicators.get(s)?.get(last_day).copied()
+        })
+        .collect()
+}
+
+/// Per-symbol, per-day causal indicator snapshot. Layout is `[symbol][day]`, aligned with
+/// [`AlignedDailyMatrix::symbols`] and [`AlignedDailyMatrix::days_ms`]. Missing days carry
+/// `DayIndicators::default()`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DayIndicators {
+    pub close: f64,
+    pub ema50: f64,
+    pub ret7: f64,
+    pub ret14: f64,
+    pub ret30: f64,
+    pub ret63: f64,
+    pub ret126: f64,
+    pub vol20: f64,
 }
 
 /// Lookback return with graceful warmup: uses the first available close when `d < w`
@@ -379,7 +433,12 @@ fn ret_lookback(closes: &[Vec<Option<f64>>], d: usize, s: usize, w: usize, px: f
     }
 }
 
-fn compute_indicators(matrix: &AlignedDailyMatrix) -> Vec<Vec<DayIndicators>> {
+/// Compute causal indicators for every symbol/day of an aligned matrix:
+/// EMA50, `ret7/14/30/63/126` (graceful warmup from the first available close), and
+/// `vol20` (20-day annualized log-return volatility, `sqrt(365)`).
+///
+/// Shared by the backtest and the live V4.2 worker (Single Source of Truth).
+pub fn compute_indicators(matrix: &AlignedDailyMatrix) -> Vec<Vec<DayIndicators>> {
     let n_days = matrix.days_ms.len();
     let n_sym = matrix.symbols.len();
     let mut out = vec![vec![DayIndicators::default(); n_days]; n_sym];
@@ -448,7 +507,10 @@ fn compute_indicators(matrix: &AlignedDailyMatrix) -> Vec<Vec<DayIndicators>> {
     out
 }
 
-fn realized_portfolio_vol_20d(returns: &[f64]) -> Option<f64> {
+/// Annualized 20-day realized volatility from a sequence of daily equity returns
+/// (`None` when fewer than 5 returns or variance is zero). Shared with the live worker so
+/// `realized_port_vol_20d` matches the backtest.
+pub fn realized_portfolio_vol_20d(returns: &[f64]) -> Option<f64> {
     let n = returns.len().min(20);
     if n < 5 {
         return None;
@@ -1349,6 +1411,72 @@ mod tests {
         assert!((weights[0] - 0.44 / 1.04).abs() < 1e-12);
         assert!((weights[1] - 0.40 / 1.04).abs() < 1e-12);
         assert!((returns[0] - 0.04).abs() < 1e-12);
+    }
+
+    #[test]
+    fn public_indicator_helpers_return_latest_and_day_values() {
+        let start = day_ms(2024, 1, 1);
+        let days = 140usize;
+        let series = vec![
+            RotationSeries {
+                symbol: "BTC-USDT".to_string(),
+                candles: (0..days)
+                    .map(|d| bar(start + d as i64 * DAY_MS, 100.0 * 1.01_f64.powi(d as i32)))
+                    .collect(),
+            },
+            RotationSeries {
+                symbol: "NVDA".to_string(),
+                // Bắt đầu muộn 5 ngày: ngày 0 chưa có close. Dao động nhẹ để vol20 > 0.
+                candles: (5..days)
+                    .map(|d| {
+                        bar(
+                            start + d as i64 * DAY_MS,
+                            50.0 * 1.005_f64.powi(d as i32)
+                                * (1.0 + 0.01 * (d as f64 * 0.9).sin()),
+                        )
+                    })
+                    .collect(),
+            },
+        ];
+        let matrix = align_daily_series(&series);
+        assert_eq!(matrix.symbol_index("btc-usdt"), Some(0));
+        assert_eq!(matrix.symbol_index("NVDA"), Some(1));
+        assert_eq!(matrix.symbol_index("missing"), None);
+        assert_eq!(matrix.last_day_index(), Some(days - 1));
+
+        let ind = compute_indicators(&matrix);
+        let nvda_last = indicator_at_day(&matrix, &ind, "NVDA", days - 1).expect("NVDA last");
+        assert_eq!(nvda_last, ind[1][days - 1]);
+        assert!(nvda_last.close > 0.0 && nvda_last.ema50 > 0.0);
+        assert!(nvda_last.ret126 > 0.0 && nvda_last.ret63 > 0.0 && nvda_last.vol20 > 0.0);
+
+        let btc_day0 = indicator_at_day(&matrix, &ind, "BTC-USDT", 0).expect("BTC day 0");
+        assert_eq!(btc_day0.close, 100.0);
+        assert!(indicator_at_day(&matrix, &ind, "NVDA", 0).is_none());
+        assert!(indicator_at_day(&matrix, &ind, "BTC-USDT", days).is_none());
+        assert!(indicator_at_day(&matrix, &ind, "missing", 0).is_none());
+
+        let latest = latest_indicators(&matrix, &ind);
+        assert_eq!(latest, vec![Some(ind[0][days - 1]), Some(nvda_last)]);
+
+        // Ma trận rỗng: helper trả rỗng/None, không panic.
+        let empty = AlignedDailyMatrix::default();
+        assert_eq!(empty.last_day_index(), None);
+        assert!(latest_indicators(&empty, &[]).is_empty());
+        assert!(indicator_at_day(&empty, &[], "BTC-USDT", 0).is_none());
+    }
+
+    #[test]
+    fn public_realized_vol_helper_matches_contract() {
+        assert_eq!(realized_portfolio_vol_20d(&[0.01, -0.01, 0.01]), None);
+        assert_eq!(realized_portfolio_vol_20d(&[0.0; 20]), None);
+        let mut returns = Vec::new();
+        for _ in 0..10 {
+            returns.push(0.01);
+            returns.push(-0.01);
+        }
+        let vol = realized_portfolio_vol_20d(&returns).expect("vol");
+        assert!(vol.is_finite() && vol > 0.0);
     }
 
     #[test]

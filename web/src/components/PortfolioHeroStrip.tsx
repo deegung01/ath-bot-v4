@@ -15,6 +15,7 @@ import { Btn, Pill } from './ui';
 
 export interface PortfolioHeroStripProps {
   readonly token: string;
+  readonly sessionAuth?: boolean;
   readonly status: Poll<DashboardStatus>;
   readonly ledger: Poll<LedgerPayload>;
   readonly v4Portfolio?: Poll<V4PortfolioPayload>;
@@ -47,6 +48,7 @@ function fmtSignedPct(v: number | null | undefined): string {
 
 export function PortfolioHeroStrip({
   token,
+  sessionAuth = false,
   status,
   ledger,
   v4Portfolio,
@@ -57,6 +59,7 @@ export function PortfolioHeroStrip({
   activePair,
   onReset
 }: PortfolioHeroStripProps): ReactNode {
+  const connected = token !== '' || sessionAuth;
   const [confirmReset, setConfirmReset] = useState(false);
   const [resetting, setResetting] = useState(false);
   const [resetMsg, setResetMsg] = useState<string | null>(null);
@@ -116,7 +119,7 @@ export function PortfolioHeroStrip({
       window.setTimeout(() => setConfirmReset(false), 5000);
       return;
     }
-    if (token === '') return;
+    if (!connected) return;
     setConfirmReset(false);
     setResetting(true);
     setResetMsg(null);
@@ -153,7 +156,7 @@ export function PortfolioHeroStrip({
           </div>
           <div className="hero-main-row">
             <span className="hero-money tabular-nums">{fmtUsd(equityUsd)}</span>
-            {mode === 'PAPER' && token !== '' ? (
+            {mode === 'PAPER' && connected ? (
               <Btn
                 small
                 disabled={resetting}

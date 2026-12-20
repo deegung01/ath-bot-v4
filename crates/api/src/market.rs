@@ -177,11 +177,6 @@ pub fn pair_for_pair(specs: &[TokenSpec], canonical_pair: &str) -> Option<(Token
     Some((usd, base))
 }
 
-/// Cặp giao dịch mặc định (USDT, WETH).
-pub fn pair_of(specs: &[TokenSpec]) -> Option<(TokenSpec, TokenSpec)> {
-    pair_for_pair(specs, "ETH-USDT")
-}
-
 /// QuoterV2 từ allowlist (`quoterV2`) — địa chỉ KHÔNG dán vào mã.
 pub fn quoter_of(state: &AppState) -> Result<Address, String> {
     let value = read_json_file(&allowlist_path(&state.env, &state.base_dir))?;
@@ -1421,7 +1416,7 @@ mod tests {
                 .any(|s| s.key == "USDT0" && matches!(s.pricing, Pricing::Usd) && s.tradable),
             "phải có USDT0 pricing=usd tradable"
         );
-        let (usd, eth) = pair_of(&specs).expect("phải chọn được cặp usd/eth");
+        let (usd, eth) = pair_for_pair(&specs, "ETH-USDT").expect("phải chọn được cặp usd/eth");
         assert_eq!(usd.key, "USDT0");
         assert_eq!(eth.key, "WETH");
         assert_eq!(usd.decimals, 6);

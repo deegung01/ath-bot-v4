@@ -11,7 +11,7 @@
 //! - `GET  /api/orders?pair=&limit=` (with `txHashShort`, `explorerUrl`, top-level `explorer`)
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use axum::{
@@ -25,9 +25,6 @@ use serde_json::{json, Value};
 
 use engine::config::Network;
 use engine::db;
-use engine::v4_backtest::{
-    V4BacktestMetrics, V4BacktestResult, V4EquityPoint, V4RegimeAttribution,
-};
 use engine::v4_basket::{
     default_portfolio_preset, evaluate_basket, portfolio_presets, AssetSector,
     PRESET_CRYPTO_TECH_CORE,
@@ -42,11 +39,10 @@ use engine::v4_rotation::{
 };
 use engine::v4_sizing::V4SizingConfig;
 use engine::v4_strategy::{V4Strategy, V4StrategyConfig};
-use engine::v4_wfo::V4WfoResult;
 
 use crate::app::{
     bad_gateway, bad_request, blocking, ok_json, require_token, server_error, serve_cached,
-    ActiveWfoJob, AppState,
+    AppState,
 };
 use crate::feeds::{self, normalize_trading_pair, DailySeries};
 use crate::v4_worker::{V4PairWorkerState, DEFAULT_INITIAL_EQUITY_USD};
@@ -453,10 +449,6 @@ pub struct BacktestRequest {
     pub bars: Option<usize>,
     #[serde(alias = "initial_capital_usd")]
     pub initial_capital_usd: Option<f64>,
-    #[serde(alias = "target_vol_pct")]
-    pub target_vol_pct: Option<f64>,
-    #[serde(alias = "kelly_fraction")]
-    pub kelly_fraction: Option<f64>,
     pub profile: Option<String>,
     /// Multi-asset rotation (spec §4.2). `preset` = id rổ cài sẵn; khi `pairs` rỗng thì resolve từ preset.
     pub preset: Option<String>,
@@ -1257,426 +1249,6 @@ fn configure_strategy_for_profile(
     (strat_cfg, sizing_cfg)
 }
 
-fn format_v4_backtest_payload(
-    res: &V4BacktestResult,
-    timeframe: &str,
-    candles_loaded: usize,
-    degraded: bool,
-    sources: &[&'static str],
-    extra_notes: Vec<String>,
-) -> Value {
-    let m = &res.metrics;
-    let trades: Vec<Value> = res
-        .trades
-        .iter()
-        .map(|t| {
-            json!({
-                "entryTime": t.entry_ts,
-                "exitTime": t.exit_ts,
-                "entryPx": finite_or(t.entry_px, 0.0),
-                "exitPx": finite_or(t.exit_px, 0.0),
-                "notionalUsd": finite_or(t.notional_usd, 0.0),
-                "feeUsd": finite_or(t.fee_usd, 0.0),
-                "gasUsd": finite_or(t.gas_usd, 0.0),
-                "netPnlUsd": finite_or(t.net_pnl_usd, 0.0),
-                "pnlPct": finite_or(t.pnl_pct, 0.0),
-                "regime": t.entry_regime,
-                "reason": t.reason,
-            })
-        })
-        .collect();
-
-    let curve: Vec<Value> = res
-        .equity_curve
-        .iter()
-        .map(|pt| {
-            json!({
-                "ts": pt.ts,
-                "v4EquityUsd": finite_or(pt.v4_equity_usd, m.initial_usd),
-                "buyHoldEquityUsd": finite_or(pt.buy_hold_equity_usd, m.initial_usd),
-                "drawdownPct": finite_or(pt.drawdown_pct, 0.0),
-            })
-        })
-        .collect();
-
-    let attr: Vec<Value> = res
-        .regime_attribution
-        .iter()
-        .map(|a| {
-            json!({
-                "regime": a.regime,
-                "trades": a.trades,
-                "winRatePct": finite_or(a.win_rate_pct, 0.0),
-                "netPnlUsd": finite_or(a.net_pnl_usd, 0.0),
-                "avgReturnPct": finite_or(a.avg_return_pct, 0.0),
-            })
-        })
-        .collect();
-
-    let mut notes = res.notes.clone();
-    notes.extend(extra_notes);
-
-    json!({
-        "pair": res.pair,
-        "bars": res.bars,
-        "metrics": {
-            "initialUsd": finite_or(m.initial_usd, 1_000.0),
-            "finalUsd": finite_or(m.final_usd, 1_000.0),
-            "totalReturnPct": finite_or(m.total_return_pct, 0.0),
-            "aprPct": finite_or(m.apr_pct, 0.0),
-            "maxDdPct": finite_or(m.max_dd_pct, 0.0),
-            "calmar": finite_opt(m.calmar),
-            "sharpe": finite_opt(m.sharpe),
-            "profitFactor": finite_opt(m.profit_factor),
-            "winRatePct": finite_or(m.win_rate_pct, 0.0),
-            "tradesCount": m.trades_count,
-            "avgHoldHours": finite_opt(m.avg_hold_hours),
-            "feesPaidUsd": finite_or(m.fees_paid_usd, 0.0),
-            "buyHoldReturnPct": finite_or(m.buy_hold_return_pct, 0.0),
-        },
-        "equityCurve": curve,
-        "regimeAttribution": attr,
-        "trades": trades,
-        "timeframe": timeframe,
-        "candlesLoaded": candles_loaded,
-        "warmupRequired": res.warmup_required,
-        "warmupReady": res.warmup_ready,
-        "degraded": degraded,
-        "sources": sources,
-        "notes": notes,
-    })
-}
-
-#[derive(Debug)]
-struct PairBacktestRun {
-    pair: String,
-    res: V4BacktestResult,
-    bars_loaded: usize,
-    sources: Vec<String>,
-    degraded: bool,
-    extra_notes: Vec<String>,
-}
-
-fn aggregate_portfolio_result(runs: &[PairBacktestRun], bars_want: usize) -> V4BacktestResult {
-    if runs.len() == 1 {
-        let r = &runs[0];
-        let mut res = r.res.clone();
-        if r.degraded {
-            res.notes.push("feed: dữ liệu nến ở trạng thái degraded".to_string());
-        }
-        return res;
-    }
-    let initial: f64 = runs.iter().map(|r| r.res.metrics.initial_usd).sum();
-    let final_usd: f64 = runs.iter().map(|r| r.res.metrics.final_usd).sum();
-    let fees: f64 = runs.iter().map(|r| r.res.metrics.fees_paid_usd).sum();
-
-    // Align all per-pair equity curves on the union of timestamps (carry-forward missing points).
-    let mut all_ts: BTreeSet<i64> = BTreeSet::new();
-    for r in runs {
-        for pt in &r.res.equity_curve {
-            all_ts.insert(pt.ts);
-        }
-    }
-    let mut idx = vec![0usize; runs.len()];
-    let mut cur_v4: Vec<f64> = runs.iter().map(|r| r.res.metrics.initial_usd).collect();
-    let mut cur_bh: Vec<f64> = runs.iter().map(|r| r.res.metrics.initial_usd).collect();
-    let mut curve: Vec<V4EquityPoint> = Vec::with_capacity(all_ts.len());
-    let mut peak = initial.max(0.0);
-    let mut max_dd = 0.0_f64;
-    for ts in all_ts {
-        for (i, r) in runs.iter().enumerate() {
-            let c = &r.res.equity_curve;
-            while idx[i] < c.len() && c[idx[i]].ts <= ts {
-                cur_v4[i] = finite_or(c[idx[i]].v4_equity_usd, cur_v4[i]);
-                cur_bh[i] = finite_or(c[idx[i]].buy_hold_equity_usd, cur_bh[i]);
-                idx[i] += 1;
-            }
-        }
-        let v4: f64 = cur_v4.iter().sum();
-        let bh: f64 = cur_bh.iter().sum();
-        if v4 > peak {
-            peak = v4;
-        }
-        let dd = if peak > 0.0 { ((peak - v4) / peak * 100.0).max(0.0) } else { 0.0 };
-        if dd > max_dd {
-            max_dd = dd;
-        }
-        curve.push(V4EquityPoint {
-            ts,
-            v4_equity_usd: v4,
-            buy_hold_equity_usd: bh,
-            drawdown_pct: dd,
-        });
-    }
-    let last_bh = curve
-        .last()
-        .map(|p| p.buy_hold_equity_usd)
-        .unwrap_or(initial);
-    let total_return_pct = if initial > 0.0 { (final_usd - initial) / initial * 100.0 } else { 0.0 };
-    let buy_hold_return_pct = if initial > 0.0 { (last_bh - initial) / initial * 100.0 } else { 0.0 };
-    let warmup_required = runs.iter().map(|r| r.res.warmup_required).max().unwrap_or(V4_WARMUP_BARS);
-    let warmup_ready = runs.iter().all(|r| r.res.warmup_ready);
-    // Bỏ phần warmup đầu curve trước khi tính APR/Sharpe (đồng nhất với backtest đơn cặp).
-    let post_warmup_idx = warmup_required.saturating_sub(1).min(curve.len());
-    let post_warmup = &curve[post_warmup_idx..];
-    let first_ts = post_warmup.first().map(|p| p.ts).unwrap_or(0);
-    let last_ts = post_warmup.last().map(|p| p.ts).unwrap_or(0);
-    let hours = ((last_ts - first_ts) as f64 / 3_600_000.0).max(0.0);
-    let years = hours / 8_760.0;
-    let apr_pct = if initial > 0.0 && final_usd > 0.0 && years >= (1.0 / 365.0) {
-        ((final_usd / initial).powf(1.0 / years) - 1.0) * 100.0
-    } else {
-        0.0
-    };
-    let apr_pct = if apr_pct.is_finite() { apr_pct.clamp(-100.0, 10_000.0) } else { 0.0 };
-    let calmar = if max_dd > 1e-6 {
-        apr_pct / max_dd
-    } else if apr_pct > 0.0 {
-        99.99
-    } else {
-        0.0
-    };
-
-    // Daily Sharpe on post-warmup non-overlapping 24-bar chunks, annualized sqrt(365) — giống v4_backtest.rs.
-    let mut daily_rets: Vec<f64> = Vec::new();
-    if post_warmup.len() >= 48 {
-        let mut prev_eq = post_warmup[0].v4_equity_usd;
-        let mut idx = 24usize;
-        while idx < post_warmup.len() {
-            let eq = post_warmup[idx].v4_equity_usd;
-            if prev_eq > 0.0 {
-                daily_rets.push(eq / prev_eq - 1.0);
-            }
-            prev_eq = eq;
-            idx += 24;
-        }
-    }
-    let sharpe = if daily_rets.len() >= 2 {
-        let mean = daily_rets.iter().sum::<f64>() / daily_rets.len() as f64;
-        let var = daily_rets.iter().map(|r| (r - mean).powi(2)).sum::<f64>()
-            / (daily_rets.len() - 1) as f64;
-        let sd = var.sqrt();
-        if sd > 1e-12 { mean / sd * 365.0_f64.sqrt() } else { 0.0 }
-    } else {
-        0.0
-    };
-
-    let trades_count: usize = runs.iter().map(|r| r.res.trades.len()).sum();
-    let wins: usize = runs
-        .iter()
-        .flat_map(|r| r.res.trades.iter())
-        .filter(|t| t.net_pnl_usd > 0.0)
-        .count();
-    let win_rate_pct = if trades_count > 0 { wins as f64 / trades_count as f64 * 100.0 } else { 0.0 };
-    let gross_profit: f64 = runs
-        .iter()
-        .flat_map(|r| r.res.trades.iter())
-        .filter(|t| t.net_pnl_usd > 0.0)
-        .map(|t| t.net_pnl_usd)
-        .sum();
-    let gross_loss: f64 = runs
-        .iter()
-        .flat_map(|r| r.res.trades.iter())
-        .filter(|t| t.net_pnl_usd < 0.0)
-        .map(|t| -t.net_pnl_usd)
-        .sum();
-    let profit_factor = if gross_loss > 0.0 { gross_profit / gross_loss } else { 0.0 };
-    let total_hold: f64 = runs
-        .iter()
-        .flat_map(|r| r.res.trades.iter())
-        .map(|t| t.hold_hours)
-        .sum();
-    let avg_hold_hours = if trades_count > 0 { total_hold / trades_count as f64 } else { 0.0 };
-
-    // Combine regime attribution from all runs' trades.
-    struct RegAgg { trades: usize, wins: usize, net: f64, sum_pct: f64 }
-    let mut reg_map: BTreeMap<String, RegAgg> = BTreeMap::new();
-    for r in runs {
-        for t in &r.res.trades {
-            let e = reg_map.entry(t.entry_regime.clone()).or_insert(RegAgg { trades: 0, wins: 0, net: 0.0, sum_pct: 0.0 });
-            e.trades += 1;
-            if t.net_pnl_usd > 0.0 { e.wins += 1; }
-            e.net += t.net_pnl_usd;
-            e.sum_pct += t.pnl_pct;
-        }
-    }
-    let regime_attribution: Vec<V4RegimeAttribution> = reg_map
-        .into_iter()
-        .map(|(regime, a)| V4RegimeAttribution {
-            regime,
-            trades: a.trades,
-            win_rate_pct: if a.trades > 0 { a.wins as f64 / a.trades as f64 * 100.0 } else { 0.0 },
-            net_pnl_usd: a.net,
-            avg_return_pct: if a.trades > 0 { a.sum_pct / a.trades as f64 } else { 0.0 },
-        })
-        .collect();
-
-    let mut notes = vec![format!(
-        "Portfolio equal-weight: {} cặp, mỗi cặp nhận ${:.2} vốn ban đầu (tổng ${:.2}); đường vốn gộp theo mốc thời gian chung.",
-        runs.len(),
-        initial / runs.len() as f64,
-        initial
-    )];
-    for r in runs {
-        for n in &r.res.notes {
-            notes.push(format!("[{}] {}", r.pair, n));
-        }
-        if r.degraded {
-            notes.push(format!("[{}] feed: dữ liệu nến degraded", r.pair));
-        }
-    }
-
-    V4BacktestResult {
-        pair: format!("{} cặp", runs.len()),
-        bars: bars_want,
-        warmup_required,
-        warmup_ready,
-        metrics: V4BacktestMetrics {
-            initial_usd: initial,
-            final_usd,
-            total_return_pct,
-            apr_pct,
-            max_dd_pct: max_dd,
-            calmar,
-            sharpe,
-            profit_factor,
-            win_rate_pct,
-            trades_count,
-            avg_hold_hours,
-            fees_paid_usd: fees,
-            buy_hold_return_pct,
-        },
-        equity_curve: curve,
-        regime_attribution,
-        trades: Vec::new(),
-        notes,
-    }
-}
-
-fn build_backtest_response(runs: &[PairBacktestRun], bars_want: usize) -> Value {
-    let agg = aggregate_portfolio_result(runs, bars_want);
-    let is_portfolio = runs.len() > 1;
-    // Combined trades with pair labels, sorted by entry time.
-    let mut combined_trades: Vec<Value> = Vec::new();
-    for r in runs {
-        for t in &r.res.trades {
-            combined_trades.push(json!({
-                "pair": r.pair,
-                "entryTime": t.entry_ts,
-                "exitTime": t.exit_ts,
-                "entryPx": finite_or(t.entry_px, 0.0),
-                "exitPx": finite_or(t.exit_px, 0.0),
-                "notionalUsd": finite_or(t.notional_usd, 0.0),
-                "feeUsd": finite_or(t.fee_usd, 0.0),
-                "gasUsd": finite_or(t.gas_usd, 0.0),
-                "netPnlUsd": finite_or(t.net_pnl_usd, 0.0),
-                "pnlPct": finite_or(t.pnl_pct, 0.0),
-                "regime": t.entry_regime,
-                "reason": t.reason,
-            }));
-        }
-    }
-    combined_trades.sort_by_key(|v| v.get("entryTime").and_then(Value::as_i64).unwrap_or(0));
-    let curve: Vec<Value> = agg
-        .equity_curve
-        .iter()
-        .map(|pt| {
-            json!({
-                "ts": pt.ts,
-                "v4EquityUsd": finite_or(pt.v4_equity_usd, agg.metrics.initial_usd),
-                "buyHoldEquityUsd": finite_or(pt.buy_hold_equity_usd, agg.metrics.initial_usd),
-                "drawdownPct": finite_or(pt.drawdown_pct, 0.0),
-            })
-        })
-        .collect();
-    let attr: Vec<Value> = agg
-        .regime_attribution
-        .iter()
-        .map(|a| {
-            json!({
-                "regime": a.regime,
-                "trades": a.trades,
-                "winRatePct": finite_or(a.win_rate_pct, 0.0),
-                "netPnlUsd": finite_or(a.net_pnl_usd, 0.0),
-                "avgReturnPct": finite_or(a.avg_return_pct, 0.0),
-            })
-        })
-        .collect();
-    let pair_results: Vec<Value> = runs
-        .iter()
-        .map(|r| {
-            let m = &r.res.metrics;
-            json!({
-                "pair": r.pair,
-                "bars": r.res.bars,
-                "warmupReady": r.res.warmup_ready,
-                "warmupRequired": r.res.warmup_required,
-                "degraded": r.degraded,
-                "sources": r.sources,
-                "metrics": {
-                    "initialUsd": finite_or(m.initial_usd, 1_000.0),
-                    "finalUsd": finite_or(m.final_usd, 1_000.0),
-                    "totalReturnPct": finite_or(m.total_return_pct, 0.0),
-                    "aprPct": finite_or(m.apr_pct, 0.0),
-                    "maxDdPct": finite_or(m.max_dd_pct, 0.0),
-                    "calmar": finite_opt(m.calmar),
-                    "sharpe": finite_opt(m.sharpe),
-                    "profitFactor": finite_opt(m.profit_factor),
-                    "winRatePct": finite_or(m.win_rate_pct, 0.0),
-                    "tradesCount": m.trades_count,
-                    "avgHoldHours": finite_opt(m.avg_hold_hours),
-                    "feesPaidUsd": finite_or(m.fees_paid_usd, 0.0),
-                    "buyHoldReturnPct": finite_or(m.buy_hold_return_pct, 0.0),
-                },
-            })
-        })
-        .collect();
-    let all_sources: Vec<String> = {
-        let mut set = BTreeSet::new();
-        for r in runs {
-            for s in &r.sources {
-                set.insert(s.clone());
-            }
-        }
-        set.into_iter().collect()
-    };
-    let max_loaded = runs.iter().map(|r| r.bars_loaded).max().unwrap_or(0);
-    let degraded = runs.iter().any(|r| r.degraded);
-    let m = &agg.metrics;
-    json!({
-        "mode": if is_portfolio { "portfolio" } else { "single" },
-        "pair": agg.pair,
-        "pairs": runs.iter().map(|r| r.pair.clone()).collect::<Vec<_>>(),
-        "bars": agg.bars,
-        "metrics": {
-            "initialUsd": finite_or(m.initial_usd, 1_000.0),
-            "finalUsd": finite_or(m.final_usd, 1_000.0),
-            "totalReturnPct": finite_or(m.total_return_pct, 0.0),
-            "aprPct": finite_or(m.apr_pct, 0.0),
-            "maxDdPct": finite_or(m.max_dd_pct, 0.0),
-            "calmar": finite_opt(m.calmar),
-            "sharpe": finite_opt(m.sharpe),
-            "profitFactor": finite_opt(m.profit_factor),
-            "winRatePct": finite_or(m.win_rate_pct, 0.0),
-            "tradesCount": m.trades_count,
-            "avgHoldHours": finite_opt(m.avg_hold_hours),
-            "feesPaidUsd": finite_or(m.fees_paid_usd, 0.0),
-            "buyHoldReturnPct": finite_or(m.buy_hold_return_pct, 0.0),
-        },
-        "equityCurve": curve,
-        "regimeAttribution": attr,
-        "trades": combined_trades,
-        "pairResults": pair_results,
-        "timeframe": "1H",
-        "candlesLoaded": max_loaded,
-        "warmupRequired": agg.warmup_required,
-        "warmupReady": agg.warmup_ready,
-        "degraded": degraded,
-        "sources": all_sources,
-        "notes": agg.notes,
-    })
-}
-
 pub async fn v4_backtest_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1710,69 +1282,10 @@ pub async fn v4_backtest_handler(
 
 // ───────────────────────────── POST /api/v4/wfo & GET /api/v4/wfo/{job_id} ─────────────────────────────
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WfoStartRequest {
-    pub pair: Option<String>,
-    pub bars: Option<usize>,
-}
-
-fn format_wfo_result_json(res: &V4WfoResult) -> Value {
-    let folds: Vec<Value> = res
-        .folds
-        .iter()
-        .map(|f| {
-            let mut best_params = serde_json::Map::new();
-            best_params.insert("targetVolPct".to_string(), json!(f.selected_params.target_vol_pct));
-            best_params.insert(
-                "trailActivateBps".to_string(),
-                json!(f.selected_params.trail_activate_bps),
-            );
-            best_params.insert("slAtrMult".to_string(), json!(f.selected_params.sl_atr_mult));
-            best_params.insert("chandelierAtrMult".to_string(), json!(f.selected_params.chandelier_atr_mult));
-
-            json!({
-                "foldIndex": f.fold_index,
-                "isStartTs": f.is_start_ts,
-                "oosStartTs": f.oos_start_ts,
-                "oosEndTs": f.oos_end_ts,
-                "isSharpe": finite_opt(f.is_sharpe),
-                "oosSharpe": finite_opt(f.oos_sharpe),
-                "oosReturnPct": finite_or(f.oos_return_pct, 0.0),
-                "oosMaxDdPct": finite_or(f.oos_max_dd_pct, 0.0),
-                "tradesCount": f.oos_trades,
-                "bestParams": best_params,
-            })
-        })
-        .collect();
-
-    let oos_curve: Vec<Value> = res
-        .oos_equity_curve
-        .iter()
-        .map(|pt| {
-            json!({
-                "ts": pt.ts,
-                "equityUsd": finite_or(pt.oos_equity_usd, 1_000.0),
-                "drawdownPct": finite_or(pt.drawdown_pct, 0.0),
-            })
-        })
-        .collect();
-
-    json!({
-        "dsr": finite_or(res.dsr, 0.0),
-        "oosIsSharpe": finite_or(res.oos_is_sharpe, 0.0),
-        "profitableFoldsPct": finite_or(res.profitable_folds_pct, 0.0),
-        "maxFoldDdPct": finite_or(res.max_fold_dd_pct, 0.0),
-        "totalFolds": res.total_folds,
-        "folds": folds,
-        "oosEquityCurve": oos_curve,
-    })
-}
-
 pub async fn v4_wfo_start_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(_req): Json<WfoStartRequest>,
+    Json(_req): Json<Value>,
 ) -> Response {
     if let Some(err) = require_token(&state, &headers) {
         return err;
@@ -1962,7 +1475,8 @@ mod tests {
     use axum::http::{header, Request as HttpRequest};
     use tower::ServiceExt;
 
-    use crate::app::{router, test_support::state_with_env};
+    use crate::app::{router, test_support::state_with_env, ActiveWfoJob};
+    use std::sync::atomic::AtomicUsize;
 
     async fn authed_req(
         app: axum::Router,
@@ -1989,105 +1503,13 @@ mod tests {
     }
 
     #[test]
-    fn backtest_and_wfo_dtos_match_dashboard_types_and_sanitize_non_finite() {
-        let bt = V4BacktestResult {
-            pair: "SOL-USDT".to_string(),
-            bars: 600,
-            warmup_required: 505,
-            warmup_ready: true,
-            metrics: engine::v4_backtest::V4BacktestMetrics {
-                initial_usd: 1000.0,
-                final_usd: 1120.0,
-                total_return_pct: 12.0,
-                apr_pct: 24.0,
-                max_dd_pct: 3.5,
-                calmar: f64::INFINITY,
-                sharpe: 1.85,
-                profit_factor: f64::NAN,
-                win_rate_pct: 66.7,
-                trades_count: 1,
-                avg_hold_hours: 14.0,
-                fees_paid_usd: 1.2,
-                buy_hold_return_pct: 8.0,
-            },
-            equity_curve: vec![engine::v4_backtest::V4EquityPoint {
-                ts: 1_700_000_000_000,
-                v4_equity_usd: 1120.0,
-                buy_hold_equity_usd: 1080.0,
-                drawdown_pct: 0.0,
-            }],
-            regime_attribution: vec![engine::v4_backtest::V4RegimeAttribution {
-                regime: "TREND_UP".to_string(),
-                trades: 1,
-                win_rate_pct: 100.0,
-                net_pnl_usd: 120.0,
-                avg_return_pct: 12.0,
-            }],
-            trades: vec![engine::v4_backtest::V4BacktestTrade {
-                entry_ts: 1_700_000_000_000,
-                exit_ts: 1_700_050_400_000,
-                entry_regime: "TREND_UP".to_string(),
-                entry_px: 100.0,
-                exit_px: 112.0,
-                notional_usd: 500.0,
-                fee_usd: 1.2,
-                slippage_usd: 0.3,
-                gas_usd: 0.01,
-                net_pnl_usd: 120.0,
-                pnl_pct: 12.0,
-                hold_hours: 14.0,
-                reason: "TAKE_PROFIT".to_string(),
-            }],
-            notes: vec![],
-        };
-
-        let bt_json = format_v4_backtest_payload(&bt, "1H", 600, false, &["okx"], vec![]);
-        assert!(bt_json["metrics"]["calmar"].is_null());
-        assert!(bt_json["metrics"]["profitFactor"].is_null());
-        assert_eq!(bt_json["metrics"]["sharpe"], 1.85);
-        assert_eq!(bt_json["trades"][0]["entryTime"], 1_700_000_000_000_i64);
-        assert_eq!(bt_json["trades"][0]["exitTime"], 1_700_050_400_000_i64);
-        assert_eq!(bt_json["trades"][0]["regime"], "TREND_UP");
-        assert_eq!(bt_json["trades"][0]["gasUsd"], 0.01);
-
-        let wfo = V4WfoResult {
-            dsr: 0.91,
-            oos_is_sharpe: 0.85,
-            profitable_folds_pct: 75.0,
-            max_fold_dd_pct: 4.2,
-            total_folds: 1,
-            num_trials: 16,
-            threads_used: 2,
-            elapsed_ms: 120,
-            oos_total_sharpe: 1.4,
-            folds: vec![engine::v4_wfo::V4WfoFold {
-                fold_index: 0,
-                is_start_ts: 1000,
-                is_end_ts: 2000,
-                oos_start_ts: 2100,
-                oos_end_ts: 3000,
-                selected_params: engine::v4_wfo::V4WfoTrialParams {
-                    target_vol_pct: 18.5,
-                    trail_activate_bps: 320.0,
-                    sl_atr_mult: 2.8,
-                    chandelier_atr_mult: 2.8,
-                },
-                is_sharpe: 1.5,
-                oos_sharpe: 1.2,
-                oos_return_pct: 8.4,
-                oos_max_dd_pct: 4.2,
-                oos_trades: 9,
-            }],
-            oos_equity_curve: vec![engine::v4_wfo::V4WfoEquityPoint {
-                ts: 2500,
-                oos_equity_usd: 1084.0,
-                drawdown_pct: 1.2,
-            }],
-        };
-        let wfo_json = format_wfo_result_json(&wfo);
-        assert_eq!(wfo_json["folds"][0]["tradesCount"], 9);
-        assert_eq!(wfo_json["folds"][0]["bestParams"]["targetVolPct"], 18.5);
-        assert_eq!(wfo_json["oosEquityCurve"][0]["equityUsd"], 1084.0);
+    fn finite_helpers_sanitize_non_finite_metrics() {
+        assert_eq!(finite_opt(f64::INFINITY), None);
+        assert_eq!(finite_opt(f64::NAN), None);
+        assert_eq!(finite_opt(1.85), Some(1.85));
+        assert_eq!(finite_or(f64::NAN, 0.0), 0.0);
+        assert_eq!(finite_or(f64::NEG_INFINITY, 1_000.0), 1_000.0);
+        assert_eq!(finite_or(12.5, 0.0), 12.5);
     }
 
     #[tokio::test]
@@ -2151,7 +1573,6 @@ mod tests {
         assert!(port_json["equityUsd"].as_f64().is_some());
 
         // POST /api/v4/wfo luôn 410 strategy_retired (WFO V4 1H cũ đã xóa), kể cả khi có job cũ active.
-        state.wfo_active.store(true, Ordering::SeqCst);
         {
             let mut lock = state.wfo_job.write().await;
             *lock = Some(ActiveWfoJob {
@@ -2506,8 +1927,6 @@ mod tests {
             pairs: None,
             bars: None,
             initial_capital_usd: None,
-            target_vol_pct: None,
-            kelly_fraction: None,
             profile: None,
             preset: None,
             allocation_mode: None,

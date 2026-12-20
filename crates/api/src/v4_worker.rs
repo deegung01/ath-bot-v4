@@ -1,6 +1,6 @@
 //! Autonomous V4 24/7 Worker (Unified Paper / DryRun / Live Arbitrum & Solana).
 //!
-//! Thay thế hoàn toàn mô hình V3 cũ khi `STRATEGY_VERSION != "V3"` (mặc định `"V4"`):
+//! Mô hình V3 cũ đã bị gỡ (Phase 4); worker luôn chạy V4 (`STRATEGY_VERSION=V4`):
 //! - Lưu trạng thái độc lập từng `(network, pair)` vào SQLite bảng `pair_states` (không va `v3_state WHERE id=1`).
 //! - Chạy `RecoveryGate` (`recover_orders_on_startup` + `persist_recovery_gate`) mỗi lượt khởi động & mỗi tick:
 //!   chặn `BUY` mới với `UNKNOWN_TX_STATE` nếu còn lệnh `UNKNOWN`/`BROADCAST`/`SIGNED` chưa đối soát.
@@ -9,6 +9,7 @@
 //!   tuyệt đối không làm lật `position = Some(...)`).
 //! - Ghi nguyên tử `HEARTBEAT_FILE` mỗi tick (`serviceRunning: true`) và `paper-summary.json` (tối đa 100 dòng).
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
@@ -32,7 +33,13 @@ use engine::recovery::{
     persist_recovery_gate, recover_orders_on_startup, OrderRecoveryReport, RecoveryCompliance,
     RecoveryKind, CODE_RECOVERY_BLOCKED,
 };
+use engine::v4_basket::AssetSector;
 use engine::v4_features::{CandleBar, V4_WARMUP_BARS};
+use engine::v4_portfolio::{PairSnapshot, PortfolioConfig};
+use engine::v4_rotation::{
+    align_daily_series, compute_indicators, indicator_at_day, utc_day_index, AlignedDailyMatrix,
+    RotationSeries, DAY_MS,
+};
 use engine::v4_sizing::{V4KellyStats, V4SizingConfig};
 use engine::v4_strategy::{
     V4Action, V4ExitReason, V4PositionState, V4Strategy, V4StrategyConfig,
@@ -346,40 +353,17 @@ fn parse_enabled_pairs_for_network(
     parse_enabled_pairs_raw(raw.as_deref(), fallback_pair, network)
 }
 
-pub async fn run_strategy_tick_once(state: &AppState) -> Result<(), String> {
-    let ver = state.runtime_v3.read().await.normalized_strategy_version();
-    if ver == "V3" {
-        match crate::v3_worker::run_v3_worker_tick(state).await {
-            Ok(outcome) => {
-                tracing::debug!(?outcome, "strategy tick (V3) completed");
-                Ok(())
-            }
-            Err(err) => Err(format!("v3_worker tick failed: {err}")),
-        }
-    } else {
-        match run_v4_worker_tick(state).await {
-            Ok(outcome) => {
-                tracing::debug!(?outcome, "strategy tick (V4) completed");
-                Ok(())
-            }
-            Err(err) => Err(format!("v4_worker tick failed: {err}")),
-        }
-    }
-}
-
-/// Khởi động vòng chạy nền thống nhất, tự động chuyển đổi nóng `V4 <-> V3` theo `state.runtime_v3`.
+/// Khởi động vòng chạy nền V4.
+///
+/// Luồng mặc định của V4 là **V4.2 Daily Rotation** (`run_v4_rotation_tick`) — cùng lõi tính toán với
+/// backtest (`engine::v4_rotation` + `engine::v4_portfolio`). Nhánh intraday 1H cũ chỉ còn chạy khi
+/// bật tường minh `V4_INTRADAY_LEGACY=1` (tương thích ngược, không còn là mặc định).
 pub fn spawn_strategy_worker(state: AppState) {
     tokio::spawn(async move {
+        let mut startup_reconciliation_done = false;
         loop {
-            let (ver, active_pair) = {
-                let rt = state.runtime_v3.read().await;
-                (rt.normalized_strategy_version(), rt.trading_pair.clone())
-            };
-            if ver == "V3" {
-                if let Err(err) = run_strategy_tick_once(&state).await {
-                    tracing::warn!(error = %err, "strategy_worker tick failed (will retry)");
-                }
-            } else {
+            if intraday_legacy_enabled(&state) {
+                let active_pair = state.runtime_v3.read().await.trading_pair.clone();
                 let pairs = parse_enabled_pairs(&state, &active_pair);
                 for (index, pair) in pairs.into_iter().enumerate() {
                     // Spec §5.1 (live): các cặp được tải TUẦN TỰ (tối đa 1 kết nối đang bay của luồng
@@ -395,15 +379,31 @@ pub fn spawn_strategy_worker(state: AppState) {
                         tracing::warn!(pair = %pair, error = %err, "v4_worker pair tick failed (will retry)");
                     }
                 }
-            }
-            let interval_s = {
-                let ver = state.runtime_v3.read().await.normalized_strategy_version();
-                if ver == "V3" {
-                    crate::v3_worker::worker_interval_secs(&state)
-                } else {
-                    worker_interval_secs(&state)
+            } else {
+                // Startup Reconciliation chạy đúng MỘT lần khi worker khởi động (PAPER/DRY_RUN bỏ qua an toàn).
+                if !startup_reconciliation_done {
+                    startup_reconciliation_done = true;
+                    match run_startup_reconciliation_once(&state).await {
+                        Ok(report) => {
+                            if report.checked_pairs > 0 || report.skipped_reason.is_none() {
+                                tracing::info!(
+                                    checked = report.checked_pairs,
+                                    synced = report.synced_pairs,
+                                    events = report.events_recorded,
+                                    "v4_worker: startup reconciliation completed"
+                                );
+                            } else if let Some(reason) = report.skipped_reason {
+                                tracing::info!(reason = %reason, "v4_worker: startup reconciliation skipped safely");
+                            }
+                        }
+                        Err(err) => tracing::warn!(error = %err, "v4_worker: startup reconciliation failed (will continue safely)"),
+                    }
                 }
-            };
+                if let Err(err) = run_v4_rotation_tick(&state).await {
+                    tracing::warn!(error = %err, "v4_rotation_worker tick failed (will retry)");
+                }
+            }
+            let interval_s = worker_interval_secs(&state);
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(interval_s)) => {}
                 _ = state.worker_wakeup.notified() => {}
@@ -502,7 +502,7 @@ pub fn write_v4_paper_summary_atomic(
 
     let alerts: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM events WHERE event IN ('V4_EXIT', 'V4_BUY_REJECTED', 'RECOVERY_GATE', 'LOW_GAS_BALANCE', 'V4_EXIT_RETRY') AND id > ?1",
+            "SELECT COUNT(*) FROM events WHERE event IN ('V4_EXIT', 'V4_BUY_REJECTED', 'RECOVERY_GATE', 'LOW_GAS_BALANCE', 'V4_EXIT_RETRY', 'RECONCILE_DRIFT_DETECTED') AND id > ?1",
             rusqlite::params![reset_event_id],
             |r| r.get(0),
         )
@@ -513,7 +513,7 @@ pub fn write_v4_paper_summary_atomic(
     let alert_codes: std::collections::BTreeMap<String, i64> = conn
         .prepare(
             "SELECT event, payload FROM events \
-             WHERE id > ?1 AND event IN ('V4_BUY_REJECTED', 'LOW_GAS_BALANCE', 'V4_EXIT_RETRY') \
+             WHERE id > ?1 AND event IN ('V4_BUY_REJECTED', 'LOW_GAS_BALANCE', 'V4_EXIT_RETRY', 'RECONCILE_DRIFT_DETECTED') \
              ORDER BY id DESC LIMIT 500",
         )
         .and_then(|mut stmt| {
@@ -676,9 +676,16 @@ fn sync_supabase_heartbeat(
     }
 }
 
+/// Test helper — tick V4 mặc định: **V4.2 Daily Rotation** (Single Source of Truth với backtest).
+/// Nhánh intraday 1H legacy chỉ chạy khi bật `V4_INTRADAY_LEGACY=1`.
+#[cfg(test)]
 pub async fn run_v4_worker_tick(state: &AppState) -> Result<V4TickOutcome, String> {
-    let active_pair = state.runtime_v3.read().await.trading_pair.clone();
-    run_v4_worker_tick_for_pair(state, &active_pair).await
+    if intraday_legacy_enabled(state) {
+        let active_pair = state.runtime_v3.read().await.trading_pair.clone();
+        run_v4_worker_tick_for_pair(state, &active_pair).await
+    } else {
+        run_v4_rotation_tick(state).await
+    }
 }
 
 pub async fn run_v4_worker_tick_for_pair(
@@ -915,14 +922,6 @@ fn run_v4_worker_tick_production_for(
     }
 }
 
-pub fn run_v4_worker_tick_with_exec<T: SolanaTransport>(
-    state: &AppState,
-    sol_client: Option<&SolanaChainClient<T>>,
-    exec_ctx: &mut ExecutionContext<'_, T>,
-) -> Result<(V4TickOutcome, Option<String>), String> {
-    run_v4_worker_tick_with_exec_for(state, sol_client, exec_ctx, None)
-}
-
 pub fn run_v4_worker_tick_with_exec_for<T: SolanaTransport>(
     state: &AppState,
     sol_client: Option<&SolanaChainClient<T>>,
@@ -1064,25 +1063,18 @@ pub fn run_v4_worker_tick_with_exec_for<T: SolanaTransport>(
     let use_v42 = env_or_process(state, "V4_TREND_RIDER")
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"))
         .unwrap_or(false);
-    let mut strat_cfg = if use_v42 {
-        V4StrategyConfig::v4_2_trend_rider()
-    } else {
-        V4StrategyConfig::default()
-    };
-    match rt.strategy_profile {
-        engine::v3_engine::StrategyProfile::TrendOnly => {
-            strat_cfg.mr_chop_min = 999.0;
-        }
-        engine::v3_engine::StrategyProfile::RangeMr => {
-            strat_cfg.trend_z_trend_min = 999.0;
-            strat_cfg.breakout_z_trend_min = 999.0;
-        }
-        engine::v3_engine::StrategyProfile::Hybrid | engine::v3_engine::StrategyProfile::Grid => {}
-    }
-    let mut sizing_cfg = V4SizingConfig {
-        target_vol: (rt.target_vol_pct / 100.0).clamp(0.05, 0.60),
-        kelly_fraction: rt.kelly_fraction.clamp(0.05, 1.0),
-        ..Default::default()
+    let (strat_cfg, mut sizing_cfg) = {
+        let strat_cfg = if use_v42 {
+            V4StrategyConfig::v4_2_trend_rider()
+        } else {
+            V4StrategyConfig::default()
+        };
+        let sizing_cfg = V4SizingConfig {
+            target_vol: (rt.target_vol_pct / 100.0).clamp(0.05, 0.60),
+            kelly_fraction: rt.kelly_fraction.clamp(0.05, 1.0),
+            ..Default::default()
+        };
+        (strat_cfg, sizing_cfg)
     };
     if let Some(min_ord) = state.env_f64("MIN_ORDER_USD") {
         if min_ord.is_finite() && min_ord > 0.0 {
@@ -1227,6 +1219,15 @@ pub fn run_v4_worker_tick_with_exec_for<T: SolanaTransport>(
                         "dataAgeMs": now_ms.saturating_sub(last_bar_closed_ms),
                     }),
                 ))
+            } else if let Some(extra) = legacy_weekend_tech_deviation(
+                state,
+                network,
+                canonical_pair,
+                last_bar.close,
+                now_ms,
+                cap_bps,
+            ) {
+                Some((WEEKEND_PRICE_DEVIATION, extra))
             } else {
                 match sol_gas_balance_check(state, network, exec_mode, exec_ctx) {
                     GasBalanceCheck::Low { lamports } => {
@@ -1287,6 +1288,21 @@ pub fn run_v4_worker_tick_with_exec_for<T: SolanaTransport>(
                     })
                     .to_string(),
                 );
+                if code == WEEKEND_PRICE_DEVIATION {
+                    let _ = db::insert_event(
+                        &conn,
+                        now_ms,
+                        WEEKEND_PRICE_DEVIATION,
+                        &json!({
+                            "network": net_str,
+                            "pair": canonical_pair,
+                            "code": code,
+                            "reason": reason,
+                            "detail": extra,
+                        })
+                        .to_string(),
+                    );
+                }
             } else {
                 let portfolio_summary = compute_live_portfolio_summary(
                     state,
@@ -1726,7 +1742,7 @@ pub(crate) fn parse_v4_pair_state_compat(
     if let Ok(parsed) = serde_json::from_str::<V4PairWorkerState>(state_json) {
         return Some(parsed);
     }
-    if let Ok(v3) = serde_json::from_str::<engine::v3_engine::V3State>(state_json) {
+    if let Ok(v3) = serde_json::from_str::<engine::legacy_v3::V3State>(state_json) {
         let eq = v3.effective_equity_usd(DEFAULT_INITIAL_EQUITY_USD);
         return Some(V4PairWorkerState {
             equity_usd: eq,
@@ -1812,6 +1828,51 @@ fn daily_return_lookback(closes: &[f64], lookback_days: usize) -> f64 {
     } else {
         0.0
     }
+}
+
+/// Đọc close 1D đã đóng từ cache SQLite `daily_candles_cache` cho execution pair (cùng nguồn với
+/// rotation worker `daily_candles_cached`): thử signal symbol đã ánh xạ (`CBBTC-USDT` → `BTC-USDT`,
+/// `NVDAX-USDT` → `NVDA`), rồi symbol daily trực tiếp và raw pair. Trả `(closes, last_ts_ms)`.
+fn cached_daily_closes_for_pair(
+    conn: Option<&Connection>,
+    network: &str,
+    pair: &str,
+    max_bars: usize,
+) -> Option<(Vec<f64>, i64)> {
+    let conn = conn?;
+    let mut keys: Vec<String> = Vec::new();
+    let mut push_key = |key: String| {
+        let trimmed = key.trim().to_ascii_uppercase();
+        if !trimmed.is_empty() && !keys.iter().any(|k| k == &trimmed) {
+            keys.push(trimmed);
+        }
+    };
+    if let Some(signal) = engine::v4_symbol_map::signal_symbol_for_exec_pair(pair, network) {
+        push_key(signal.to_string());
+    }
+    if let Ok(daily) = crate::feeds::daily_symbol(pair) {
+        push_key(daily.symbol);
+    }
+    push_key(pair.to_string());
+    let mut best: Option<(Vec<f64>, i64)> = None;
+    for key in keys {
+        let Ok(rows) = db::load_daily_candles_cache(conn, &key, max_bars) else {
+            continue;
+        };
+        let closes: Vec<f64> = rows
+            .iter()
+            .filter(|r| r.close.is_finite() && r.close > 0.0)
+            .map(|r| r.close)
+            .collect();
+        if closes.is_empty() {
+            continue;
+        }
+        let last_ts = rows.last().map(|r| r.ts).unwrap_or(0);
+        if best.as_ref().is_none_or(|(current, _)| closes.len() > current.len()) {
+            best = Some((closes, last_ts));
+        }
+    }
+    best
 }
 
 /// Đóng gói nến 1H đã đóng trong cache thành chuỗi close theo ngày UTC (cũ → mới). Ngày cuối có thể
@@ -2088,9 +2149,27 @@ pub(crate) fn compute_live_portfolio_summary(
         sum_unrealized_pnl += unrealized_usd.unwrap_or(0.0);
         total_deployed += size_usd.unwrap_or(0.0);
 
-        let r7d = skip1_return_from_cached(&cached_bars, 168);
-        let r14d = skip1_return_from_cached(&cached_bars, 336);
-        let r30d = skip1_return_from_cached(&cached_bars, 720);
+        let sector = engine::v4_basket::classify_asset_sector(pair);
+        // Nguồn ưu tiên: daily_candles_cache (cùng nến 1D worker dùng) ⇒ ret_63d/ret_126d đúng và
+        // RS V4.2 4 khung khớp plan worker. Cache 1H chỉ là fallback khi chưa có nến 1D.
+        let daily_cache = cached_daily_closes_for_pair(
+            conn,
+            net,
+            pair,
+            ROTATION_LIVE_DAILY_BARS,
+        );
+        let r7d = daily_cache
+            .as_ref()
+            .map(|(closes, _)| daily_return_lookback(closes, 7))
+            .unwrap_or_else(|| skip1_return_from_cached(&cached_bars, 168));
+        let r14d = daily_cache
+            .as_ref()
+            .map(|(closes, _)| daily_return_lookback(closes, 14))
+            .unwrap_or_else(|| skip1_return_from_cached(&cached_bars, 336));
+        let r30d = daily_cache
+            .as_ref()
+            .map(|(closes, _)| daily_return_lookback(closes, 30))
+            .unwrap_or_else(|| skip1_return_from_cached(&cached_bars, 720));
         let realized_vol = trailing_annualized_vol_from_cached(&cached_bars, 168);
 
         let (regime, regime_prob, annualized_vol) = match current_override {
@@ -2122,10 +2201,13 @@ pub(crate) fn compute_live_portfolio_summary(
         // Only pairs on the active network participate in live cross-sectional rotation
         if net.eq_ignore_ascii_case(active_net) {
             // Multi-asset rotation fields (spec §3.1/§3.2): sector + Cash Shield trên close/EMA50
-            // ngày + vol 20 ngày, suy từ chính nến 1H đã đóng trong cache (không bịa số). Thiếu dữ
-            // liệu ⇒ `close_1d = ema50_1d = 0`, `is_stale = true` ⇒ cặp KHÔNG đủ điều kiện (fail-closed).
-            let sector = engine::v4_basket::classify_asset_sector(pair);
-            let mut daily_closes = utc_daily_closes_from_hourly(&cached_bars);
+            // ngày + vol 20 ngày. Ưu tiên nến 1D trong cache SQLite (cùng nguồn worker) để
+            // ret_7/14/30/63/126 khớp `engine::v4_rotation::compute_indicators`; thiếu cache 1D mới
+            // suy từ nến 1H. Thiếu hết ⇒ `close_1d = ema50_1d = 0`, `is_stale = true` (fail-closed).
+            let mut daily_closes = daily_cache
+                .as_ref()
+                .map(|(closes, _)| closes.clone())
+                .unwrap_or_else(|| utc_daily_closes_from_hourly(&cached_bars));
             // Spec §5.1: ring-buffer 1D trong RAM của rotation live bị chặn trên (200 ngày).
             if daily_closes.len() > LIVE_ROTATION_MAX_DAILY_BARS {
                 let drop_n = daily_closes.len() - LIVE_ROTATION_MAX_DAILY_BARS;
@@ -2138,8 +2220,11 @@ pub(crate) fn compute_live_portfolio_summary(
             } else {
                 0.0
             };
-            // Nến 1H đã đóng: tuổi dữ liệu tính từ lúc mở nến (thận trọng hơn 1 giờ).
-            let is_stale = last_cached_bar_is_stale(sector, &cached_bars, now_ms);
+            let is_stale = match daily_cache.as_ref() {
+                Some((_, last_ts)) => crate::feeds::is_daily_stale(sector, *last_ts, now_ms),
+                // Nến 1H đã đóng: tuổi dữ liệu tính từ lúc mở nến (thận trọng hơn 1 giờ).
+                None => last_cached_bar_is_stale(sector, &cached_bars, now_ms),
+            };
             snapshots.push(engine::v4_portfolio::PairSnapshot {
                 pair: pair.clone(),
                 network: net.clone(),
@@ -2154,12 +2239,10 @@ pub(crate) fn compute_live_portfolio_summary(
                 sector,
                 close_1d,
                 ema50_1d,
-                // ret_7d/14d/30d là CÙNG phép đo với r7d/r14d/r30d (lợi suất 7/14/30 ngày, bỏ nến đang chạy).
+                // V4.2 4-khung: dùng đúng lookback daily close như worker/backtest.
                 ret_7d: r7d,
                 ret_14d: r14d,
                 ret_30d: r30d,
-                // V4.2 4-khung: cache live giữ ~54 ngày ⇒ thiếu 63/126 ngày thì trả 0.0 và engine tự
-                // fallback về công thức RS legacy (không bịa return).
                 ret_63d: daily_return_lookback(&daily_closes, 63),
                 ret_126d: daily_return_lookback(&daily_closes, 126),
                 ann_vol_20d: realized_vol_from_daily_closes(&daily_closes, 20),
@@ -2273,6 +2356,2545 @@ pub(crate) fn compute_live_portfolio_summary(
         pairs_json,
         rotation_plan,
     })
+}
+
+
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// V4.2 DAILY ROTATION WORKER — luồng mặc định của V4 (Single Source of Truth với backtest)
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+
+/// Bật nhánh intraday 1H legacy bằng `V4_INTRADAY_LEGACY=1`. Mặc định (không đặt) chạy V4.2 Daily
+/// Rotation — cùng lõi `align_daily_series` / `compute_indicators` / `compute_rotation_plan_with_vol`.
+pub const V4_INTRADAY_LEGACY_ENV: &str = "V4_INTRADAY_LEGACY";
+/// Số nến 1D tối đa nạp cho mỗi signal symbol ở live rotation (đủ EMA50 + ret126, giới hạn RAM N6000).
+pub const ROTATION_LIVE_DAILY_BARS: usize = LIVE_ROTATION_MAX_DAILY_BARS;
+/// Khoá `runtime_config` lưu ngày UTC (day index) của lần rebalance gần nhất — idempotency khi restart.
+pub const LAST_REBALANCE_DAY_INDEX_KEY: &str = "last_rebalance_day_index";
+/// Khoá `runtime_config` lưu ngày lịch rebalance bị dời (rổ Tech đóng cửa) để chạy bù ngày mở kế tiếp.
+pub const PENDING_REBALANCE_DAY_INDEX_KEY: &str = "pending_rebalance_day_index";
+/// Override danh sách signal symbol của rotation worker (mặc định = preset `CRYPTO_TECH_CORE`).
+pub const ROTATION_SYMBOLS_ENV: &str = "V4_ROTATION_SYMBOLS";
+/// Override chu kỳ rebalance (ngày), mặc định 14 (V4.2).
+pub const ROTATION_REBALANCE_DAYS_ENV: &str = "V4_REBALANCE_DAYS";
+/// Sự kiện ghi khi số dư on-chain lệch > ngưỡng so với `pair_states`.
+pub const RECONCILE_DRIFT_DETECTED: &str = "RECONCILE_DRIFT_DETECTED";
+/// Ngưỡng lệch tương đối tối đa giữa `pair_states` và số dư on-chain (2%).
+pub const RECONCILE_DRIFT_THRESHOLD: f64 = 0.02;
+/// Khoá `runtime_config` lưu tổng stablecoin đọc được trên chain sau reconciliation (audit).
+pub const RECONCILE_STABLE_USD_KEY: &str = "v4_reconciled_stable_usd";
+
+/// `true` khi người dùng chủ động bật lại nhánh intraday 1H cũ (`V4_INTRADAY_LEGACY=1`).
+pub fn intraday_legacy_enabled(state: &AppState) -> bool {
+    env_or_process(state, V4_INTRADAY_LEGACY_ENV)
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
+fn snapshot_runtime_overrides(state: &AppState) -> crate::app::V3RuntimeOverrides {
+    if let Ok(rt) = state.runtime_v3.try_read() {
+        return rt.clone();
+    }
+    state.runtime_v3.blocking_read().clone()
+}
+
+/// Danh sách signal symbol (canonical) của rotation worker: `V4_ROTATION_SYMBOLS` nếu khai báo, ngược
+/// lại lấy preset V4.2 `CRYPTO_TECH_CORE` (3 Crypto + 8 Tech). Các alias (`NVDAX-USDT`, `solana:...`)
+/// được chuẩn hoá qua `engine::v4_symbol_map`.
+pub fn rotation_universe_signals(state: &AppState) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(raw) = env_or_process(state, ROTATION_SYMBOLS_ENV) {
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let signal = engine::v4_symbol_map::normalize_signal_symbol(trimmed)
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    let upper = trimmed.to_ascii_uppercase().replace('/', "-");
+                    match upper.rsplit_once(':') {
+                        Some((_, tail)) => tail.to_string(),
+                        None => upper,
+                    }
+                });
+            if !signal.is_empty() && !out.iter().any(|s: &String| s.eq_ignore_ascii_case(&signal)) {
+                out.push(signal);
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    let preset = engine::v4_basket::default_portfolio_preset();
+    for raw in preset.pairs {
+        let signal = engine::v4_symbol_map::normalize_signal_symbol(&raw)
+            .map(str::to_string)
+            .unwrap_or_else(|| raw.trim().to_ascii_uppercase());
+        if !signal.is_empty() && !out.iter().any(|s: &String| s.eq_ignore_ascii_case(&signal)) {
+            out.push(signal);
+        }
+    }
+    out
+}
+
+/// Ngày lịch rebalance gần nhất ≤ `day_index` theo mốc `REBALANCE_ANCHOR_DAY` (Thứ 4 UTC):
+/// `(utc_day_index - 6) % rebalance_days == 0`.
+pub fn scheduled_rotation_rebalance_day(day_index: i64, rebalance_days: usize) -> i64 {
+    let rd = rebalance_days.max(1) as i64;
+    day_index - (day_index - engine::v4_rotation::REBALANCE_ANCHOR_DAY).rem_euclid(rd)
+}
+
+/// `true` nếu `day_index` đúng là ngày lịch rebalance `(day_index - 6) % rebalance_days == 0`.
+pub fn rotation_is_schedule_day(day_index: i64, rebalance_days: usize) -> bool {
+    let rd = rebalance_days.max(1) as i64;
+    (day_index - engine::v4_rotation::REBALANCE_ANCHOR_DAY).rem_euclid(rd) == 0
+}
+
+/// Quyết định "có kỳ rebalance đang chờ" cho ngày `day_index` (chưa xét thị trường mở/đóng):
+/// - Đúng ngày lịch rebalance và chưa chạy (`last < scheduled`) ⇒ chờ.
+/// - Có `pending` từ ngày lịch trước đó (bị dời vì rổ Tech đóng cửa) và chưa chạy ⇒ chờ.
+pub fn rotation_rebalance_candidate(
+    day_index: i64,
+    rebalance_days: usize,
+    last_rebalance_day_index: Option<i64>,
+    pending_rebalance_day_index: Option<i64>,
+) -> bool {
+    let sched = scheduled_rotation_rebalance_day(day_index, rebalance_days);
+    let schedule_due = rotation_is_schedule_day(day_index, rebalance_days)
+        && last_rebalance_day_index.is_none_or(|last| last < sched);
+    let pending_due = pending_rebalance_day_index
+        .is_some_and(|pending| pending <= day_index && last_rebalance_day_index.is_none_or(|last| last < pending));
+    schedule_due || pending_due
+}
+
+/// Rổ có Tech thì rebalance chỉ chạy khi thị trường Mỹ mở: nếu matrix có ngày `day_index` (dữ liệu
+/// nến thật) thì yêu cầu ít nhất một mã Tech có nến ngày đó; nếu chưa có nến ngày đó thì dùng lịch
+/// Thứ 2–Thứ 6 (`feeds::is_us_equity_market_day`, ngày lễ được dữ liệu thiếu nến xử lý sau).
+pub fn rotation_tech_market_open_for_day(
+    matrix: &AlignedDailyMatrix,
+    day_index: i64,
+    now_ms: i64,
+) -> bool {
+    let has_tech = matrix.sectors.iter().any(|s| *s == AssetSector::Tech);
+    if !has_tech {
+        return true;
+    }
+    let day_ms = day_index.saturating_mul(DAY_MS);
+    if let Some(pos) = matrix.days_ms.iter().position(|d| *d == day_ms) {
+        return (0..matrix.symbols.len()).any(|i| {
+            matrix.sectors[i] == AssetSector::Tech && matrix.is_market_open[pos][i]
+        });
+    }
+    crate::feeds::is_us_equity_market_day(now_ms)
+}
+
+/// Daily Cash Shield: thoát nếu `close <= ema50` hoặc dữ liệu stale (Crypto > 36h / Tech > 5 ngày).
+pub fn rotation_cash_shield_broken(close: f64, ema50: f64, is_stale: bool) -> bool {
+    is_stale
+        || !close.is_finite()
+        || !ema50.is_finite()
+        || close <= 0.0
+        || ema50 <= 0.0
+        || close <= ema50
+}
+
+/// Daily Cash Shield đầy đủ theo V4.2 backtest (`engine::v4_rotation`: `vol20 <= 0` cũng là gãy):
+/// cùng điều kiện với `rotation_cash_shield_broken` cộng thêm kiểm tra `vol20` hữu hạn và > 0.
+pub fn rotation_cash_shield_broken_with_vol(
+    close: f64,
+    ema50: f64,
+    vol20: f64,
+    is_stale: bool,
+) -> bool {
+    rotation_cash_shield_broken(close, ema50, is_stale) || !vol20.is_finite() || vol20 <= 0.0
+}
+
+/// Mã từ chối mở mới Tech khi DEX quote lệch quá ngưỡng so với `close_1d` trong lúc thị trường Mỹ đóng.
+pub const WEEKEND_PRICE_DEVIATION: &str = "WEEKEND_PRICE_DEVIATION";
+/// Env override ngưỡng lệch tối đa DEX quote vs `close_1d` (bps), mặc định 300 bps = 3%.
+pub const MAX_DEX_REF_DEVIATION_BPS_ENV: &str = "MAX_DEX_REF_DEVIATION_BPS";
+/// Ngưỡng mặc định 300 bps (3%) theo spec Phase 3.1.
+pub const DEFAULT_MAX_DEX_REF_DEVIATION_BPS: f64 = 300.0;
+
+/// Ngưỡng lệch DEX quote/reference (bps) từ env; giá trị thiếu/lạ/≤ 0 ⇒ mặc định 300 bps.
+pub fn max_dex_ref_deviation_bps(state: &AppState) -> f64 {
+    env_or_process(state, MAX_DEX_REF_DEVIATION_BPS_ENV)
+        .and_then(|raw| raw.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| v.clamp(1.0, 5_000.0))
+        .unwrap_or(DEFAULT_MAX_DEX_REF_DEVIATION_BPS)
+}
+
+/// Độ lệch tuyệt đối (bps) giữa giá DEX và giá đóng cửa tham chiếu; `None` nếu giá không hợp lệ.
+pub fn price_deviation_bps(dex_price: f64, reference_close: f64) -> Option<f64> {
+    if !dex_price.is_finite()
+        || !reference_close.is_finite()
+        || dex_price <= 0.0
+        || reference_close <= 0.0
+    {
+        return None;
+    }
+    Some(((dex_price - reference_close).abs() / reference_close) * 10_000.0)
+}
+
+/// Quyết định chặn mở mới Tech Solana xStock: chỉ chặn khi mạng Solana, sector Tech, thị trường Mỹ
+/// đóng cửa (`!is_market_open`), có giá DEX hợp lệ và lệch > `max_deviation_bps` so với `close_1d`.
+/// Trả `Some(deviation_bps)` nếu phải từ chối.
+pub fn weekend_tech_open_should_reject(
+    network: Network,
+    sector: AssetSector,
+    is_market_open: bool,
+    dex_price: Option<f64>,
+    reference_close: f64,
+    max_deviation_bps: f64,
+) -> Option<f64> {
+    if !network.is_solana() || sector != AssetSector::Tech || is_market_open {
+        return None;
+    }
+    let dex = dex_price?;
+    let max_bps = if max_deviation_bps.is_finite() && max_deviation_bps > 0.0 {
+        max_deviation_bps
+    } else {
+        DEFAULT_MAX_DEX_REF_DEVIATION_BPS
+    };
+    let deviation = price_deviation_bps(dex, reference_close)?;
+    (deviation > max_bps).then_some(deviation)
+}
+
+/// Giá DEX quote hiện tại cho cặp Solana: ưu tiên consensus/OKX/Kraken (mock được trong test), fallback
+/// DexScreener cho token xStock; `None` nếu không đọc được (không chặn oan khi thiếu dữ liệu).
+fn rotation_dex_price_for_pair(
+    state: &AppState,
+    exec_pair: &str,
+    cap_bps: f64,
+    now_ms: i64,
+) -> Option<f64> {
+    state
+        .feeds
+        .pair_consensus_mid(exec_pair, cap_bps, now_ms)
+        .price
+        .filter(|px| px.is_finite() && *px > 0.0)
+        .or_else(|| {
+            state
+                .feeds
+                .dexscreener_snapshot_for_pair(exec_pair)
+                .map(|(px, _)| px)
+                .filter(|px| px.is_finite() && *px > 0.0)
+        })
+}
+
+/// Hành động tỷ trọng sau khi áp dụng `min_weight_delta = 0.05` (V4.2):
+/// - `target == 0` luôn `Exit` nếu đang giữ vị thế (không bị chặn bởi deadband).
+/// - Điều chỉnh tỷ trọng `|target - current| <= min_weight_delta` ⇒ `Skip`.
+/// - Còn lại `Buy(delta)` / `Sell(delta)` (delta > 0).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RotationWeightAction {
+    Skip,
+    Exit,
+    Buy(f64),
+    Sell(f64),
+}
+
+pub fn rotation_weight_action(
+    target_weight: f64,
+    current_weight: f64,
+    min_weight_delta: f64,
+) -> RotationWeightAction {
+    let target = if target_weight.is_finite() {
+        target_weight.max(0.0)
+    } else {
+        0.0
+    };
+    let current = if current_weight.is_finite() {
+        current_weight.max(0.0)
+    } else {
+        0.0
+    };
+    let min_delta = if min_weight_delta.is_finite() {
+        min_weight_delta.max(0.0)
+    } else {
+        0.05
+    };
+    if target <= 1e-12 {
+        return if current > 1e-9 {
+            RotationWeightAction::Exit
+        } else {
+            RotationWeightAction::Skip
+        };
+    }
+    let delta = target - current;
+    if delta.abs() <= min_delta {
+        RotationWeightAction::Skip
+    } else if delta > 0.0 {
+        RotationWeightAction::Buy(delta)
+    } else {
+        RotationWeightAction::Sell(-delta)
+    }
+}
+
+fn rotation_position_qty(ps: &V4PairWorkerState) -> f64 {
+    if ps.position.is_none() {
+        return 0.0;
+    }
+    if ps.base_qty.is_finite() && ps.base_qty > 0.0 {
+        return ps.base_qty;
+    }
+    match ps.position {
+        Some(p) if p.entry_price.is_finite() && p.entry_price > 0.0 => {
+            (p.notional_usd / p.entry_price).max(0.0)
+        }
+        _ => 0.0,
+    }
+}
+
+fn rotation_position_value(ps: &V4PairWorkerState, price: f64) -> f64 {
+    let Some(pos) = ps.position else {
+        return 0.0;
+    };
+    if ps.base_qty.is_finite() && ps.base_qty > 0.0 && price.is_finite() && price > 0.0 {
+        return ps.base_qty * price;
+    }
+    if pos.entry_price.is_finite() && pos.entry_price > 0.0 && price.is_finite() && price > 0.0 {
+        return pos.notional_usd * price / pos.entry_price;
+    }
+    if pos.notional_usd.is_finite() {
+        pos.notional_usd.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+// ─────────────────────────── Startup Reconciliation (Phase 1.3) ───────────────────────────
+
+/// Nguồn đọc số dư token on-chain (human units) — trừu tượng để mock trong test, không gọi mạng thật.
+pub trait ChainBalanceReader {
+    fn token_balance_units(&self, token_key: &str) -> Result<f64, String>;
+}
+
+/// Reader rỗng: mọi truy vấn trả lỗi ⇒ reconciliation bỏ qua an toàn (PAPER/DRY_RUN/thiếu client).
+#[allow(dead_code)]
+pub struct NoopBalanceReader;
+
+impl ChainBalanceReader for NoopBalanceReader {
+    fn token_balance_units(&self, token_key: &str) -> Result<f64, String> {
+        Err(format!("BALANCE_READER_UNAVAILABLE: {token_key}"))
+    }
+}
+
+/// Reader số dư SPL token trên Solana qua `getTokenAccountsByOwner` (allowlist là source of truth mint).
+pub struct SolanaSplBalanceReader<'a, T: SolanaTransport> {
+    pub client: &'a SolanaChainClient<T>,
+    pub owner: String,
+    pub allowlist: &'a engine::chain::allowlist::SolanaAllowlist,
+}
+
+impl<T: SolanaTransport> ChainBalanceReader for SolanaSplBalanceReader<'_, T> {
+    fn token_balance_units(&self, token_key: &str) -> Result<f64, String> {
+        let spec = self
+            .allowlist
+            .find_token_by_key(token_key)
+            .ok_or_else(|| format!("TOKEN_NOT_IN_ALLOWLIST: {token_key}"))?;
+        let raw = self.client.get_spl_token_balance(&self.owner, &spec.mint)?;
+        Ok(raw as f64 / 10f64.powi(i32::from(spec.decimals)))
+    }
+}
+
+/// Reader số dư ERC-20 trên Arbitrum qua `ChainReader::get_token_balance` (địa chỉ lấy từ allowlist).
+pub struct ArbitrumErc20BalanceReader<'a> {
+    pub reader: &'a dyn engine::chain::types::ChainReader,
+    pub holder: Address,
+    pub allowlist: &'a engine::chain::allowlist::ArbitrumAllowlistConfig,
+}
+
+impl ChainBalanceReader for ArbitrumErc20BalanceReader<'_> {
+    fn token_balance_units(&self, token_key: &str) -> Result<f64, String> {
+        let key = token_key.trim();
+        let find = |k: &str| {
+            self.allowlist
+                .tokens
+                .iter()
+                .find(|t| t.key.eq_ignore_ascii_case(k))
+        };
+        let spec = find(key)
+            .or_else(|| {
+                if key.eq_ignore_ascii_case("USDT") {
+                    find("USDT0")
+                } else {
+                    None
+                }
+            })
+            .ok_or_else(|| format!("TOKEN_NOT_IN_ALLOWLIST: {key}"))?;
+        let raw = self.reader.get_token_balance(spec.address, self.holder)?;
+        let units: f64 = raw
+            .to_string()
+            .parse()
+            .map_err(|_| "INVALID_TOKEN_BALANCE".to_string())?;
+        if !units.is_finite() {
+            return Err("INVALID_TOKEN_BALANCE".to_string());
+        }
+        Ok(units / 10f64.powi(i32::from(spec.decimals)))
+    }
+}
+
+/// Kết quả một lượt Startup Reconciliation.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ReconciliationReport {
+    /// Lý do bỏ qua an toàn (PAPER/DRY_RUN/thiếu client).
+    pub skipped_reason: Option<String>,
+    pub checked_pairs: usize,
+    pub synced_pairs: usize,
+    pub events_recorded: usize,
+    pub stable_checked: bool,
+    pub stable_drift_recorded: bool,
+    pub notes: Vec<String>,
+}
+
+/// Token key trong allowlist cho base asset của cặp giao dịch (None: mạng không có token on-chain
+/// tương ứng trong allowlist — bỏ qua an toàn khi reconciliation).
+pub fn chain_token_key_for_pair(network: Network, pair: &str) -> Option<&'static str> {
+    let (canonical, _, _) = crate::feeds::normalize_trading_pair(pair);
+    match network {
+        Network::Solana => crate::execution::solana_base_token_key_for_pair(canonical),
+        Network::Arbitrum => match canonical {
+            "ETH-USDT" => Some("WETH"),
+            "BTC-USDT" => Some("WBTC"),
+            _ => None,
+        },
+    }
+}
+
+fn balance_drift_ratio(recorded: f64, onchain: f64) -> f64 {
+    let r = if recorded.is_finite() { recorded.abs() } else { 0.0 };
+    let o = if onchain.is_finite() { onchain.abs() } else { 0.0 };
+    let denom = r.max(o);
+    if denom <= 1e-12 {
+        0.0
+    } else {
+        (r - o).abs() / denom
+    }
+}
+
+fn latest_cached_price_for_pair(conn: &Connection, network: Network, pair: &str) -> Option<f64> {
+    if let Ok(ds) = crate::feeds::daily_symbol(pair) {
+        if let Ok(rows) = db::load_daily_candles_cache(conn, &ds.symbol, 1) {
+            if let Some(last) = rows.last() {
+                if last.close.is_finite() && last.close > 0.0 {
+                    return Some(last.close);
+                }
+            }
+        }
+    }
+    let (canonical, _, _) = crate::feeds::normalize_trading_pair(pair);
+    let cache_key = format!("{}:{canonical}", network.as_str().to_ascii_lowercase());
+    if let Ok(rows) = db::load_candles_cache(conn, &cache_key, "1H", 1) {
+        if let Some(last) = rows.last() {
+            if last.close.is_finite() && last.close > 0.0 {
+                return Some(last.close);
+            }
+        }
+    }
+    None
+}
+
+fn build_reference_prices(
+    conn: &Connection,
+    network: Network,
+    pairs: &[String],
+) -> BTreeMap<String, f64> {
+    let mut out = BTreeMap::new();
+    for pair in pairs {
+        let canonical = crate::feeds::normalize_trading_pair(pair).0.to_string();
+        if let Some(px) = latest_cached_price_for_pair(conn, network, &canonical) {
+            out.insert(canonical, px);
+        }
+    }
+    out
+}
+
+/// Tập cặp cần đối soát on-chain cho `network`: union của `ENABLED_PAIRS` + execution pair của toàn
+/// bộ rotation universe (`V4_ROTATION_SYMBOLS` hoặc preset mặc định) + mọi `pair_states` đã lưu của
+/// mạng. Nhờ vậy vị thế rotation mở ngoài `ENABLED_PAIRS` (vd BTC/NVDA trên Solana khi `ENABLED_PAIRS`
+/// chỉ có SOL-USDT) vẫn được đối soát và phát `RECONCILE_DRIFT_DETECTED` khi lệch.
+pub fn reconciliation_pairs_for_network(
+    state: &AppState,
+    network: &str,
+    fallback_pair: &str,
+    conn: Option<&Connection>,
+) -> Vec<String> {
+    let raw_enabled = env_or_process(state, "ENABLED_PAIRS");
+    let mut out = parse_enabled_pairs_raw(raw_enabled.as_deref(), fallback_pair, network);
+    let push_unique = |out: &mut Vec<String>, raw_pair: &str| {
+        if let Ok(canonical) = crate::app::canonical_pair_for_network(network, raw_pair) {
+            if !out.iter().any(|p| p.eq_ignore_ascii_case(canonical)) {
+                out.push(canonical.to_string());
+            }
+        }
+    };
+    let allowed = crate::app::allowed_pairs_for_network(network);
+    for signal in rotation_universe_signals(state) {
+        if let Ok(pair) = engine::v4_symbol_map::resolve_exec_pair(&signal, network, allowed) {
+            push_unique(&mut out, pair);
+        }
+    }
+    if let Some(conn) = conn {
+        if let Ok(rows) = db::list_pair_states(conn) {
+            for row in rows {
+                if row.network.eq_ignore_ascii_case(network) {
+                    push_unique(&mut out, &row.pair);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Đối soát `pair_states` với số dư token on-chain cho `enabled_pairs` + stablecoin `USDT`/`USDC`.
+///
+/// - Lệch > 2% ⇒ đồng bộ `pair_states` theo on-chain, ghi event `RECONCILE_DRIFT_DETECTED`.
+/// - KHÔNG BAO GIỜ gửi/đặt lại lệnh cũ (chỉ đọc chain + sửa state/event).
+/// - Lỗi đọc số dư một mã (mạng lỗi/thiếu token) ⇒ ghi note và bỏ qua an toàn, không crash.
+#[allow(clippy::too_many_arguments)]
+pub fn run_startup_reconciliation_with_reader(
+    conn: &Connection,
+    network: Network,
+    enabled_pairs: &[String],
+    reader: &dyn ChainBalanceReader,
+    reference_prices: &BTreeMap<String, f64>,
+    expected_cash_usd: Option<f64>,
+    now_ms: i64,
+) -> Result<ReconciliationReport, String> {
+    let mut report = ReconciliationReport::default();
+    let net_str = network.as_str();
+
+    for pair in enabled_pairs {
+        let canonical = crate::feeds::normalize_trading_pair(pair).0.to_string();
+        let Some(token_key) = chain_token_key_for_pair(network, &canonical) else {
+            report.notes.push(format!(
+                "{canonical}: không có token on-chain trong allowlist của mạng {net_str}"
+            ));
+            continue;
+        };
+        let onchain = match reader.token_balance_units(token_key) {
+            Ok(v) if v.is_finite() && v >= 0.0 => v,
+            Ok(_) => {
+                report
+                    .notes
+                    .push(format!("{canonical}: số dư on-chain không hợp lệ"));
+                continue;
+            }
+            Err(err) => {
+                report
+                    .notes
+                    .push(format!("{canonical}: không đọc được số dư on-chain ({err})"));
+                continue;
+            }
+        };
+        report.checked_pairs += 1;
+
+        let ps = load_v4_pair_state_compat(conn, net_str, &canonical)?;
+        let recorded = rotation_position_qty(&ps);
+        let drift = balance_drift_ratio(recorded, onchain);
+        if drift <= RECONCILE_DRIFT_THRESHOLD {
+            continue;
+        }
+
+        let mut updated = ps.clone();
+        if onchain <= 1e-9 {
+            updated.position = None;
+            updated.base_qty = 0.0;
+            if let Some(cid) = updated.open_cycle_id.take() {
+                let _ = db::close_cycle(conn, &cid, now_ms);
+            }
+        } else {
+            let existing = updated.position;
+            let ref_price = existing
+                .map(|p| p.entry_price)
+                .filter(|p| p.is_finite() && *p > 0.0)
+                .or_else(|| reference_prices.get(&canonical).copied())
+                .filter(|p| p.is_finite() && *p > 0.0)
+                .or_else(|| latest_cached_price_for_pair(conn, network, &canonical))
+                .unwrap_or(0.0);
+            let pos = V4PositionState {
+                entry_price: ref_price,
+                peak_price: existing
+                    .map(|p| p.peak_price)
+                    .unwrap_or(ref_price)
+                    .max(ref_price),
+                hard_sl_bps: existing.map(|p| p.hard_sl_bps).unwrap_or(0.0),
+                hard_sl_price: existing.map(|p| p.hard_sl_price).unwrap_or(0.0),
+                chandelier_stop_price: existing.and_then(|p| p.chandelier_stop_price),
+                tp_price: existing.and_then(|p| p.tp_price),
+                notional_usd: onchain * ref_price,
+                is_range_mr: existing.map(|p| p.is_range_mr).unwrap_or(false),
+                entry_regime: existing
+                    .map(|p| p.entry_regime)
+                    .unwrap_or(engine::v4_regime::V4Regime::TrendUp),
+                hold_bars: existing.map(|p| p.hold_bars).unwrap_or(0),
+            };
+            updated.base_qty = onchain;
+            updated.position = Some(pos);
+        }
+        if updated.initial_equity_usd <= 0.0 {
+            updated.initial_equity_usd = DEFAULT_INITIAL_EQUITY_USD;
+        }
+        if updated.peak_equity_usd <= 0.0 {
+            updated.peak_equity_usd = updated.equity_usd.max(updated.initial_equity_usd);
+        }
+        updated.last_action = "RECONCILED_ONCHAIN".to_string();
+        updated.last_reason = format!("{RECONCILE_DRIFT_DETECTED} {:.2}%", drift * 100.0);
+        updated.last_updated_ms = now_ms;
+        db::save_pair_state(conn, net_str, &canonical, &updated, now_ms)
+            .map_err(|e| format!("reconcile_save_pair_state: {e}"))?;
+        let payload = json!({
+            "network": net_str,
+            "pair": canonical,
+            "asset": token_key,
+            "recordedQty": recorded,
+            "onChainQty": onchain,
+            "driftPct": drift * 100.0,
+            "thresholdPct": RECONCILE_DRIFT_THRESHOLD * 100.0,
+            "action": "SYNCED_PAIR_STATE",
+        });
+        let _ = db::insert_event(conn, now_ms, RECONCILE_DRIFT_DETECTED, &payload.to_string());
+        report.synced_pairs += 1;
+        report.events_recorded += 1;
+    }
+
+    // Luôn đọc số dư stablecoin USDT/USDC trên chain (audit); so sánh drift khi có expected cash.
+    let mut stable_total = 0.0_f64;
+    let mut stable_all_ok = true;
+    for key in ["USDT", "USDC"] {
+        match reader.token_balance_units(key) {
+            Ok(v) if v.is_finite() && v >= 0.0 => stable_total += v,
+            _ => stable_all_ok = false,
+        }
+    }
+    if stable_all_ok {
+        report.stable_checked = true;
+        write_runtime_json(conn, RECONCILE_STABLE_USD_KEY, &stable_total, now_ms);
+        if let Some(expected_cash) = expected_cash_usd.filter(|v| v.is_finite() && *v >= 0.0) {
+            let drift = balance_drift_ratio(expected_cash, stable_total);
+            if drift > RECONCILE_DRIFT_THRESHOLD {
+                let payload = json!({
+                    "network": net_str,
+                    "asset": "USDT+USDC",
+                    "recordedUsd": expected_cash,
+                    "onChainUsd": stable_total,
+                    "driftPct": drift * 100.0,
+                    "thresholdPct": RECONCILE_DRIFT_THRESHOLD * 100.0,
+                    "action": "OBSERVED_STABLECOIN_DRIFT",
+                });
+                let _ = db::insert_event(conn, now_ms, RECONCILE_DRIFT_DETECTED, &payload.to_string());
+                report.events_recorded += 1;
+                report.stable_drift_recorded = true;
+            }
+        }
+    }
+
+    Ok(report)
+}
+
+/// Startup Reconciliation (đồng bộ, dùng `rt` đã chụp sẵn để gọi trong `spawn_blocking`).
+/// PAPER/DRY_RUN: bỏ qua an toàn (không cần client/mạng). LIVE thiếu client/ví: trả report skipped,
+/// không lỗi, không crash.
+pub fn run_startup_reconciliation_once_with(
+    state: &AppState,
+    rt: &crate::app::V3RuntimeOverrides,
+) -> Result<ReconciliationReport, String> {
+    let exec_mode = resolve_exec_mode(state);
+    if exec_mode != Mode::Live {
+        return Ok(ReconciliationReport {
+            skipped_reason: Some(format!(
+                "reconciliation skipped in {} mode (no on-chain client required)",
+                exec_mode.as_str()
+            )),
+            ..Default::default()
+        });
+    }
+    let network = rt.network_enum();
+    let data_dir = state.data_dir();
+    std::fs::create_dir_all(&data_dir)
+        .map_err(|e| format!("reconcile_mkdir({}): {e}", data_dir.display()))?;
+    let db_path = state.db_path();
+    let conn = db::open_file(&db_path).map_err(|e| format!("reconcile_db_open: {e}"))?;
+    db::migrate(&conn).map_err(|e| format!("reconcile_db_migrate: {e}"))?;
+    let now_ms = state.now_ms();
+    let enabled_pairs = reconciliation_pairs_for_network(
+        state,
+        network.as_str(),
+        &rt.trading_pair,
+        Some(&conn),
+    );
+    let reference_prices = build_reference_prices(&conn, network, &enabled_pairs);
+    let wallet = env_or_process(state, "WALLET_ADDRESS");
+
+    match network {
+        Network::Solana => {
+            let Some(client) = state.solana_client.as_deref() else {
+                return Ok(ReconciliationReport {
+                    skipped_reason: Some("solana client unavailable".to_string()),
+                    ..Default::default()
+                });
+            };
+            let Some(allowlist) = state.solana_allowlist.as_deref() else {
+                return Ok(ReconciliationReport {
+                    skipped_reason: Some("solana allowlist unavailable".to_string()),
+                    ..Default::default()
+                });
+            };
+            let owner = wallet
+                .filter(|w| !w.trim().is_empty())
+                .or_else(|| {
+                    env_or_process(state, "SOLANA_PRIVATE_KEY")
+                        .and_then(|raw| SolanaKeypair::from_str_secret(&raw).ok())
+                        .map(|kp| kp.pubkey_base58())
+                })
+                .unwrap_or_default();
+            if engine::chain::solana::validate_solana_address(&owner).is_err() {
+                return Ok(ReconciliationReport {
+                    skipped_reason: Some("solana wallet address unavailable/invalid".to_string()),
+                    ..Default::default()
+                });
+            }
+            let reader = SolanaSplBalanceReader {
+                client,
+                owner,
+                allowlist,
+            };
+            run_startup_reconciliation_with_reader(
+                &conn,
+                network,
+                &enabled_pairs,
+                &reader,
+                &reference_prices,
+                None,
+                now_ms,
+            )
+        }
+        Network::Arbitrum => {
+            let Some(allowlist) = state.arbitrum_allowlist.as_deref() else {
+                return Ok(ReconciliationReport {
+                    skipped_reason: Some("arbitrum allowlist unavailable".to_string()),
+                    ..Default::default()
+                });
+            };
+            let Some(wallet_raw) = wallet else {
+                return Ok(ReconciliationReport {
+                    skipped_reason: Some("arbitrum wallet address unavailable".to_string()),
+                    ..Default::default()
+                });
+            };
+            let Ok(holder) = wallet_raw.trim().parse::<Address>() else {
+                return Ok(ReconciliationReport {
+                    skipped_reason: Some("arbitrum wallet address invalid".to_string()),
+                    ..Default::default()
+                });
+            };
+            let reader = ArbitrumErc20BalanceReader {
+                reader: state.reader.as_ref(),
+                holder,
+                allowlist,
+            };
+            run_startup_reconciliation_with_reader(
+                &conn,
+                network,
+                &enabled_pairs,
+                &reader,
+                &reference_prices,
+                None,
+                now_ms,
+            )
+        }
+    }
+}
+
+/// Async wrapper dùng ở startup worker. PAPER/DRY_RUN trả `Ok(skipped)` không cần client/mạng.
+pub async fn run_startup_reconciliation_once(
+    state: &AppState,
+) -> Result<ReconciliationReport, String> {
+    let rt = state.runtime_v3.read().await.clone();
+    let st = state.clone();
+    crate::app::blocking("v4_startup_reconciliation", move || {
+        run_startup_reconciliation_once_with(&st, &rt)
+    })
+    .await?
+}
+
+/// Chạy reconciliation trước rebalance ở LIVE (dùng ngữ cảnh ký/đọc hiện có). Không bao giờ Err ra
+/// ngoài — lỗi đọc/thiếu client chỉ trả `None` để tick tiếp tục an toàn.
+#[allow(clippy::too_many_arguments)]
+fn maybe_reconcile_live_rotation<T: SolanaTransport>(
+    state: &AppState,
+    conn: &Connection,
+    network: Network,
+    enabled_pairs: &[String],
+    exec_mode: Mode,
+    exec_ctx: &ExecutionContext<'_, T>,
+    now_ms: i64,
+) -> Option<ReconciliationReport> {
+    if exec_mode != Mode::Live {
+        return None;
+    }
+    let reference_prices = build_reference_prices(conn, network, enabled_pairs);
+    match network {
+        Network::Solana => {
+            let sol = exec_ctx.sol.as_ref()?;
+            let owner = env_or_process(state, "WALLET_ADDRESS")
+                .filter(|w| !w.trim().is_empty())
+                .unwrap_or_else(|| sol.keypair.pubkey_base58());
+            if engine::chain::solana::validate_solana_address(&owner).is_err() {
+                return None;
+            }
+            let reader = SolanaSplBalanceReader {
+                client: sol.client,
+                owner,
+                allowlist: sol.allowlist,
+            };
+            run_startup_reconciliation_with_reader(
+                conn,
+                network,
+                enabled_pairs,
+                &reader,
+                &reference_prices,
+                None,
+                now_ms,
+            )
+            .ok()
+        }
+        Network::Arbitrum => {
+            let arb = exec_ctx.arb.as_ref()?;
+            let holder = env_or_process(state, "WALLET_ADDRESS")?
+                .trim()
+                .parse::<Address>()
+                .ok()?;
+            let reader = ArbitrumErc20BalanceReader {
+                reader: arb.reader,
+                holder,
+                allowlist: arb.allowlist,
+            };
+            run_startup_reconciliation_with_reader(
+                conn,
+                network,
+                enabled_pairs,
+                &reader,
+                &reference_prices,
+                None,
+                now_ms,
+            )
+            .ok()
+        }
+    }
+}
+
+// ─────────────────────────── Rotation execution helpers ───────────────────────────
+
+#[derive(Debug, Clone)]
+struct RotationInstrument {
+    signal: String,
+    sector: AssetSector,
+    exec_pair: Option<String>,
+    resolve_error: Option<String>,
+    stale: bool,
+    market_open: bool,
+    close: f64,
+    ema50: f64,
+    vol20: f64,
+}
+
+#[derive(Debug, Clone)]
+struct RotationActionOutcome {
+    filled: bool,
+    action: String,
+    reason: String,
+    alert: Option<String>,
+}
+
+impl RotationActionOutcome {
+    fn skipped(action: &str, reason: &str) -> Self {
+        Self {
+            filled: false,
+            action: action.to_string(),
+            reason: reason.to_string(),
+            alert: None,
+        }
+    }
+}
+
+fn rotation_pair_base_symbol(exec_pair: &str) -> String {
+    exec_pair
+        .split('-')
+        .next()
+        .unwrap_or("ASSET")
+        .to_string()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rotation_execute_buy<T: SolanaTransport>(
+    state: &AppState,
+    conn: &Connection,
+    sb: Option<&SupabaseConfig>,
+    network: Network,
+    net_str: &str,
+    exec_mode: Mode,
+    exec_ctx: &mut ExecutionContext<'_, T>,
+    max_gas_usd: f64,
+    max_feed_deviation_bps: f64,
+    now_ms: i64,
+    day_index: i64,
+    signal: &str,
+    sector: AssetSector,
+    exec_pair: &str,
+    pair_state: &mut V4PairWorkerState,
+    notional_usd: f64,
+    reference_price: f64,
+    is_stale: bool,
+    is_us_market_open: bool,
+    recovery_allowed: bool,
+) -> RotationActionOutcome {
+    if !recovery_allowed {
+        let _ = db::insert_event(
+            conn,
+            now_ms,
+            "V4_BUY_REJECTED",
+            &json!({
+                "network": net_str,
+                "pair": exec_pair,
+                "signalSymbol": signal,
+                "code": CODE_RECOVERY_BLOCKED,
+                "reason": "V4.2_ROTATION",
+            })
+            .to_string(),
+        );
+        pair_state.last_action = "RECOVERY_BLOCKED".to_string();
+        pair_state.last_reason = CODE_RECOVERY_BLOCKED.to_string();
+        pair_state.last_updated_ms = now_ms;
+        return RotationActionOutcome::skipped("RECOVERY_BLOCKED", CODE_RECOVERY_BLOCKED);
+    }
+
+    if is_stale {
+        let _ = db::insert_event(
+            conn,
+            now_ms,
+            "V4_BUY_REJECTED",
+            &json!({
+                "network": net_str,
+                "pair": exec_pair,
+                "signalSymbol": signal,
+                "code": "STALE_DATA",
+                "reason": "V4.2_ROTATION",
+                "detail": {
+                    "sector": engine::v4_basket::classify_asset_sector(signal).as_str(),
+                    "timeframe": "1D",
+                },
+            })
+            .to_string(),
+        );
+        pair_state.last_action = "STALE_DATA".to_string();
+        pair_state.last_reason = "STALE_DATA".to_string();
+        pair_state.last_updated_ms = now_ms;
+        return RotationActionOutcome::skipped("STALE_DATA", "STALE_DATA");
+    }
+
+    // Phase 3.1: khi thị trường Mỹ đóng cửa, DEX quote của xStock có thể lệch xa close_1d cuối tuần
+    // ⇒ từ chối MỞ MỚI Tech nếu lệch > MAX_DEX_REF_DEVIATION_BPS (mặc định 300 bps). Bán/thoát Cash
+    // Shield không đi qua đây nên vẫn được phép.
+    if network.is_solana() && sector == AssetSector::Tech && !is_us_market_open {
+        let cap_bps = state
+            .env_f64("MAX_FEED_QUOTE_DEVIATION_BPS")
+            .unwrap_or(100.0);
+        let dex_price = rotation_dex_price_for_pair(state, exec_pair, cap_bps, now_ms);
+        let max_bps = max_dex_ref_deviation_bps(state);
+        if let Some(deviation_bps) = weekend_tech_open_should_reject(
+            network,
+            sector,
+            is_us_market_open,
+            dex_price,
+            reference_price,
+            max_bps,
+        ) {
+            let detail = json!({
+                "network": net_str,
+                "pair": exec_pair,
+                "signalSymbol": signal,
+                "code": WEEKEND_PRICE_DEVIATION,
+                "dexPrice": dex_price,
+                "referenceClose": reference_price,
+                "deviationBps": deviation_bps,
+                "maxDeviationBps": max_bps,
+                "marketOpen": false,
+                "reason": "V4.2_ROTATION",
+            });
+            let _ = db::insert_event(
+                conn,
+                now_ms,
+                WEEKEND_PRICE_DEVIATION,
+                &detail.to_string(),
+            );
+            let _ = db::insert_event(
+                conn,
+                now_ms,
+                "V4_BUY_REJECTED",
+                &json!({
+                    "network": net_str,
+                    "pair": exec_pair,
+                    "signalSymbol": signal,
+                    "code": WEEKEND_PRICE_DEVIATION,
+                    "reason": "V4.2_ROTATION",
+                    "detail": detail,
+                })
+                .to_string(),
+            );
+            pair_state.last_action = WEEKEND_PRICE_DEVIATION.to_string();
+            pair_state.last_reason = format!(
+                "DEX {:.4} lệch {:.1} bps so với close_1d {:.4} (> {:.0} bps) khi thị trường Mỹ đóng",
+                dex_price.unwrap_or(0.0),
+                deviation_bps,
+                reference_price,
+                max_bps
+            );
+            pair_state.last_updated_ms = now_ms;
+            return RotationActionOutcome::skipped(
+                WEEKEND_PRICE_DEVIATION,
+                "WEEKEND_PRICE_DEVIATION",
+            );
+        }
+    }
+
+    let mut alert: Option<String> = None;
+    match sol_gas_balance_check(state, network, exec_mode, exec_ctx) {
+        GasBalanceCheck::Low { lamports } => {
+            let min_sol = min_sol_gas_lamports(|key| env_or_process(state, key)) as f64
+                / LAMPORTS_PER_SOL;
+            let balance_sol = lamports as f64 / LAMPORTS_PER_SOL;
+            if low_gas_alert_due(conn, now_ms) {
+                let _ = db::insert_event(
+                    conn,
+                    now_ms,
+                    "LOW_GAS_BALANCE",
+                    &json!({
+                        "network": net_str,
+                        "pair": exec_pair,
+                        "solBalance": balance_sol,
+                        "minSol": min_sol,
+                    })
+                    .to_string(),
+                );
+                let _ = db::set_runtime_config(
+                    conn,
+                    LOW_GAS_ALERT_AT_KEY,
+                    &now_ms.to_string(),
+                    now_ms,
+                );
+                alert = Some(format!(
+                    "⛽️ *ATH V4 LOW_GAS_BALANCE* ({} · {})\nSOL: `{:.4}` < `{:.2}` — tạm dừng mở vị thế mới.",
+                    exec_mode.as_str(),
+                    net_str,
+                    balance_sol,
+                    min_sol
+                ));
+            }
+            let _ = db::insert_event(
+                conn,
+                now_ms,
+                "V4_BUY_REJECTED",
+                &json!({
+                    "network": net_str,
+                    "pair": exec_pair,
+                    "signalSymbol": signal,
+                    "code": "LOW_GAS_BALANCE",
+                    "reason": "V4.2_ROTATION",
+                    "detail": { "solBalance": balance_sol, "minSol": min_sol },
+                })
+                .to_string(),
+            );
+            pair_state.last_action = "LOW_GAS_BALANCE".to_string();
+            pair_state.last_reason = "LOW_GAS_BALANCE".to_string();
+            pair_state.last_updated_ms = now_ms;
+            return RotationActionOutcome {
+                filled: false,
+                action: "LOW_GAS_BALANCE".to_string(),
+                reason: "LOW_GAS_BALANCE".to_string(),
+                alert,
+            };
+        }
+        _ => {}
+    }
+
+    let min_order_usd = state
+        .env_f64("MIN_ORDER_USD")
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or_else(|| V4SizingConfig::default().min_order_usd);
+    let notional = notional_usd.max(0.0);
+    if !notional.is_finite() || notional < min_order_usd {
+        let _ = db::insert_event(
+            conn,
+            now_ms,
+            "V4_BUY_REJECTED",
+            &json!({
+                "network": net_str,
+                "pair": exec_pair,
+                "signalSymbol": signal,
+                "code": "BELOW_MIN_ORDER",
+                "reason": "V4.2_ROTATION",
+                "detail": { "notionalUsd": notional, "minOrderUsd": min_order_usd },
+            })
+            .to_string(),
+        );
+        pair_state.last_action = "PORTFOLIO_CAP_SKIP".to_string();
+        pair_state.last_reason = "BELOW_MIN_ORDER".to_string();
+        pair_state.last_updated_ms = now_ms;
+        return RotationActionOutcome::skipped("PORTFOLIO_CAP_SKIP", "BELOW_MIN_ORDER");
+    }
+    let price = if reference_price.is_finite() && reference_price > 0.0 {
+        reference_price
+    } else {
+        0.0
+    };
+    let deployable_usd = pair_state
+        .equity_usd
+        .max(DEFAULT_INITIAL_EQUITY_USD)
+        .max(notional);
+
+    let cid = format!("v4-rot-{net_str}-{exec_pair}-{day_index}-BUY");
+    let req = OrderExecRequest {
+        network,
+        pair: exec_pair.to_string(),
+        side: ExecSide::Buy,
+        intent_type: IntentType::Entry,
+        mode: exec_mode,
+        client_order_id: cid,
+        notional_usd: notional,
+        base_qty: 0.0,
+        mid_price: price,
+        planned_tp_bps: 400.0,
+        max_slippage_bps: 50.0,
+        max_gas_usd,
+        feed_agreed: true,
+        feed_deviation_bps: 0.0,
+        max_feed_deviation_bps,
+        deployable_usd,
+        min_order_usd,
+        min_viable_usd: min_order_usd,
+        daily_loss_breached: false,
+        cooldown_active: false,
+        breaker: BREAKER_IDLE,
+        now_ms,
+        dex: dex_safety_for_buy(state, network, exec_mode, exec_pair),
+    };
+    let outcome = ExecutionAdapter::execute_order(conn, &req, exec_ctx);
+    if outcome.filled {
+        let fill_price = if outcome.fill_price.is_finite() && outcome.fill_price > 0.0 {
+            outcome.fill_price
+        } else {
+            price
+        };
+        let filled_qty = if outcome.filled_base_qty.is_finite() && outcome.filled_base_qty > 0.0 {
+            outcome.filled_base_qty
+        } else if fill_price > 0.0 {
+            outcome.filled_notional_usd / fill_price
+        } else {
+            0.0
+        };
+        let prev_pos = pair_state.position;
+        let prev_qty = rotation_position_qty(pair_state);
+        let prev_notional = prev_pos.map(|p| p.notional_usd).unwrap_or(0.0);
+        let new_qty = prev_qty + filled_qty;
+        let new_notional = prev_notional + outcome.filled_notional_usd;
+        let new_entry = if new_qty > 0.0 {
+            let prev_entry = prev_pos.map(|p| p.entry_price).unwrap_or(fill_price);
+            (prev_qty * prev_entry + filled_qty * fill_price) / new_qty
+        } else {
+            fill_price
+        };
+        pair_state.position = Some(V4PositionState {
+            entry_price: new_entry,
+            peak_price: prev_pos
+                .map(|p| p.peak_price)
+                .unwrap_or(fill_price)
+                .max(fill_price),
+            hard_sl_bps: 0.0,
+            hard_sl_price: 0.0,
+            chandelier_stop_price: None,
+            tp_price: None,
+            notional_usd: new_notional,
+            is_range_mr: false,
+            entry_regime: engine::v4_regime::V4Regime::TrendUp,
+            hold_bars: 0,
+        });
+        pair_state.base_qty = new_qty;
+        pair_state.total_gas_usd += outcome.gas_usd;
+        pair_state.last_action = "ROTATION_BUY".to_string();
+        pair_state.last_reason = format!("V4.2_ROTATION_BUY {signal}");
+        pair_state.last_updated_ms = now_ms;
+
+        let cycle_id = match pair_state.open_cycle_id.clone() {
+            Some(cid) => cid,
+            None => {
+                let cid = format!("v4-rot-{net_str}-{exec_pair}-{day_index}");
+                let _ = conn.execute(
+                    "UPDATE cycles SET state = 'SUPERSEDED' WHERE state = 'OPEN' AND symbol = ?1",
+                    rusqlite::params![exec_pair],
+                );
+                let _ = db::open_cycle(conn, &cid, exec_pair, now_ms);
+                pair_state.open_cycle_id = Some(cid.clone());
+                cid
+            }
+        };
+        let trade = TradeRecord {
+            trade_id: format!("{cycle_id}-BUY-{now_ms}"),
+            cycle_id: Some(cycle_id.clone()),
+            intent_id: outcome.order_id.clone(),
+            tx_hash: outcome.tx_hash.clone(),
+            side: "BUY".to_string(),
+            at_ms: now_ms,
+            amount_in: Some(format!("{:.6}", outcome.filled_notional_usd)),
+            amount_out: Some(format!("{:.8}", filled_qty)),
+            amount_in_symbol: Some("USDT".to_string()),
+            amount_out_symbol: Some(rotation_pair_base_symbol(exec_pair)),
+            fill_price_usd: Some(outcome.fill_price),
+            value_usd: Some(outcome.filled_notional_usd),
+            pool_fee_bps: Some(5.0),
+            gas_usd: Some(outcome.gas_usd),
+            realized_pnl_usd: None,
+            mode: exec_mode.as_str().to_string(),
+            note: Some(format!("V4.2 rotation BUY {signal}")),
+        };
+        let _ = db::record_trade(conn, &trade);
+        let _ = db::insert_event(
+            conn,
+            now_ms,
+            "V4_ROTATION_BUY",
+            &json!({
+                "network": net_str,
+                "pair": exec_pair,
+                "signalSymbol": signal,
+                "notionalUsd": outcome.filled_notional_usd,
+                "fillPrice": outcome.fill_price,
+                "dayIndex": day_index,
+            })
+            .to_string(),
+        );
+        if let Some(sb_cfg) = sb {
+            let _ = sb_cfg.upsert_trade(&trade);
+            if let Some(ref oid) = outcome.order_id {
+                if let Ok(Some(orow)) = db::get_order(conn, oid) {
+                    let _ = sb_cfg.upsert_order(&orow);
+                }
+            }
+        }
+        return RotationActionOutcome {
+            filled: true,
+            action: "ROTATION_BUY".to_string(),
+            reason: format!("target_notional=${notional:.2}"),
+            alert: alert.or_else(|| {
+                Some(format!(
+                    "🟢 *ATH V4.2 ROTATION BUY* ({} · {} · {})\nGiá: `${:.2}` | Vốn: `${:.2}` | Target: `${:.2}`",
+                    exec_mode.as_str(),
+                    net_str,
+                    exec_pair,
+                    outcome.fill_price,
+                    outcome.filled_notional_usd,
+                    notional
+                ))
+            }),
+        };
+    }
+
+    let code = outcome
+        .gate_code
+        .clone()
+        .unwrap_or_else(|| "BUY_FAILED".to_string());
+    let _ = db::insert_event(
+        conn,
+        now_ms,
+        "V4_BUY_REJECTED",
+        &json!({
+            "network": net_str,
+            "pair": exec_pair,
+            "signalSymbol": signal,
+            "code": code,
+            "note": outcome.note,
+            "reason": "V4.2_ROTATION",
+        })
+        .to_string(),
+    );
+    pair_state.last_action = code.clone();
+    pair_state.last_reason = outcome.note.clone();
+    pair_state.last_updated_ms = now_ms;
+    RotationActionOutcome {
+        filled: false,
+        action: code,
+        reason: outcome.note,
+        alert,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rotation_execute_sell<T: SolanaTransport>(
+    state: &AppState,
+    conn: &Connection,
+    sb: Option<&SupabaseConfig>,
+    network: Network,
+    net_str: &str,
+    exec_mode: Mode,
+    exec_ctx: &mut ExecutionContext<'_, T>,
+    max_gas_usd: f64,
+    max_feed_deviation_bps: f64,
+    now_ms: i64,
+    signal: &str,
+    exec_pair: &str,
+    pair_state: &mut V4PairWorkerState,
+    sell_qty: f64,
+    reference_price: f64,
+    reason_code: &str,
+    client_order_id: String,
+) -> RotationActionOutcome {
+    let held_qty = rotation_position_qty(pair_state);
+    if pair_state.position.is_none() || held_qty <= 1e-12 {
+        return RotationActionOutcome::skipped("NO_POSITION", "NO_POSITION_TO_EXIT");
+    }
+    let qty = if sell_qty.is_finite() {
+        sell_qty.min(held_qty).max(0.0)
+    } else {
+        0.0
+    };
+    if qty <= 1e-12 {
+        return RotationActionOutcome::skipped("ROTATION_SELL", "QTY_ZERO");
+    }
+    let price = if reference_price.is_finite() && reference_price > 0.0 {
+        reference_price
+    } else {
+        pair_state
+            .position
+            .map(|p| p.entry_price)
+            .filter(|p| p.is_finite() && *p > 0.0)
+            .unwrap_or(0.0)
+    };
+    if price <= 0.0 {
+        pair_state.last_action = "EXIT_FAILED".to_string();
+        pair_state.last_reason = "NO_REFERENCE_PRICE".to_string();
+        pair_state.last_updated_ms = now_ms;
+        return RotationActionOutcome::skipped("EXIT_FAILED", "NO_REFERENCE_PRICE");
+    }
+    let full_exit = qty >= held_qty * (1.0 - 1e-9);
+    let req = OrderExecRequest {
+        network,
+        pair: exec_pair.to_string(),
+        side: ExecSide::Exit,
+        intent_type: IntentType::ProtectiveExit,
+        mode: exec_mode,
+        client_order_id,
+        notional_usd: qty * price,
+        base_qty: qty,
+        mid_price: price,
+        planned_tp_bps: 0.0,
+        max_slippage_bps: 50.0,
+        max_gas_usd,
+        feed_agreed: true,
+        feed_deviation_bps: 0.0,
+        max_feed_deviation_bps,
+        deployable_usd: pair_state.equity_usd,
+        min_order_usd: 1.0,
+        min_viable_usd: 1.0,
+        daily_loss_breached: false,
+        cooldown_active: false,
+        breaker: BREAKER_IDLE,
+        now_ms,
+        dex: DexSafetyInput::default(),
+    };
+    // PROTECTIVE_EXIT: bị revert do trượt giá ⇒ leo thang 50 → 100 → 200 bps (tối đa 3 lần).
+    let escalation = protective_exit_escalation_policy(|key| env_or_process(state, key));
+    let (outcome, exit_attempts) = run_protective_exit_with_escalation(&req, escalation, |attempt| {
+        ExecutionAdapter::execute_order(conn, attempt, exec_ctx)
+    });
+    for attempt in exit_attempts.iter().skip(1) {
+        let _ = db::insert_event(
+            conn,
+            now_ms,
+            "V4_EXIT_RETRY",
+            &json!({
+                "network": net_str,
+                "pair": exec_pair,
+                "signalSymbol": signal,
+                "reason": reason_code,
+                "attempt": attempt.attempt,
+                "slippageBps": attempt.slippage_bps,
+                "previousCode": exit_attempts[attempt.attempt - 1].gate_code,
+            })
+            .to_string(),
+        );
+    }
+    let mut alert: Option<String> = None;
+    if !outcome.filled && exit_attempts.len() > 1 {
+        alert = Some(format!(
+            "🛑 *ATH V4 PROTECTIVE_EXIT CHƯA KHỚP* ({} · {} · {})\nĐã thử {} lần (trượt giá ≤ {} bps) — vị thế VẪN MỞ, sẽ thử lại chu kỳ kế tiếp.",
+            exec_mode.as_str(),
+            net_str,
+            exec_pair,
+            exit_attempts.len(),
+            exit_attempts.last().map(|a| a.slippage_bps).unwrap_or(0.0)
+        ));
+    }
+    if !outcome.filled {
+        let code = outcome
+            .gate_code
+            .clone()
+            .unwrap_or_else(|| "EXIT_FAILED".to_string());
+        pair_state.last_action = code.clone();
+        pair_state.last_reason = outcome.note.clone();
+        pair_state.last_updated_ms = now_ms;
+        return RotationActionOutcome {
+            filled: false,
+            action: code,
+            reason: outcome.note,
+            alert,
+        };
+    }
+
+    let prev_pos = pair_state.position;
+    let pos_notional = prev_pos.map(|p| p.notional_usd).unwrap_or(0.0);
+    let (net_pnl_usd, cost_basis_sold) = if full_exit {
+        (
+            outcome.filled_notional_usd - pos_notional - outcome.gas_usd,
+            pos_notional,
+        )
+    } else {
+        let ratio = (qty / held_qty).clamp(0.0, 1.0);
+        let cost_basis = pos_notional * ratio;
+        (
+            outcome.filled_notional_usd - cost_basis - outcome.gas_usd,
+            cost_basis,
+        )
+    };
+    let mut cycle_for_trade = pair_state.open_cycle_id.clone();
+    if full_exit {
+        pair_state.position = None;
+        pair_state.base_qty = 0.0;
+        pair_state.trades_count = pair_state.trades_count.saturating_add(1);
+        if net_pnl_usd > 0.0 {
+            pair_state.wins_count = pair_state.wins_count.saturating_add(1);
+        } else {
+            pair_state.losses_count = pair_state.losses_count.saturating_add(1);
+        }
+        if let Some(cid) = pair_state.open_cycle_id.take() {
+            let _ = db::close_cycle(conn, &cid, now_ms);
+            cycle_for_trade = Some(cid);
+        }
+    } else if let Some(pos) = prev_pos {
+        pair_state.position = Some(V4PositionState {
+            notional_usd: (pos.notional_usd - cost_basis_sold).max(0.0),
+            ..pos
+        });
+        pair_state.base_qty = (held_qty - qty).max(0.0);
+    }
+    pair_state.equity_usd = (pair_state.equity_usd + net_pnl_usd).max(0.0);
+    pair_state.peak_equity_usd = pair_state.peak_equity_usd.max(pair_state.equity_usd);
+    pair_state.total_gas_usd += outcome.gas_usd;
+    pair_state.last_action = reason_code.to_string();
+    pair_state.last_reason = reason_code.to_string();
+    pair_state.last_updated_ms = now_ms;
+
+    let trade = TradeRecord {
+        trade_id: format!(
+            "{}-EXIT-{now_ms}",
+            cycle_for_trade
+                .clone()
+                .unwrap_or_else(|| format!("v4-rot-{net_str}-{exec_pair}"))
+        ),
+        cycle_id: cycle_for_trade.clone(),
+        intent_id: outcome.order_id.clone(),
+        tx_hash: outcome.tx_hash.clone(),
+        side: "EXIT".to_string(),
+        at_ms: now_ms,
+        amount_in: Some(format!("{:.8}", outcome.filled_base_qty)),
+        amount_out: Some(format!("{:.6}", outcome.filled_notional_usd)),
+        amount_in_symbol: Some(rotation_pair_base_symbol(exec_pair)),
+        amount_out_symbol: Some("USDT".to_string()),
+        fill_price_usd: Some(outcome.fill_price),
+        value_usd: Some(outcome.filled_notional_usd),
+        pool_fee_bps: Some(5.0),
+        gas_usd: Some(outcome.gas_usd),
+        realized_pnl_usd: Some(net_pnl_usd),
+        mode: exec_mode.as_str().to_string(),
+        note: Some(format!("V4.2 rotation {reason_code} {signal}")),
+    };
+    let _ = db::record_trade(conn, &trade);
+    if let Some(cid) = cycle_for_trade.as_deref() {
+        let _ = db::set_trade_realized_pnl(conn, cid, net_pnl_usd);
+    }
+    let _ = db::record_equity(conn, now_ms, pair_state.equity_usd);
+    let _ = db::insert_event(
+        conn,
+        now_ms,
+        "V4_EXIT",
+        &json!({
+            "network": net_str,
+            "pair": exec_pair,
+            "signalSymbol": signal,
+            "reason": reason_code,
+            "intentType": "PROTECTIVE_EXIT",
+            "pnlUsd": net_pnl_usd,
+            "equityUsd": pair_state.equity_usd,
+            "rotation": true,
+        })
+        .to_string(),
+    );
+    if let Some(sb_cfg) = sb {
+        let _ = sb_cfg.upsert_trade(&trade);
+        if let Some(ref oid) = outcome.order_id {
+            if let Ok(Some(orow)) = db::get_order(conn, oid) {
+                let _ = sb_cfg.upsert_order(&orow);
+            }
+        }
+    }
+    alert = Some(format!(
+        "{} *ATH V4 EXIT ({reason_code})* ({} · {})\nGiá: `${:.2}` | PnL: `${:+.2}` | Equity: `${:.2}`",
+        if net_pnl_usd >= 0.0 { "💰" } else { "🛑" },
+        net_str,
+        exec_pair,
+        outcome.fill_price,
+        net_pnl_usd,
+        pair_state.equity_usd
+    ));
+    RotationActionOutcome {
+        filled: true,
+        action: reason_code.to_string(),
+        reason: format!("qty={qty:.8}"),
+        alert,
+    }
+}
+
+fn record_unavailable_exec_pair_event(
+    conn: &Connection,
+    network: &str,
+    signal: &str,
+    sector: AssetSector,
+    detail: &str,
+    target_weight: f64,
+    day_index: i64,
+    now_ms: i64,
+) {
+    let code = engine::v4_symbol_map::EXEC_PAIR_UNAVAILABLE_ON_NETWORK;
+    let payload = json!({
+        "network": network,
+        "signalSymbol": signal,
+        "sector": sector.as_str(),
+        "code": code,
+        "detail": detail,
+        "targetWeight": target_weight,
+        "dayIndex": day_index,
+    });
+    let _ = db::insert_event(conn, now_ms, code, &payload.to_string());
+    let _ = db::insert_event(
+        conn,
+        now_ms,
+        "V4_BUY_REJECTED",
+        &json!({
+            "network": network,
+            "signalSymbol": signal,
+            "pair": Value::Null,
+            "code": code,
+            "reason": detail,
+            "targetWeight": target_weight,
+        })
+        .to_string(),
+    );
+}
+
+/// Legacy intraday nhánh 1H: trong lúc thị trường Mỹ đóng cửa, chặn mở mới Tech Solana nếu DEX quote
+/// lệch > ngưỡng so với giá tham chiếu (close nến gần nhất).
+fn legacy_weekend_tech_deviation(
+    state: &AppState,
+    network: Network,
+    canonical_pair: &str,
+    reference_close: f64,
+    now_ms: i64,
+    cap_bps: f64,
+) -> Option<Value> {
+    if !network.is_solana()
+        || engine::v4_basket::classify_asset_sector(canonical_pair) != AssetSector::Tech
+        || crate::feeds::is_us_equity_market_day(now_ms)
+    {
+        return None;
+    }
+    let dex_price = rotation_dex_price_for_pair(state, canonical_pair, cap_bps, now_ms)?;
+    let max_bps = max_dex_ref_deviation_bps(state);
+    let deviation_bps = weekend_tech_open_should_reject(
+        network,
+        AssetSector::Tech,
+        false,
+        Some(dex_price),
+        reference_close,
+        max_bps,
+    )?;
+    Some(json!({
+        "dexPrice": dex_price,
+        "referenceClose": reference_close,
+        "deviationBps": deviation_bps,
+        "maxDeviationBps": max_bps,
+        "marketOpen": false,
+    }))
+}
+
+/// Chạy một chu kỳ V4.2 Daily Rotation tại thời điểm `now_ms` (hàm đồng bộ, nhận sẵn context thực thi
+/// để test mock không cần mạng thật).
+///
+/// Luồng:
+/// 1. Kiểm allowlist / kill switch / RecoveryGate như mọi tick V4.
+/// 2. Dựng daily series từ cache/feed (`daily_candles_cached`: OKX 1Dutc Crypto + Yahoo 1D Tech) cho các
+///    signal symbol đã map qua `engine::v4_symbol_map`; align + indicators bằng chính
+///    `engine::v4_rotation::{align_daily_series, compute_indicators}`.
+/// 3. Đến ngày rebalance `(utc_day_index - 6) % rebalance_days == 0` (dời ngày nếu rổ Tech đóng cửa):
+///    gọi `engine::v4_portfolio::compute_rotation_plan_with_vol` với `realized_port_vol_20d` từ equity
+///    history, áp dụng `min_weight_delta = 0.05` (target=0 luôn thoát), lưu `last_rebalance_day_index`.
+/// 4. Ngày thường: Daily Cash Shield (`close <= ema50` hoặc stale >36h Crypto / >5 ngày Tech) ⇒
+///    `PROTECTIVE_EXIT` leo thang slippage 50 → 100 → 200 bps.
+/// 5. Signal Tech không có exec pair trên mạng hiện tại ⇒ ghi `EXEC_PAIR_UNAVAILABLE_ON_NETWORK`, bỏ qua.
+pub fn run_v4_rotation_tick_at<T: SolanaTransport>(
+    state: &AppState,
+    sol_client: Option<&SolanaChainClient<T>>,
+    exec_ctx: &mut ExecutionContext<'_, T>,
+    now_ms: i64,
+) -> Result<(V4TickOutcome, Option<String>), String> {
+    let data_dir = state.data_dir();
+    std::fs::create_dir_all(&data_dir)
+        .map_err(|e| format!("v4_rotation_mkdir({}): {e}", data_dir.display()))?;
+    let db_path = state.db_path();
+    let conn = db::open_file(&db_path).map_err(|e| format!("v4_rotation_db_open: {e}"))?;
+    db::migrate(&conn).map_err(|e| format!("v4_rotation_db_migrate: {e}"))?;
+
+    let rt = snapshot_runtime_overrides(state);
+    let network = rt.network_enum();
+    let net_str = network.as_str();
+    let exec_mode = resolve_exec_mode(state);
+    let sb = SupabaseConfig::from_env_map(&state.env);
+    let heartbeat_path = state.heartbeat_file();
+    let cap_bps = state
+        .env_f64("MAX_FEED_QUOTE_DEVIATION_BPS")
+        .unwrap_or(100.0);
+
+    // Cổng allowlist: cặp đang chọn (tradingPair) phải thuộc allowlist của mạng runtime.
+    if crate::app::canonical_pair_for_network(net_str, &rt.trading_pair).is_err() {
+        let _ = write_heartbeat_atomic(
+            &heartbeat_path,
+            &json!({
+                "strategyVersion": "V4",
+                "status": "PAIR_NOT_ALLOWED",
+                "network": net_str,
+                "pair": rt.trading_pair,
+                "mode": exec_mode.as_str(),
+                "atMs": now_ms,
+            }),
+        );
+        return Ok((V4TickOutcome::PairNotAllowed(rt.trading_pair.clone()), None));
+    }
+
+    if state.kill_switch().halted() {
+        let _ = write_heartbeat_atomic(
+            &heartbeat_path,
+            &json!({
+                "strategyVersion": "V4",
+                "status": "HALTED",
+                "network": net_str,
+                "pair": rt.trading_pair,
+                "mode": exec_mode.as_str(),
+                "atMs": now_ms,
+            }),
+        );
+        sync_supabase_heartbeat(state, sb.as_ref(), network, "HALTED", now_ms);
+        return Ok((V4TickOutcome::Halted, None));
+    }
+
+    // RecoveryGate chạy mỗi tick — chặn BUY mới khi còn order UNKNOWN/BROADCAST/SIGNED chưa đối soát.
+    let chain_reader = V4OrderChainReader::new(Some(state.reader.as_ref()), sol_client);
+    let recovery = run_v4_recovery_gate(&conn, &chain_reader, now_ms)?;
+    let hb_status = if recovery.entry_allowed {
+        "RUNNING"
+    } else {
+        "RECOVERY_BLOCKED"
+    };
+    let _ = write_heartbeat_atomic(
+        &heartbeat_path,
+        &json!({
+            "strategyVersion": "V4",
+            "status": hb_status,
+            "network": net_str,
+            "pair": rt.trading_pair,
+            "mode": exec_mode.as_str(),
+            "entryAllowed": recovery.entry_allowed,
+            "unresolvedOrders": recovery.unresolved_order_ids.len(),
+            "rotation": "V4.2_DAILY",
+            "atMs": now_ms,
+        }),
+    );
+    sync_supabase_heartbeat(state, sb.as_ref(), network, hb_status, now_ms);
+
+    // ── Cấu hình V4.2 (mặc định: rebalance 14 ngày, sector caps Crypto=1/Tech=3, min_weight_delta=0.05,
+    // không dd_budget_scale, không halt 23%). ──
+    let mut port_cfg = PortfolioConfig::default();
+    if let Some(k) = env_or_process(state, "V4_MAX_CONCURRENT_PAIRS")
+        .and_then(|s| s.parse::<usize>().ok())
+    {
+        port_cfg.top_k = k.clamp(1, 10);
+    }
+    if let Some(w) = state.env_f64("V4_MAX_PAIR_WEIGHT") {
+        if w.is_finite() {
+            port_cfg.max_pair_weight = w.clamp(0.05, 1.0);
+        }
+    }
+    if let Some(dd) = state.env_f64("V4_MAX_PORTFOLIO_DD") {
+        if dd.is_finite() {
+            port_cfg.max_portfolio_dd = dd.clamp(0.02, 0.50);
+        }
+    }
+    if let Some(rd) = env_or_process(state, ROTATION_REBALANCE_DAYS_ENV)
+        .and_then(|s| s.parse::<usize>().ok())
+    {
+        port_cfg.rebalance_days = rd.clamp(1, 90);
+    }
+    let rebalance_days = port_cfg.rebalance_days.max(1);
+    let min_weight_delta = if port_cfg.min_weight_delta.is_finite() {
+        port_cfg.min_weight_delta.max(0.0)
+    } else {
+        0.05
+    };
+    let today = utc_day_index(now_ms);
+    let last_rebalance = read_runtime_json::<i64>(&conn, LAST_REBALANCE_DAY_INDEX_KEY);
+    let pending_raw = read_runtime_json::<i64>(&conn, PENDING_REBALANCE_DAY_INDEX_KEY);
+    let pending_effective = pending_raw.filter(|p| last_rebalance.is_none_or(|l| l < *p));
+    if pending_raw != pending_effective {
+        let _ = db::delete_runtime_config(&conn, PENDING_REBALANCE_DAY_INDEX_KEY);
+    }
+    let rebalance_candidate =
+        rotation_rebalance_candidate(today, rebalance_days, last_rebalance, pending_effective);
+
+    // LIVE: đối soát on-chain TRƯỚC kỳ rebalance (không bao giờ gửi lại lệnh cũ).
+    if rebalance_candidate && exec_mode == Mode::Live {
+        let reconciliation_pairs =
+            reconciliation_pairs_for_network(state, net_str, &rt.trading_pair, Some(&conn));
+        let _ = maybe_reconcile_live_rotation(
+            state,
+            &conn,
+            network,
+            &reconciliation_pairs,
+            exec_mode,
+            exec_ctx,
+            now_ms,
+        );
+    }
+
+    // ── Nạp pair_states của mạng hiện tại (key = execution pair) ──
+    let mut pair_states: BTreeMap<String, V4PairWorkerState> = BTreeMap::new();
+    for (net, pair, ps) in load_v4_portfolio_rows(&conn)? {
+        if net.eq_ignore_ascii_case(net_str) {
+            pair_states.insert(pair.to_ascii_uppercase(), ps);
+        }
+    }
+
+    // ── Universe signal symbols + ánh xạ 1-1 qua engine::v4_symbol_map ──
+    let mut universe = rotation_universe_signals(state);
+    let mut held_signal_to_pair: BTreeMap<String, String> = BTreeMap::new();
+    for (pair, ps) in &pair_states {
+        if ps.position.is_some() || ps.base_qty > 0.0 {
+            let signal = engine::v4_symbol_map::signal_symbol_for_exec_pair(pair, net_str)
+                .map(str::to_string)
+                .or_else(|| crate::feeds::daily_symbol(pair).ok().map(|ds| ds.symbol))
+                .unwrap_or_else(|| pair.clone());
+            held_signal_to_pair.insert(signal.clone(), pair.clone());
+            if !universe.iter().any(|s| s.eq_ignore_ascii_case(&signal)) {
+                universe.push(signal);
+            }
+        }
+    }
+
+    struct LoadedInstrument {
+        signal: String,
+        sector: AssetSector,
+        exec_pair: Option<String>,
+        resolve_error: Option<String>,
+        ds: Option<crate::feeds::DailySeries>,
+    }
+
+    let allowed_pairs = crate::app::allowed_pairs_for_network(net_str);
+    let mut loaded: Vec<LoadedInstrument> = Vec::with_capacity(universe.len());
+    let mut series: Vec<RotationSeries> = Vec::new();
+    for raw_signal in &universe {
+        let signal = raw_signal.trim().to_ascii_uppercase();
+        if signal.is_empty() || loaded.iter().any(|l| l.signal == signal) {
+            continue;
+        }
+        let sector = engine::v4_basket::classify_asset_sector(&signal);
+        let (exec_pair, resolve_error) = if let Some(held_pair) = held_signal_to_pair.get(&signal) {
+            (Some(held_pair.clone()), None)
+        } else {
+            match engine::v4_symbol_map::resolve_exec_pair(&signal, net_str, allowed_pairs) {
+                Ok(pair) => (Some(pair.to_string()), None),
+                Err(err) => (None, Some(err.to_string())),
+            }
+        };
+        let ds = match state
+            .feeds
+            .daily_candles_cached(&db_path, &signal, ROTATION_LIVE_DAILY_BARS, now_ms)
+        {
+            Ok(ds) => {
+                if !ds.candles.is_empty() {
+                    series.push(RotationSeries {
+                        symbol: ds.symbol.clone(),
+                        candles: ds
+                            .candles
+                            .iter()
+                            .map(|c| CandleBar {
+                                ts_ms: c.ts_ms,
+                                open: c.open,
+                                high: c.high,
+                                low: c.low,
+                                close: c.close,
+                                volume: c.volume,
+                            })
+                            .collect(),
+                    });
+                }
+                Some(ds)
+            }
+            Err(err) => {
+                tracing::warn!(signal = %signal, error = %err, "v4_rotation: daily feed lỗi — coi là stale");
+                None
+            }
+        };
+        loaded.push(LoadedInstrument {
+            signal,
+            sector,
+            exec_pair,
+            resolve_error,
+            ds,
+        });
+    }
+
+    // ── Single Source of Truth: align + indicators từ engine::v4_rotation ──
+    let matrix = align_daily_series(&series);
+    let indicators = compute_indicators(&matrix);
+    let last_day = matrix.last_day_index();
+
+    let market_open = rotation_tech_market_open_for_day(&matrix, today, now_ms);
+    let should_rebalance = rebalance_candidate && market_open;
+    if rebalance_candidate && !market_open && pending_effective.is_none() {
+        // Dời ngày vì rổ Tech đóng cửa — nhớ ngày lịch để chạy bù ngày mở kế tiếp.
+        write_runtime_json(&conn, PENDING_REBALANCE_DAY_INDEX_KEY, &today, now_ms);
+    }
+
+    // ── Dựng PairSnapshot cho compute_rotation_plan_with_vol ──
+    let mut instruments: Vec<RotationInstrument> = Vec::with_capacity(loaded.len());
+    let mut snapshots: Vec<PairSnapshot> = Vec::with_capacity(loaded.len());
+    for item in &loaded {
+        let ind = last_day.and_then(|d| indicator_at_day(&matrix, &indicators, &item.signal, d));
+        let matrix_stale = match (last_day, matrix.symbol_index(&item.signal)) {
+            (Some(d), Some(s)) => matrix
+                .is_stale
+                .get(d)
+                .and_then(|row| row.get(s))
+                .copied()
+                .unwrap_or(true),
+            _ => true,
+        };
+        let ds_stale = item.ds.as_ref().map_or(true, |ds| ds.stale);
+        let feed_stale_now = item
+            .ds
+            .as_ref()
+            .and_then(|ds| ds.candles.last().map(|c| c.ts_ms))
+            .map_or(true, |ts| crate::feeds::is_daily_stale(item.sector, ts, now_ms));
+        let stale = ds_stale || matrix_stale || feed_stale_now;
+
+        let close = ind.map(|i| i.close).unwrap_or(0.0);
+        let ema50 = ind.map(|i| i.ema50).unwrap_or(0.0);
+        let ret7 = ind.map(|i| i.ret7).unwrap_or(0.0);
+        let ret14 = ind.map(|i| i.ret14).unwrap_or(0.0);
+        let ret30 = ind.map(|i| i.ret30).unwrap_or(0.0);
+        let ret63 = ind.map(|i| i.ret63).unwrap_or(0.0);
+        let ret126 = ind.map(|i| i.ret126).unwrap_or(0.0);
+        let vol20 = ind.map(|i| i.vol20).unwrap_or(0.0);
+        let regime = if close > 0.0 && ema50 > 0.0 && close > ema50 {
+            engine::v4_regime::V4Regime::TrendUp
+        } else {
+            engine::v4_regime::V4Regime::BearShield
+        };
+        // Thị trường Mỹ mở cửa hôm nay? (Tech: nếu matrix có nến hôm nay thì yêu cầu nến Tech thật;
+        // nếu chưa có nến hôm nay thì dùng lịch Thứ 2–Thứ 6 — cuối tuần/ngày lễ Tech đóng cửa).
+        let market_open = if item.sector == AssetSector::Tech {
+            let today_ms = today.saturating_mul(DAY_MS);
+            if let Some(pos) = matrix.days_ms.iter().position(|d| *d == today_ms) {
+                matrix
+                    .symbol_index(&item.signal)
+                    .and_then(|s| matrix.is_market_open.get(pos).and_then(|row| row.get(s)).copied())
+                    .unwrap_or(false)
+            } else {
+                crate::feeds::is_us_equity_market_day(now_ms)
+            }
+        } else {
+            true
+        };
+        let ps_opt = item
+            .exec_pair
+            .as_ref()
+            .and_then(|pair| pair_states.get(&pair.to_ascii_uppercase()));
+        let has_position = ps_opt.map(|ps| ps.position.is_some()).unwrap_or(false);
+        let current_notional_usd = ps_opt
+            .map(|ps| rotation_position_value(ps, close))
+            .unwrap_or(0.0);
+        snapshots.push(PairSnapshot {
+            pair: item.signal.clone(),
+            network: net_str.to_string(),
+            r7d: ret7,
+            r14d: ret14,
+            r30d: ret30,
+            annualized_vol: vol20,
+            regime,
+            regime_prob: 1.0,
+            is_open: has_position,
+            current_notional_usd,
+            sector: item.sector,
+            close_1d: close,
+            ema50_1d: ema50,
+            ret_7d: ret7,
+            ret_14d: ret14,
+            ret_30d: ret30,
+            ret_63d: ret63,
+            ret_126d: ret126,
+            ann_vol_20d: vol20,
+            is_stale: stale,
+        });
+        instruments.push(RotationInstrument {
+            signal: item.signal.clone(),
+            sector: item.sector,
+            exec_pair: item.exec_pair.clone(),
+            resolve_error: item.resolve_error.clone(),
+            stale,
+            market_open,
+            close,
+            ema50,
+            vol20,
+        });
+    }
+
+    // ── Portfolio equity dùng chung từ pair_states + giá đóng cửa ngày + equity history ──
+    let stored_init = db::get_runtime_config(&conn, "v4_portfolio_initial_equity_usd")
+        .ok()
+        .flatten()
+        .and_then(|r| serde_json::from_str::<f64>(&r.value_json).ok())
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let env_init = state
+        .env_f64("INITIAL_CAPITAL_USD")
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let row_init = pair_states
+        .values()
+        .map(|ps| ps.initial_equity_usd)
+        .find(|v| v.is_finite() && *v > 0.0 && (*v - DEFAULT_INITIAL_EQUITY_USD).abs() > 1e-6);
+    let base_capital_usd = stored_init
+        .or(env_init)
+        .or(row_init)
+        .unwrap_or(DEFAULT_INITIAL_EQUITY_USD);
+    let mut sum_realized_pnl = 0.0_f64;
+    let mut sum_unrealized_pnl = 0.0_f64;
+    for (pair, ps) in &pair_states {
+        let init_eq = if ps.initial_equity_usd > 0.0 {
+            ps.initial_equity_usd
+        } else {
+            DEFAULT_INITIAL_EQUITY_USD
+        };
+        sum_realized_pnl += ps.equity_usd - init_eq;
+        if let Some(pos) = ps.position {
+            let close = instruments
+                .iter()
+                .find(|i| i.exec_pair.as_deref() == Some(pair.as_str()))
+                .map(|i| i.close)
+                .unwrap_or(0.0);
+            if close > 0.0 && pos.entry_price > 0.0 {
+                let value = if ps.base_qty > 0.0 {
+                    ps.base_qty * close
+                } else {
+                    pos.notional_usd * close / pos.entry_price
+                };
+                sum_unrealized_pnl += value - pos.notional_usd;
+            }
+        }
+    }
+    let portfolio_equity_usd = (base_capital_usd + sum_realized_pnl + sum_unrealized_pnl).max(0.0);
+    let stored_peak = db::get_runtime_config(&conn, PORTFOLIO_PEAK_KEY)
+        .ok()
+        .flatten()
+        .and_then(|r| serde_json::from_str::<f64>(&r.value_json).ok())
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let portfolio_peak_equity_usd = stored_peak
+        .unwrap_or(base_capital_usd)
+        .max(base_capital_usd)
+        .max(portfolio_equity_usd);
+    if stored_peak.is_none_or(|prev| (portfolio_peak_equity_usd - prev).abs() > 1e-6) {
+        let _ = db::set_runtime_config(
+            &conn,
+            PORTFOLIO_PEAK_KEY,
+            &format!("{portfolio_peak_equity_usd:.6}"),
+            now_ms,
+        );
+    }
+    // realized_port_vol_20d từ equity history ngày (cùng công thức engine::v4_rotation).
+    let equity_closes = record_live_portfolio_equity_day(&conn, now_ms, portfolio_equity_usd);
+    let realized_port_vol = realized_portfolio_vol_from_equity_closes(&equity_closes);
+
+    // ── Single Source of Truth: cùng hàm compute_rotation_plan_with_vol với backtest V4.2 ──
+    let plan = engine::v4_portfolio::compute_rotation_plan_with_vol(
+        &snapshots,
+        portfolio_equity_usd,
+        portfolio_peak_equity_usd,
+        realized_port_vol,
+        &port_cfg,
+    );
+
+    let mut filled_any = false;
+    let mut alert_msg: Option<String> = None;
+    let mut action_label = String::new();
+    let mut reason_label = String::new();
+    let max_gas_usd = rt.max_gas_usd;
+
+    if should_rebalance {
+        // Phase 3.2: backup DB an toàn trước mỗi kỳ rebalance (lỗi/không có file không chặn rebalance).
+        match db::backup_database(&db_path, &state.data_dir(), now_ms) {
+            Ok(Some(path)) => tracing::info!(backup = %path.display(), "v4_rotation: DB backup trước rebalance"),
+            Ok(None) => {}
+            Err(err) => tracing::warn!(error = %err, "v4_rotation: DB backup lỗi — tiếp tục rebalance an toàn"),
+        }
+        // Chỉ đánh dấu kỳ rebalance hoàn tất khi MỌI chân lệnh cần thực thi đều khớp; chân bị từ chối/
+        // lỗi sẽ được retry ở tick kế tiếp trong cùng ngày/chu kỳ (không đợi 14 ngày sau).
+        let mut rebalance_all_legs_ok = true;
+        for info in &instruments {
+            let target_w = plan
+                .allocations
+                .iter()
+                .find(|a| a.pair.eq_ignore_ascii_case(&info.signal))
+                .map(|a| {
+                    if a.selected || a.target_weight > 0.0 {
+                        a.target_weight.max(0.0)
+                    } else {
+                        0.0
+                    }
+                })
+                .unwrap_or(0.0);
+
+            let Some(exec_pair) = info.exec_pair.clone() else {
+                // Không có execution pair trên mạng hiện tại (vd Tech trên Arbitrum) ⇒ tín hiệu mua
+                // bị bỏ qua an toàn, ghi rõ EXEC_PAIR_UNAVAILABLE_ON_NETWORK, không đặt nhầm mã.
+                if matches!(
+                    rotation_weight_action(target_w, 0.0, min_weight_delta),
+                    RotationWeightAction::Buy(_)
+                ) {
+                    record_unavailable_exec_pair_event(
+                        &conn,
+                        net_str,
+                        &info.signal,
+                        info.sector,
+                        info.resolve_error
+                            .as_deref()
+                            .unwrap_or("EXEC_PAIR_UNAVAILABLE_ON_NETWORK"),
+                        target_w,
+                        today,
+                        now_ms,
+                    );
+                    if action_label.is_empty() {
+                        action_label = engine::v4_symbol_map::EXEC_PAIR_UNAVAILABLE_ON_NETWORK
+                            .to_string();
+                        reason_label = format!("{} {}", info.signal, info.sector.as_str());
+                    }
+                }
+                continue;
+            };
+            let key = exec_pair.to_ascii_uppercase();
+            let ps = pair_states.entry(key.clone()).or_default();
+            let current_value = rotation_position_value(ps, info.close);
+            let current_w = if portfolio_equity_usd > 0.0 {
+                current_value / portfolio_equity_usd
+            } else {
+                0.0
+            };
+            let action = rotation_weight_action(target_w, current_w, min_weight_delta);
+            let outcome = match action {
+                RotationWeightAction::Skip => continue,
+                RotationWeightAction::Exit => {
+                    let qty = rotation_position_qty(ps);
+                    let price = if info.close > 0.0 {
+                        info.close
+                    } else {
+                        ps.position
+                            .map(|p| p.entry_price)
+                            .filter(|p| p.is_finite() && *p > 0.0)
+                            .unwrap_or(0.0)
+                    };
+                    let reason = if info.stale {
+                        "STALE_DATA_EXIT"
+                    } else {
+                        "ROTATION_REBALANCE_EXIT"
+                    };
+                    let cid = format!("v4-rot-{net_str}-{exec_pair}-{today}-SELL");
+                    rotation_execute_sell(
+                        state,
+                        &conn,
+                        sb.as_ref(),
+                        network,
+                        net_str,
+                        exec_mode,
+                        exec_ctx,
+                        max_gas_usd,
+                        cap_bps,
+                        now_ms,
+                        &info.signal,
+                        &exec_pair,
+                        ps,
+                        qty,
+                        price,
+                        reason,
+                        cid,
+                    )
+                }
+                RotationWeightAction::Buy(delta_w) => {
+                    let notional = (delta_w * portfolio_equity_usd).max(0.0);
+                    let price = if info.close > 0.0 {
+                        info.close
+                    } else {
+                        ps.position
+                            .map(|p| p.entry_price)
+                            .filter(|p| p.is_finite() && *p > 0.0)
+                            .unwrap_or(0.0)
+                    };
+                    rotation_execute_buy(
+                        state,
+                        &conn,
+                        sb.as_ref(),
+                        network,
+                        net_str,
+                        exec_mode,
+                        exec_ctx,
+                        max_gas_usd,
+                        cap_bps,
+                        now_ms,
+                        today,
+                        &info.signal,
+                        info.sector,
+                        &exec_pair,
+                        ps,
+                        notional,
+                        price,
+                        info.stale,
+                        info.market_open,
+                        recovery.entry_allowed,
+                    )
+                }
+                RotationWeightAction::Sell(delta_w) => {
+                    let held_qty = rotation_position_qty(ps);
+                    let price = if info.close > 0.0 {
+                        info.close
+                    } else {
+                        ps.position
+                            .map(|p| p.entry_price)
+                            .filter(|p| p.is_finite() && *p > 0.0)
+                            .unwrap_or(0.0)
+                    };
+                    let notional_to_sell = (delta_w * portfolio_equity_usd).max(0.0);
+                    let qty = if price > 0.0 {
+                        (notional_to_sell / price).min(held_qty)
+                    } else {
+                        held_qty
+                    };
+                    let reason = if info.stale {
+                        "STALE_DATA_EXIT"
+                    } else {
+                        "ROTATION_REBALANCE_TRIM"
+                    };
+                    let cid = format!("v4-rot-{net_str}-{exec_pair}-{today}-SELL");
+                    rotation_execute_sell(
+                        state,
+                        &conn,
+                        sb.as_ref(),
+                        network,
+                        net_str,
+                        exec_mode,
+                        exec_ctx,
+                        max_gas_usd,
+                        cap_bps,
+                        now_ms,
+                        &info.signal,
+                        &exec_pair,
+                        ps,
+                        qty,
+                        price,
+                        reason,
+                        cid,
+                    )
+                }
+            };
+            if outcome.filled {
+                filled_any = true;
+            }
+            // Chân bị từ chối/lỗi (RECOVERY_BLOCKED, LOW_GAS_BALANCE, WEEKEND_PRICE_DEVIATION, lỗi
+            // execution…) ⇒ kỳ rebalance CHƯA hoàn tất để retry ở tick kế tiếp; bỏ qua các skip có
+            // chủ đích của bộ lập kế hoạch (dưới ngưỡng lệnh / không có vị thế để bán).
+            if !outcome.filled
+                && !matches!(
+                    outcome.action.as_str(),
+                    "PORTFOLIO_CAP_SKIP" | "NO_POSITION"
+                )
+            {
+                rebalance_all_legs_ok = false;
+            }
+            if outcome.alert.is_some() {
+                alert_msg = outcome.alert.clone();
+            }
+            if action_label.is_empty() || outcome.filled {
+                action_label = outcome.action.clone();
+                reason_label = outcome.reason.clone();
+            }
+            db::save_pair_state(&conn, net_str, &exec_pair, ps, now_ms)
+                .map_err(|e| format!("v4_rotation_save_pair_state: {e}"))?;
+        }
+
+        if rebalance_all_legs_ok {
+            // Idempotency: lưu ngày rebalance đã chạy ⇒ restart cùng ngày UTC không chạy lại.
+            write_runtime_json(&conn, LAST_REBALANCE_DAY_INDEX_KEY, &today, now_ms);
+            let _ = db::delete_runtime_config(&conn, PENDING_REBALANCE_DAY_INDEX_KEY);
+            if plan.alerts.iter().any(|a| a == "PORTFOLIO_DD_LIMIT") {
+                let _ = db::insert_event(
+                    &conn,
+                    now_ms,
+                    "PORTFOLIO_DD_LIMIT",
+                    &json!({
+                        "network": net_str,
+                        "portfolioDd": plan.portfolio_dd,
+                        "maxPortfolioDd": port_cfg.max_portfolio_dd,
+                        "action": "ALERT_ONLY_NO_HALT",
+                    })
+                    .to_string(),
+                );
+            }
+        } else {
+            reason_label = if reason_label.is_empty() {
+                "REBALANCE_INCOMPLETE_RETRY_PENDING".to_string()
+            } else {
+                format!("{reason_label} | REBALANCE_INCOMPLETE_RETRY_PENDING")
+            };
+        }
+        if action_label.is_empty() {
+            action_label = if rebalance_all_legs_ok {
+                "ROTATION_REBALANCE".to_string()
+            } else {
+                "ROTATION_REBALANCE_INCOMPLETE".to_string()
+            };
+            reason_label = format!(
+                "day={today} rebalance_days={rebalance_days} min_delta={min_weight_delta:.2} vol_scale={:.2} dd_scale={:.2} breadth_scale={:.2}",
+                plan.vol_scale, plan.dd_scale, plan.breadth_scale
+            );
+        }
+    } else {
+        // Daily Cash Shield mỗi chu kỳ cho mọi vị thế đang mở của mạng runtime.
+        let held_pairs: Vec<String> = pair_states
+            .iter()
+            .filter(|(_, ps)| ps.position.is_some())
+            .map(|(pair, _)| pair.clone())
+            .collect();
+        for pair in held_pairs {
+            let info_opt = instruments
+                .iter()
+                .find(|i| i.exec_pair.as_deref() == Some(pair.as_str()));
+            let signal = info_opt
+                .map(|i| i.signal.clone())
+                .or_else(|| {
+                    engine::v4_symbol_map::signal_symbol_for_exec_pair(&pair, net_str)
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| pair.clone());
+            let (close, ema50, vol20, is_stale) = match info_opt {
+                Some(i) => (i.close, i.ema50, i.vol20, i.stale),
+                None => (0.0, 0.0, 0.0, true),
+            };
+            if !rotation_cash_shield_broken_with_vol(close, ema50, vol20, is_stale) {
+                continue;
+            }
+            let Some(ps) = pair_states.get_mut(&pair) else {
+                continue;
+            };
+            let qty = rotation_position_qty(ps);
+            let price = if close > 0.0 {
+                close
+            } else {
+                ps.position
+                    .map(|p| p.entry_price)
+                    .filter(|p| p.is_finite() && *p > 0.0)
+                    .unwrap_or(0.0)
+            };
+            let reason = if is_stale {
+                "STALE_DATA_EXIT"
+            } else {
+                "CASH_SHIELD_EXIT"
+            };
+            let cid = format!("v4-rot-{net_str}-{pair}-{today}-EXIT-{now_ms}");
+            let outcome = rotation_execute_sell(
+                state,
+                &conn,
+                sb.as_ref(),
+                network,
+                net_str,
+                exec_mode,
+                exec_ctx,
+                max_gas_usd,
+                cap_bps,
+                now_ms,
+                &signal,
+                &pair,
+                ps,
+                qty,
+                price,
+                reason,
+                cid,
+            );
+            if outcome.filled {
+                filled_any = true;
+                action_label = reason.to_string();
+                reason_label = format!(
+                    "close={close:.4} ema50={ema50:.4} vol20={vol20:.4} stale={is_stale}"
+                );
+            } else if alert_msg.is_none() {
+                alert_msg = outcome.alert.clone();
+            }
+            db::save_pair_state(&conn, net_str, &pair, ps, now_ms)
+                .map_err(|e| format!("v4_rotation_save_pair_state: {e}"))?;
+        }
+        if action_label.is_empty() {
+            action_label = "ROTATION_HOLD".to_string();
+            reason_label = if rebalance_candidate && !market_open {
+                "TECH_MARKET_CLOSED_DEFERRED".to_string()
+            } else {
+                "NO_REBALANCE_DUE".to_string()
+            };
+        }
+    }
+
+    let active_pair = rt.trading_pair.to_ascii_uppercase();
+    let active_state = pair_states.get(&active_pair).cloned().unwrap_or_default();
+    let active_close = instruments
+        .iter()
+        .find(|i| i.exec_pair.as_deref() == Some(active_pair.as_str()))
+        .map(|i| i.close)
+        .filter(|v| v.is_finite() && *v > 0.0);
+    write_v4_paper_summary_atomic(
+        &conn,
+        &state.report_path(),
+        exec_mode,
+        network,
+        &rt.trading_pair,
+        &active_state,
+        state.started_ms,
+        now_ms,
+        &action_label,
+        &reason_label,
+        None,
+        None,
+        active_close,
+        None,
+    )?;
+
+    Ok((
+        V4TickOutcome::Evaluated {
+            hour_index: today.max(0) as u64,
+            action: action_label,
+            filled: filled_any,
+        },
+        alert_msg,
+    ))
+}
+
+/// Async wrapper mặc định của worker V4: dựng context thực thi production (PAPER/DRY_RUN/LIVE) rồi
+/// chạy một chu kỳ V4.2 Daily Rotation trong `spawn_blocking`.
+pub async fn run_v4_rotation_tick(state: &AppState) -> Result<V4TickOutcome, String> {
+    let st = state.clone();
+    let (outcome, alert_opt) = crate::app::blocking("v4_rotation_tick", move || {
+        run_v4_rotation_tick_production(&st)
+    })
+    .await??;
+    if let Some(msg) = alert_opt {
+        crate::telegram::send_push_alert(state, &msg).await;
+    }
+    Ok(outcome)
+}
+
+fn run_v4_rotation_tick_production(
+    state: &AppState,
+) -> Result<(V4TickOutcome, Option<String>), String> {
+    let exec_mode = resolve_exec_mode(state);
+    let rt = snapshot_runtime_overrides(state);
+    let network = rt.network_enum();
+    let now_ms = state.now_ms();
+
+    if exec_mode != Mode::Live {
+        let mut ctx = ExecutionContext::<HttpSolanaTransport>::default();
+        return run_v4_rotation_tick_at(
+            state,
+            state.solana_client.as_deref(),
+            &mut ctx,
+            now_ms,
+        );
+    }
+
+    // LIVE chỉ có hiệu lực khi LIVE_CONFIRM=CONFIRM_LIVE (fail-closed).
+    let live_confirmed = env_or_process(state, engine::config::LIVE_CONFIRM_ENV)
+        .is_some_and(|v| v.trim() == engine::config::LIVE_CONFIRM_VALUE);
+    if !live_confirmed {
+        let mut ctx = ExecutionContext::<HttpSolanaTransport>::default();
+        return run_v4_rotation_tick_at(
+            state,
+            state.solana_client.as_deref(),
+            &mut ctx,
+            now_ms,
+        );
+    }
+
+    match network {
+        Network::Arbitrum => {
+            let Some(ref arb_al) = state.arbitrum_allowlist else {
+                let mut ctx = ExecutionContext::<HttpSolanaTransport>::default();
+                return run_v4_rotation_tick_at(state, state.solana_client.as_deref(), &mut ctx, now_ms);
+            };
+            let pk = env_or_process(state, "PRIVATE_KEY").unwrap_or_default();
+            let mut effective_rpc_env = (*state.env).clone();
+            for key in [
+                "ARB_RPC_PRIMARY",
+                "RPC_URL_PRIMARY",
+                "ARB_RPC_FALLBACK_1",
+                "RPC_URL_FALLBACK",
+                "ARB_RPC_FALLBACK_2",
+                "RPC_RECOVERY_COOLDOWN_MS",
+            ] {
+                if effective_rpc_env
+                    .get(key)
+                    .map(|v| v.trim().is_empty())
+                    .unwrap_or(true)
+                {
+                    if let Some(val) = env_or_process(state, key) {
+                        effective_rpc_env.insert(key.to_string(), val);
+                    }
+                }
+            }
+            let endpoints = resolve_rpc_endpoints(&effective_rpc_env);
+            let active_label = state
+                .failover
+                .as_ref()
+                .map(|f| f.telemetry().active_endpoint);
+            let primary_rpc = active_label
+                .as_deref()
+                .and_then(|lbl| endpoints.iter().find(|ep| ep.label == lbl).cloned())
+                .or_else(|| endpoints.into_iter().next());
+            let signer_opt = if pk.is_empty() {
+                None
+            } else {
+                make_signer(&pk).ok()
+            };
+            let sender_opt = primary_rpc
+                .as_ref()
+                .and_then(|ep| AlloyRawSender::new(&ep.url, "primary").ok());
+            let wallet_matches = match (&signer_opt, env_or_process(state, "WALLET_ADDRESS")) {
+                (Some(s), Some(w)) => w.parse::<Address>().is_ok_and(|addr| addr == s.address()),
+                _ => false,
+            };
+            if let (Some(signer), Some(sender)) =
+                (signer_opt.filter(|_| wallet_matches), sender_opt)
+            {
+                let mut lane_guard = state
+                    .arbitrum_nonce_lane
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let lane = lane_guard.get_or_insert_with(|| NonceLane::new(signer.address()));
+                let cap_bps = state.env_f64("MAX_FEED_QUOTE_DEVIATION_BPS").unwrap_or(100.0);
+                let eth_usd = state
+                    .feeds
+                    .pair_consensus_mid("ETH-USDT", cap_bps, now_ms)
+                    .price
+                    .unwrap_or(2_500.0);
+                let gas_price = state
+                    .reader
+                    .get_gas_price()
+                    .map(crate::market::u256_to_u128)
+                    .unwrap_or(100_000_000);
+                let mut ctx = ExecutionContext::<HttpSolanaTransport> {
+                    arb: Some(ArbitrumLiveContext {
+                        reader: state.reader.as_ref(),
+                        signer: &signer,
+                        sender: &sender,
+                        nonce_lane: lane,
+                        allowlist: arb_al.as_ref(),
+                        factory: crate::market::V3_FACTORY_ADDRESS,
+                        fee_tiers: vec![500, 3000],
+                        eth_usd,
+                        max_fee_per_gas: gas_price.saturating_mul(2).max(100_000_000),
+                        max_priority_fee_per_gas: 10_000_000,
+                        receipt_poll_attempts: 6,
+                        receipt_poll_interval: Duration::from_millis(500),
+                    }),
+                    sol: None,
+                };
+                run_v4_rotation_tick_at(state, state.solana_client.as_deref(), &mut ctx, now_ms)
+            } else {
+                let mut ctx = ExecutionContext::<HttpSolanaTransport>::default();
+                run_v4_rotation_tick_at(state, state.solana_client.as_deref(), &mut ctx, now_ms)
+            }
+        }
+        Network::Solana => {
+            let Some(ref sol_al) = state.solana_allowlist else {
+                let mut ctx = ExecutionContext::<HttpSolanaTransport>::default();
+                return run_v4_rotation_tick_at(state, state.solana_client.as_deref(), &mut ctx, now_ms);
+            };
+            let Some(ref sol_client) = state.solana_client else {
+                let mut ctx = ExecutionContext::<HttpSolanaTransport>::default();
+                return run_v4_rotation_tick_at(state, state.solana_client.as_deref(), &mut ctx, now_ms);
+            };
+            let kp_opt = env_or_process(state, "SOLANA_PRIVATE_KEY")
+                .and_then(|raw| SolanaKeypair::from_str_secret(&raw).ok());
+            let wallet_matches = match (&kp_opt, env_or_process(state, "WALLET_ADDRESS")) {
+                (Some(kp), Some(w)) => kp.assert_matches_wallet(&w).is_ok(),
+                _ => false,
+            };
+            let transport_opt = HttpSolanaTransport::new().ok();
+            if let (Some(kp), Some(transport)) = (kp_opt.filter(|_| wallet_matches), transport_opt) {
+                let cap_bps = state.env_f64("MAX_FEED_QUOTE_DEVIATION_BPS").unwrap_or(100.0);
+                let sol_usd = state
+                    .feeds
+                    .pair_consensus_mid("SOL-USDT", cap_bps, now_ms)
+                    .price
+                    .unwrap_or(150.0);
+                let jupiter_base_url = env_or_process(state, "SOLANA_JUPITER_URL")
+                    .unwrap_or_else(|| "https://quote-api.jup.ag".to_string());
+                let jito_url = env_or_process(state, "SOLANA_JITO_URL");
+                let jito_tip = env_or_process(state, "SOLANA_JITO_TIP_LAMPORTS")
+                    .and_then(|s| s.parse::<u64>().ok());
+                let cu_price = env_or_process(state, "SOLANA_PRIORITY_FEE_MICRO_LAMPORTS")
+                    .and_then(|s| s.parse::<u64>().ok());
+                let mut ctx = ExecutionContext {
+                    arb: None,
+                    sol: Some(SolanaLiveContext {
+                        client: sol_client.as_ref(),
+                        transport: &transport,
+                        keypair: &kp,
+                        allowlist: sol_al.as_ref(),
+                        jupiter_base_url,
+                        jito_enabled: rt.solana_jito_enabled,
+                        jito_url,
+                        jito_tip_lamports: jito_tip,
+                        cu_price_micro_lamports: cu_price,
+                        sol_usd,
+                        receipt_poll_attempts: 8,
+                        receipt_poll_interval: Duration::from_millis(500),
+                    }),
+                };
+                run_v4_rotation_tick_at(state, Some(sol_client.as_ref()), &mut ctx, now_ms)
+            } else {
+                let mut ctx = ExecutionContext::<HttpSolanaTransport>::default();
+                run_v4_rotation_tick_at(state, state.solana_client.as_deref(), &mut ctx, now_ms)
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2425,9 +5047,12 @@ mod tests {
             solana_client: None,
             solana_note: None,
             arbitrum_nonce_lane: Arc::new(std::sync::Mutex::new(None)),
-            wfo_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             wfo_job: Arc::new(tokio::sync::RwLock::new(None)),
             worker_wakeup: Arc::new(tokio::sync::Notify::new()),
+            env_path: None,
+            security: Arc::new(std::sync::RwLock::new(crate::security::SecurityStatus::default())),
+            auth: Arc::new(std::sync::Mutex::new(crate::auth::AuthState::default())),
+            mutation_rate: Arc::new(std::sync::Mutex::new(crate::app::MutationRateLimiter::default())),
         }
     }
 
@@ -2469,7 +5094,11 @@ mod tests {
                 .insert("SOL-USDT".to_string(), sample_v4_trend_bars(150.0, 520));
         }
 
-        let state = build_v4_test_state(&dir, &mock_url, &[("NETWORK", "arbitrum")]);
+        let state = build_v4_test_state(
+            &dir,
+            &mock_url,
+            &[("NETWORK", "arbitrum"), ("V4_INTRADAY_LEGACY", "1")],
+        );
         let db_path = state.db_path();
         let conn = db::open_file(&db_path).unwrap();
         db::migrate(&conn).unwrap();
@@ -2608,7 +5237,13 @@ mod tests {
         // MODE=LIVE without keys/context -> ExecutionAdapter MUST fail closed (`filled=false`)
         let state = build_v4_test_state(&dir, &mock_url, &[("MODE", "LIVE"), ("LIVE_CONFIRM", "CONFIRM_LIVE")]);
         let mut ctx = ExecutionContext::<HttpSolanaTransport>::default();
-        let (outcome, _) = run_v4_worker_tick_with_exec::<HttpSolanaTransport>(&state, None, &mut ctx).unwrap();
+        let (outcome, _) = run_v4_worker_tick_with_exec_for::<HttpSolanaTransport>(
+            &state,
+            None,
+            &mut ctx,
+            None,
+        )
+        .unwrap();
         assert!(matches!(outcome, V4TickOutcome::Evaluated { filled: false, .. }));
 
         let conn = db::open_file(&state.db_path()).unwrap();
@@ -2653,7 +5288,11 @@ mod tests {
                 .insert("BTC-USDT".to_string(), buy_bars.clone());
         }
 
-        let state = build_v4_test_state(&dir, &mock_url, &[("NETWORK", "arbitrum")]);
+        let state = build_v4_test_state(
+            &dir,
+            &mock_url,
+            &[("NETWORK", "arbitrum"), ("V4_INTRADAY_LEGACY", "1")],
+        );
         let db_path = state.db_path();
         let conn = db::open_file(&db_path).unwrap();
         db::migrate(&conn).unwrap();
@@ -2791,7 +5430,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(to_v3_body["error"], json!("strategy_retired"));
-        run_strategy_tick_once(&state).await.unwrap();
+        run_v4_worker_tick(&state).await.unwrap();
         let hb_after_v3: Value = serde_json::from_str(
             &std::fs::read_to_string(state.heartbeat_file()).unwrap(),
         )
@@ -2809,7 +5448,7 @@ mod tests {
             crate::app::router(state.clone()).oneshot(to_v4).await.unwrap().status(),
             StatusCode::OK
         );
-        run_strategy_tick_once(&state).await.unwrap();
+        run_v4_worker_tick(&state).await.unwrap();
         let hb_v4: Value = serde_json::from_str(
             &std::fs::read_to_string(state.heartbeat_file()).unwrap(),
         )
@@ -3298,6 +5937,76 @@ mod tests {
         assert_eq!(daily_return_lookback(&closes_63, 0), 0.0);
     }
 
+    #[test]
+    fn live_portfolio_summary_uses_daily_cache_for_v4_2_four_horizon_rs() {
+        let dir = std::env::temp_dir().join(format!("ath-v4-live-rs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        let state = build_v4_test_state(
+            &dir,
+            "http://127.0.0.1:9",
+            &[
+                ("NETWORK", "solana"),
+                ("ENABLED_PAIRS", "CBBTC-USDT,NVDAX-USDT"),
+            ],
+        );
+        let conn = db::open_file(&state.db_path()).unwrap();
+        db::migrate(&conn).unwrap();
+        let last_day = utc_day_index(state.now_ms()) - 1;
+        // Cache nến 1D (cùng key worker dùng: signal symbol BTC-USDT / NVDA).
+        seed_daily_series(&conn, "BTC-USDT", last_day, 200, 100.0, 0.0025, 0.02);
+        seed_daily_series(&conn, "NVDA", last_day, 200, 80.0, 0.0030, 0.02);
+
+        let summary =
+            compute_live_portfolio_summary(&state, Some(&conn), "solana", "CBBTC-USDT", None)
+                .unwrap();
+        let expected_rs = |p0: f64, drift: f64, osc: f64| -> (f64, f64) {
+            let closes: Vec<f64> = (0..200usize)
+                .map(|i| {
+                    p0 * (1.0 + drift).powf(i as f64)
+                        * (1.0 + osc * ((i as f64) * 0.9).sin())
+                })
+                .collect();
+            let r = |n| daily_return_lookback(&closes, n);
+            let rs_v42 = 0.25 * (r(14) + r(30) + r(63) + r(126));
+            let rs_legacy = 0.2 * r(7) + 0.3 * r(14) + 0.5 * r(30);
+            (rs_v42, rs_legacy)
+        };
+        let (expected_btc_rs, legacy_btc_rs) = expected_rs(100.0, 0.0025, 0.02);
+        let (expected_nvda_rs, legacy_nvda_rs) = expected_rs(80.0, 0.0030, 0.02);
+        assert!(
+            (expected_btc_rs - legacy_btc_rs).abs() > 1e-6,
+            "fixture phải phân biệt RS V4.2 với legacy"
+        );
+        assert!((expected_nvda_rs - legacy_nvda_rs).abs() > 1e-6);
+        let btc_alloc = summary
+            .rotation_plan
+            .allocations
+            .iter()
+            .find(|a| a.pair == "CBBTC-USDT")
+            .expect("CBBTC-USDT allocation");
+        let nvda_alloc = summary
+            .rotation_plan
+            .allocations
+            .iter()
+            .find(|a| a.pair == "NVDAX-USDT")
+            .expect("NVDAX-USDT allocation");
+        assert!(
+            (btc_alloc.relative_strength - expected_btc_rs).abs() < 1e-9,
+            "CBBTC-USDT RS={} phải khớp RS 4 khung V4.2={} (legacy={})",
+            btc_alloc.relative_strength,
+            expected_btc_rs,
+            legacy_btc_rs
+        );
+        assert!(
+            (nvda_alloc.relative_strength - expected_nvda_rs).abs() < 1e-9,
+            "NVDAX-USDT RS={} phải khớp RS 4 khung V4.2={}",
+            nvda_alloc.relative_strength,
+            expected_nvda_rs
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // ─────────────────── Spec §5.3: an toàn vận hành 24/7 — hàm THUẦN ───────────────────
 
     /// Ngưỡng gas mặc định đúng 0.02 SOL = 20,000,000 lamports; đúng bằng ngưỡng vẫn là đủ.
@@ -3482,7 +6191,8 @@ mod tests {
             let state = build_v4_test_state(&dir, &mock_url, &[("NETWORK", "arbitrum")]);
             let mut ctx = ExecutionContext::<HttpSolanaTransport>::default();
             let (outcome, alert) =
-                run_v4_worker_tick_with_exec::<HttpSolanaTransport>(&state, None, &mut ctx).unwrap();
+                run_v4_worker_tick_with_exec_for::<HttpSolanaTransport>(&state, None, &mut ctx, None)
+                    .unwrap();
             let conn = db::open_file(&state.db_path()).unwrap();
             let ps = db::load_pair_state(&conn, "arbitrum", "ETH-USDT").unwrap();
             let events = list_events(&conn);
@@ -4054,5 +6764,1629 @@ mod tests {
         );
         let alert = fails.alert.expect("thất bại sau 3 lần phải có alert");
         assert!(alert.contains("PROTECTIVE_EXIT CHƯA KHỚP") && alert.contains("200"), "{alert}");
+    }
+
+    // ═════════════════════ V4.2 Daily Rotation + Startup Reconciliation tests ═════════════════════
+
+    const TEST_REBALANCE_DAY: i64 = 19_732; // 2024-01-10 (Thứ 4 UTC): (19732 - 6) % 14 == 0
+    const TEST_HOUR_MS: i64 = 3_600_000;
+
+    fn test_day_noon_ms(day_index: i64) -> i64 {
+        day_index * DAY_MS + 12 * TEST_HOUR_MS
+    }
+
+    fn seed_daily_series(
+        conn: &Connection,
+        symbol: &str,
+        last_day: i64,
+        days: usize,
+        p0: f64,
+        drift: f64,
+        osc: f64,
+    ) {
+        let first = last_day - (days as i64 - 1);
+        let bars: Vec<db::CachedCandle> = (0..days)
+            .map(|i| {
+                let day = first + i as i64;
+                let px = p0 * (1.0 + drift).powf(i as f64)
+                    * (1.0 + osc * ((i as f64) * 0.9).sin());
+                db::CachedCandle {
+                    ts: day * DAY_MS,
+                    open: px,
+                    high: px * 1.002,
+                    low: px * 0.998,
+                    close: px,
+                    volume: 1_000.0,
+                }
+            })
+            .collect();
+        db::upsert_daily_candles_cache(conn, symbol, &bars, last_day * DAY_MS).unwrap();
+    }
+
+    fn append_daily_bar(conn: &Connection, symbol: &str, day: i64, close: f64) {
+        let bar = db::CachedCandle {
+            ts: day * DAY_MS,
+            open: close,
+            high: close * 1.002,
+            low: close * 0.998,
+            close,
+            volume: 1_000.0,
+        };
+        db::upsert_daily_candles_cache(conn, symbol, &[bar], day * DAY_MS).unwrap();
+    }
+
+    fn count_orders(conn: &Connection) -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM orders", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    fn orders_by_pair(conn: &Connection) -> Vec<(String, String, f64)> {
+        let mut stmt = conn
+            .prepare("SELECT pair, side, CAST(amount_in AS REAL) FROM orders ORDER BY created_ms, id")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect()
+    }
+
+    #[test]
+    fn rotation_schedule_weight_delta_and_cash_shield_contracts() {
+        assert!(rotation_is_schedule_day(TEST_REBALANCE_DAY, 14));
+        assert!(!rotation_is_schedule_day(TEST_REBALANCE_DAY + 1, 14));
+        assert_eq!(
+            scheduled_rotation_rebalance_day(TEST_REBALANCE_DAY, 14),
+            TEST_REBALANCE_DAY
+        );
+        assert_eq!(
+            scheduled_rotation_rebalance_day(TEST_REBALANCE_DAY + 8, 14),
+            TEST_REBALANCE_DAY
+        );
+        assert!(rotation_rebalance_candidate(TEST_REBALANCE_DAY, 14, None, None));
+        assert!(!rotation_rebalance_candidate(TEST_REBALANCE_DAY + 1, 14, None, None));
+        assert!(!rotation_rebalance_candidate(
+            TEST_REBALANCE_DAY,
+            14,
+            Some(TEST_REBALANCE_DAY),
+            None
+        ));
+        assert!(rotation_rebalance_candidate(
+            TEST_REBALANCE_DAY + 14,
+            14,
+            Some(TEST_REBALANCE_DAY),
+            None
+        ));
+        // Ngày lịch bị dời vì đóng cửa: chạy bù ngày mở kế tiếp qua pending.
+        assert!(rotation_rebalance_candidate(
+            TEST_REBALANCE_DAY + 1,
+            14,
+            None,
+            Some(TEST_REBALANCE_DAY)
+        ));
+        assert!(!rotation_rebalance_candidate(
+            TEST_REBALANCE_DAY + 1,
+            14,
+            Some(TEST_REBALANCE_DAY),
+            Some(TEST_REBALANCE_DAY)
+        ));
+
+        // min_weight_delta = 0.05: target=0 luôn thoát; |delta| <= 5% bỏ qua.
+        assert_eq!(
+            rotation_weight_action(0.0, 0.30, 0.05),
+            RotationWeightAction::Exit
+        );
+        assert_eq!(
+            rotation_weight_action(0.0, 0.0, 0.05),
+            RotationWeightAction::Skip
+        );
+        assert_eq!(
+            rotation_weight_action(0.35, 0.30, 0.05),
+            RotationWeightAction::Skip
+        );
+        assert_eq!(
+            rotation_weight_action(0.30, 0.35, 0.05),
+            RotationWeightAction::Skip
+        );
+        match rotation_weight_action(0.36, 0.30, 0.05) {
+            RotationWeightAction::Buy(d) => assert!((d - 0.06).abs() < 1e-9),
+            other => panic!("expected Buy(0.06), got {other:?}"),
+        }
+        match rotation_weight_action(0.24, 0.30, 0.05) {
+            RotationWeightAction::Sell(d) => assert!((d - 0.06).abs() < 1e-9),
+            other => panic!("expected Sell(0.06), got {other:?}"),
+        }
+        match rotation_weight_action(0.24, 0.30, 0.0500001) {
+            RotationWeightAction::Sell(d) => assert!((d - 0.06).abs() < 1e-9),
+            other => panic!("expected Sell(0.06), got {other:?}"),
+        }
+
+        // Cash Shield: close <= ema50 hoặc stale ⇒ thoát.
+        assert!(rotation_cash_shield_broken(99.0, 100.0, false));
+        assert!(rotation_cash_shield_broken(100.0, 100.0, false));
+        assert!(rotation_cash_shield_broken(101.0, 100.0, true));
+        assert!(!rotation_cash_shield_broken(101.0, 100.0, false));
+        assert!(rotation_cash_shield_broken(0.0, 0.0, false));
+        // V4.2 đủ điều kiện giống backtest: vol20 <= 0 / không hữu hạn cũng là gãy Cash Shield.
+        assert!(rotation_cash_shield_broken_with_vol(101.0, 100.0, 0.0, false));
+        assert!(rotation_cash_shield_broken_with_vol(101.0, 100.0, f64::NAN, false));
+        assert!(rotation_cash_shield_broken_with_vol(101.0, 100.0, -0.1, false));
+        assert!(!rotation_cash_shield_broken_with_vol(101.0, 100.0, 0.20, false));
+    }
+
+    #[test]
+    fn rotation_tech_market_open_defers_weekends_and_closed_holidays() {
+        let bar = |day: i64, close: f64| CandleBar {
+            ts_ms: day * DAY_MS,
+            open: close,
+            high: close,
+            low: close,
+            close,
+            volume: 1.0,
+        };
+        // Crypto-only: không bao giờ bị chặn bởi lịch chứng khoán Mỹ (kể cả cuối tuần).
+        let crypto_only = align_daily_series(&[RotationSeries {
+            symbol: "BTC-USDT".to_string(),
+            candles: vec![bar(TEST_REBALANCE_DAY - 1, 100.0)],
+        }]);
+        assert!(rotation_tech_market_open_for_day(
+            &crypto_only,
+            TEST_REBALANCE_DAY + 3,
+            test_day_noon_ms(TEST_REBALANCE_DAY + 3)
+        ));
+
+        // Có Tech, matrix chưa có nến của hôm nay ⇒ dùng lịch Mon-Fri.
+        let tech_matrix = align_daily_series(&[RotationSeries {
+            symbol: "NVDA".to_string(),
+            candles: vec![bar(TEST_REBALANCE_DAY - 1, 100.0)],
+        }]);
+        assert!(rotation_tech_market_open_for_day(
+            &tech_matrix,
+            TEST_REBALANCE_DAY,
+            test_day_noon_ms(TEST_REBALANCE_DAY)
+        ));
+        let saturday = TEST_REBALANCE_DAY + 3; // Thứ 7
+        assert!(!rotation_tech_market_open_for_day(
+            &tech_matrix,
+            saturday,
+            test_day_noon_ms(saturday)
+        ));
+
+        // Matrix có ngày hôm nay nhưng không có nến Tech (ngày lễ) ⇒ đóng cửa.
+        let holiday_matrix = align_daily_series(&[
+            RotationSeries {
+                symbol: "BTC-USDT".to_string(),
+                candles: vec![
+                    bar(TEST_REBALANCE_DAY - 1, 100.0),
+                    bar(TEST_REBALANCE_DAY, 101.0),
+                ],
+            },
+            RotationSeries {
+                symbol: "NVDA".to_string(),
+                candles: vec![bar(TEST_REBALANCE_DAY - 1, 100.0)],
+            },
+        ]);
+        assert!(!rotation_tech_market_open_for_day(
+            &holiday_matrix,
+            TEST_REBALANCE_DAY,
+            test_day_noon_ms(TEST_REBALANCE_DAY)
+        ));
+
+        // Ngày lễ Mỹ trong tuần (2024-07-04, Thứ 5) khi matrix chưa có nến hôm nay ⇒ fallback lịch
+        // NYSE phải trả đóng cửa (không chỉ Mon-Fri).
+        let us_holiday = 19_908_i64; // 2024-07-04 UTC
+        assert!(!rotation_tech_market_open_for_day(
+            &tech_matrix,
+            us_holiday,
+            test_day_noon_ms(us_holiday)
+        ));
+        // Ngày thường kế tiếp (2024-07-05, Thứ 6) vẫn mở.
+        assert!(rotation_tech_market_open_for_day(
+            &tech_matrix,
+            us_holiday + 1,
+            test_day_noon_ms(us_holiday + 1)
+        ));
+    }
+
+    #[test]
+    fn rotation_worker_defers_on_us_holiday_and_runs_next_open_day() {
+        let holiday = 19_908_i64; // 2024-07-04 (Thứ 5, Independence Day)
+        let dir = std::env::temp_dir().join(format!(
+            "ath-v4-rot-holiday-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        let state = build_v4_test_state(
+            &dir,
+            "http://127.0.0.1:9",
+            &[
+                ("NETWORK", "solana"),
+                ("V4_REBALANCE_DAYS", "1"),
+                ("V4_ROTATION_SYMBOLS", "BTC-USDT,NVDA"),
+            ],
+        );
+        let conn = db::open_file(&state.db_path()).unwrap();
+        db::migrate(&conn).unwrap();
+        seed_daily_series(&conn, "BTC-USDT", holiday - 1, 200, 100.0, 0.011, 0.010);
+        seed_daily_series(&conn, "NVDA", holiday - 1, 200, 80.0, 0.010, 0.015);
+        let mut ctx = ExecutionContext::<HttpSolanaTransport>::default();
+
+        let (out1, _) = run_v4_rotation_tick_at::<HttpSolanaTransport>(
+            &state,
+            None,
+            &mut ctx,
+            test_day_noon_ms(holiday),
+        )
+        .unwrap();
+        let action1 = match out1 {
+            V4TickOutcome::Evaluated { action, filled, .. } => {
+                assert!(!filled);
+                action
+            }
+            other => panic!("unexpected {other:?}"),
+        };
+        assert_eq!(count_orders(&conn), 0, "ngày lễ Mỹ đóng cửa ⇒ không rebalance");
+        assert_eq!(action1, "ROTATION_HOLD");
+        assert_eq!(
+            read_runtime_json::<i64>(&conn, PENDING_REBALANCE_DAY_INDEX_KEY),
+            Some(holiday)
+        );
+        assert_eq!(
+            read_runtime_json::<i64>(&conn, LAST_REBALANCE_DAY_INDEX_KEY),
+            None
+        );
+
+        // Ngày mở kế tiếp (Thứ 6): chạy bù rebalance.
+        let btc_last = db::load_daily_candles_cache(&conn, "BTC-USDT", 1)
+            .unwrap()
+            .last()
+            .unwrap()
+            .close;
+        append_daily_bar(&conn, "BTC-USDT", holiday, btc_last * 1.01);
+        let friday = holiday + 1;
+        let (out2, _) = run_v4_rotation_tick_at::<HttpSolanaTransport>(
+            &state,
+            None,
+            &mut ctx,
+            test_day_noon_ms(friday),
+        )
+        .unwrap();
+        assert!(matches!(out2, V4TickOutcome::Evaluated { filled: true, .. }));
+        assert_eq!(count_orders(&conn), 2, "ngày mở kế tiếp phải chạy bù rebalance");
+        assert_eq!(
+            read_runtime_json::<i64>(&conn, LAST_REBALANCE_DAY_INDEX_KEY),
+            Some(friday)
+        );
+        assert_eq!(
+            read_runtime_json::<i64>(&conn, PENDING_REBALANCE_DAY_INDEX_KEY),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotation_cash_shield_exits_position_when_vol20_is_zero_like_backtest() {
+        let dir = std::env::temp_dir().join(format!(
+            "ath-v4-rot-vol0-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        let state = build_v4_test_state(
+            &dir,
+            "http://127.0.0.1:9",
+            &[("NETWORK", "solana"), ("V4_ROTATION_SYMBOLS", "BTC-USDT")],
+        );
+        let conn = db::open_file(&state.db_path()).unwrap();
+        db::migrate(&conn).unwrap();
+        let last_day = TEST_REBALANCE_DAY;
+        // 150 ngày tăng nhẹ rồi 50 ngày đi ngang ⇒ close > EMA50 nhưng vol20 = 0.
+        let first = last_day - 199;
+        let bars: Vec<db::CachedCandle> = (0..200i64)
+            .map(|i| {
+                let px = if i < 150 {
+                    100.0 * 1.005_f64.powf(i as f64)
+                } else {
+                    100.0 * 1.005_f64.powf(149.0)
+                };
+                db::CachedCandle {
+                    ts: (first + i) * DAY_MS,
+                    open: px,
+                    high: px * 1.001,
+                    low: px * 0.999,
+                    close: px,
+                    volume: 1_000.0,
+                }
+            })
+            .collect();
+        let last_close = bars.last().unwrap().close;
+        db::upsert_daily_candles_cache(&conn, "BTC-USDT", &bars, last_day * DAY_MS).unwrap();
+        db::save_pair_state(
+            &conn,
+            "solana",
+            "CBBTC-USDT",
+            &open_position_state(1.0, last_close),
+            last_day * DAY_MS,
+        )
+        .unwrap();
+        let now_ms = test_day_noon_ms(TEST_REBALANCE_DAY + 1);
+        let mut ctx = ExecutionContext::<HttpSolanaTransport>::default();
+        let (outcome, _) =
+            run_v4_rotation_tick_at::<HttpSolanaTransport>(&state, None, &mut ctx, now_ms).unwrap();
+        assert!(
+            matches!(outcome, V4TickOutcome::Evaluated { filled: true, .. }),
+            "vol20=0 phải kích hoạt Cash Shield như backtest: {outcome:?}"
+        );
+        let ps: V4PairWorkerState = db::load_pair_state(&conn, "solana", "CBBTC-USDT").unwrap();
+        assert!(ps.position.is_none(), "vị thế vol20=0 phải bị thoát");
+        assert!(
+            list_events(&conn)
+                .iter()
+                .any(|(e, p)| e == "V4_EXIT" && p["reason"] == "CASH_SHIELD_EXIT"),
+            "phải có event V4_EXIT CASH_SHIELD_EXIT"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotation_worker_rebalances_v4_2_schedule_caps_idempotency_and_cash_shield() {
+        let dir = std::env::temp_dir().join(format!(
+            "ath-v4-rot-worker-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        let now1 = test_day_noon_ms(TEST_REBALANCE_DAY);
+        let state = build_v4_test_state(
+            &dir,
+            "http://127.0.0.1:9",
+            &[
+                ("NETWORK", "solana"),
+                ("V4_ROTATION_SYMBOLS", "BTC-USDT,SOL-USDT,NVDA"),
+            ],
+        );
+        let conn = db::open_file(&state.db_path()).unwrap();
+        db::migrate(&conn).unwrap();
+
+        // 200 nến 1D kết thúc ngày hôm qua (19731): BTC mạnh nhất, SOL thứ 2, NVDA Tech.
+        seed_daily_series(&conn, "BTC-USDT", TEST_REBALANCE_DAY - 1, 200, 100.0, 0.012, 0.010);
+        seed_daily_series(&conn, "SOL-USDT", TEST_REBALANCE_DAY - 1, 200, 50.0, 0.008, 0.010);
+        seed_daily_series(&conn, "NVDA", TEST_REBALANCE_DAY - 1, 200, 80.0, 0.010, 0.015);
+
+        let mut ctx = ExecutionContext::<HttpSolanaTransport>::default();
+        let (outcome, _) =
+            run_v4_rotation_tick_at::<HttpSolanaTransport>(&state, None, &mut ctx, now1).unwrap();
+        assert!(
+            matches!(outcome, V4TickOutcome::Evaluated { filled: true, .. }),
+            "rebalance V4.2 phải mở được vị thế PAPER: {outcome:?}"
+        );
+
+        // Đúng lịch: lưu last_rebalance_day_index.
+        let last_day: i64 =
+            read_runtime_json(&conn, LAST_REBALANCE_DAY_INDEX_KEY).expect("last_rebalance");
+        assert_eq!(last_day, TEST_REBALANCE_DAY);
+        // Phase 3.2: backup DB trước rebalance vào <DATA_DIR>/backups/argx-YYYYMMDD.db.
+        let backup_path = state
+            .data_dir()
+            .join(db::BACKUP_DIR_NAME)
+            .join(format!("argx-{}.db", db::utc_date_compact(now1)));
+        assert!(
+            backup_path.is_file(),
+            "rebalance phải tạo backup DB: {}",
+            backup_path.display()
+        );
+        assert!(db::open_file(&backup_path).is_ok(), "backup DB phải mở được");
+
+        // Sector cap Crypto=1: BTC thắng SOL ⇒ chỉ CBBTC-USDT được mua, SOL-USDT không có lệnh.
+        let orders = orders_by_pair(&conn);
+        assert_eq!(orders.len(), 2, "chỉ 2 lệnh mua (1 crypto + 1 tech): {orders:?}");
+        assert!(orders.iter().all(|(_, side, _)| side == "BUY"));
+        assert!(orders.iter().any(|(pair, _, _)| pair == "CBBTC-USDT"));
+        assert!(orders.iter().any(|(pair, _, _)| pair == "NVDAX-USDT"));
+        assert!(!orders.iter().any(|(pair, _, _)| pair == "SOL-USDT"));
+        for (pair, _, notional) in &orders {
+            // V4.2 plan: max_pair_weight 0.40, total_scale 0.95 ⇒ mỗi chân 0.38 * $1,000 = $380.
+            assert!(
+                *notional > 300.0 && *notional <= 380.01,
+                "notional {pair}={notional} phải theo plan V4.2 (≤ 40% × 95%)"
+            );
+        }
+        let btc_ps: V4PairWorkerState =
+            db::load_pair_state(&conn, "solana", "CBBTC-USDT").unwrap();
+        let nvda_ps: V4PairWorkerState =
+            db::load_pair_state(&conn, "solana", "NVDAX-USDT").unwrap();
+        let sol_ps: V4PairWorkerState = db::load_pair_state(&conn, "solana", "SOL-USDT").unwrap();
+        assert!(btc_ps.position.is_some() && btc_ps.base_qty > 0.0);
+        assert!(nvda_ps.position.is_some() && nvda_ps.base_qty > 0.0);
+        assert!(sol_ps.position.is_none(), "SOL bị sector cap crypto=1 loại");
+
+        // Idempotency: chạy lại cùng ngày UTC ⇒ không rebalance lần 2, không thêm lệnh.
+        let (outcome2, _) =
+            run_v4_rotation_tick_at::<HttpSolanaTransport>(&state, None, &mut ctx, now1).unwrap();
+        assert!(matches!(outcome2, V4TickOutcome::Evaluated { filled: false, .. }));
+        assert_eq!(count_orders(&conn), 2, "rebalance không được chạy trùng trong cùng ngày");
+        let (action2, _) = match outcome2 {
+            V4TickOutcome::Evaluated { action, .. } => (action, ()),
+            other => panic!("unexpected {other:?}"),
+        };
+        assert_eq!(action2, "ROTATION_HOLD");
+
+        // Daily Cash Shield ngày kế tiếp: BTC sập dưới EMA50 ⇒ PROTECTIVE_EXIT CBBTC-USDT.
+        let now2 = test_day_noon_ms(TEST_REBALANCE_DAY + 1);
+        let crash_close = {
+            let rows = db::load_daily_candles_cache(&conn, "BTC-USDT", 1).unwrap();
+            rows.last().unwrap().close * 0.5
+        };
+        append_daily_bar(&conn, "BTC-USDT", TEST_REBALANCE_DAY, crash_close);
+        let nvda_last = db::load_daily_candles_cache(&conn, "NVDA", 1).unwrap().last().unwrap().close;
+        append_daily_bar(&conn, "NVDA", TEST_REBALANCE_DAY, nvda_last * 1.01);
+        let sol_last = db::load_daily_candles_cache(&conn, "SOL-USDT", 1).unwrap().last().unwrap().close;
+        append_daily_bar(&conn, "SOL-USDT", TEST_REBALANCE_DAY, sol_last * 1.005);
+
+        let (outcome3, _) =
+            run_v4_rotation_tick_at::<HttpSolanaTransport>(&state, None, &mut ctx, now2).unwrap();
+        assert!(
+            matches!(outcome3, V4TickOutcome::Evaluated { filled: true, .. }),
+            "Cash Shield phải thoát được vị thế: {outcome3:?}"
+        );
+        let btc_after: V4PairWorkerState =
+            db::load_pair_state(&conn, "solana", "CBBTC-USDT").unwrap();
+        assert!(btc_after.position.is_none(), "BTC gãy EMA50 ⇒ thoát về USDT");
+        assert_eq!(btc_after.base_qty, 0.0);
+        let nvda_after: V4PairWorkerState =
+            db::load_pair_state(&conn, "solana", "NVDAX-USDT").unwrap();
+        assert!(nvda_after.position.is_some(), "NVDA còn trên EMA50 ⇒ giữ");
+        let orders3 = orders_by_pair(&conn);
+        assert!(
+            orders3.iter().any(|(pair, side, _)| pair == "CBBTC-USDT" && side == "SELL"),
+            "phải có lệnh SELL Cash Shield: {orders3:?}"
+        );
+        let events = list_events(&conn);
+        assert!(events.iter().any(|(e, p)| e == "V4_EXIT"
+            && p["pair"] == "CBBTC-USDT"
+            && p["reason"] == "CASH_SHIELD_EXIT"));
+        let last_after: i64 = read_runtime_json(&conn, LAST_REBALANCE_DAY_INDEX_KEY).unwrap();
+        assert_eq!(last_after, TEST_REBALANCE_DAY, "ngày thường không đổi last_rebalance");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotation_worker_defers_when_tech_market_closed_and_runs_next_open_day() {
+        // 19750 là Chủ nhật (2024-01-28) và (19750 - 6) % 4 == 0; 19751 là Thứ 2 (không phải lễ).
+        let sunday: i64 = 19_750;
+        let dir = std::env::temp_dir().join(format!(
+            "ath-v4-rot-defer-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        let state = build_v4_test_state(
+            &dir,
+            "http://127.0.0.1:9",
+            &[
+                ("NETWORK", "solana"),
+                ("V4_REBALANCE_DAYS", "4"),
+                ("V4_ROTATION_SYMBOLS", "BTC-USDT,NVDA"),
+            ],
+        );
+        let conn = db::open_file(&state.db_path()).unwrap();
+        db::migrate(&conn).unwrap();
+        seed_daily_series(&conn, "BTC-USDT", sunday - 1, 200, 100.0, 0.011, 0.010);
+        seed_daily_series(&conn, "NVDA", sunday - 1, 200, 80.0, 0.010, 0.015);
+
+        let mut ctx = ExecutionContext::<HttpSolanaTransport>::default();
+        let (out1, _) = run_v4_rotation_tick_at::<HttpSolanaTransport>(
+            &state,
+            None,
+            &mut ctx,
+            test_day_noon_ms(sunday),
+        )
+        .unwrap();
+        let action1 = match out1 {
+            V4TickOutcome::Evaluated { action, filled, .. } => {
+                assert!(!filled);
+                action
+            }
+            other => panic!("unexpected {other:?}"),
+        };
+        assert_eq!(count_orders(&conn), 0, "cuối tuần rổ Tech đóng cửa ⇒ không rebalance");
+        assert_eq!(action1, "ROTATION_HOLD");
+        let pending: Option<i64> = read_runtime_json(&conn, PENDING_REBALANCE_DAY_INDEX_KEY);
+        assert_eq!(pending, Some(sunday), "phải nhớ ngày lịch bị dời");
+        let last: Option<i64> = read_runtime_json(&conn, LAST_REBALANCE_DAY_INDEX_KEY);
+        assert_eq!(last, None);
+
+        // Thứ 2 (ngày mở kế tiếp): dữ liệu có thêm nến Chủ nhật, chạy bù rebalance.
+        let btc_last = db::load_daily_candles_cache(&conn, "BTC-USDT", 1).unwrap().last().unwrap().close;
+        append_daily_bar(&conn, "BTC-USDT", sunday, btc_last * 1.01);
+        let nvda_last = db::load_daily_candles_cache(&conn, "NVDA", 1).unwrap().last().unwrap().close;
+        append_daily_bar(&conn, "NVDA", sunday, nvda_last * 1.01);
+        let monday = sunday + 1;
+        let (out2, _) = run_v4_rotation_tick_at::<HttpSolanaTransport>(
+            &state,
+            None,
+            &mut ctx,
+            test_day_noon_ms(monday),
+        )
+        .unwrap();
+        assert!(matches!(out2, V4TickOutcome::Evaluated { filled: true, .. }));
+        assert_eq!(count_orders(&conn), 2, "ngày mở kế tiếp phải chạy bù rebalance");
+        let last2: i64 = read_runtime_json(&conn, LAST_REBALANCE_DAY_INDEX_KEY).unwrap();
+        assert_eq!(last2, monday);
+        let pending2: Option<i64> = read_runtime_json(&conn, PENDING_REBALANCE_DAY_INDEX_KEY);
+        assert_eq!(pending2, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotation_worker_records_exec_pair_unavailable_for_tech_on_arbitrum() {
+        let dir = std::env::temp_dir().join(format!(
+            "ath-v4-rot-unavail-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        let state = build_v4_test_state(
+            &dir,
+            "http://127.0.0.1:9",
+            &[
+                ("NETWORK", "arbitrum"),
+                ("V4_ROTATION_SYMBOLS", "BTC-USDT,NVDA"),
+            ],
+        );
+        let conn = db::open_file(&state.db_path()).unwrap();
+        db::migrate(&conn).unwrap();
+        seed_daily_series(&conn, "BTC-USDT", TEST_REBALANCE_DAY - 1, 200, 100.0, 0.012, 0.010);
+        seed_daily_series(&conn, "NVDA", TEST_REBALANCE_DAY - 1, 200, 80.0, 0.012, 0.015);
+        let now1 = test_day_noon_ms(TEST_REBALANCE_DAY);
+        let mut ctx = ExecutionContext::<HttpSolanaTransport>::default();
+        let (outcome, _) =
+            run_v4_rotation_tick_at::<HttpSolanaTransport>(&state, None, &mut ctx, now1).unwrap();
+        assert!(
+            matches!(outcome, V4TickOutcome::Evaluated { .. }),
+            "không crash khi Tech thiếu exec pair: {outcome:?}"
+        );
+        // BTC arbitrum có cặp thật ⇒ mua PAPER; NVDA không có cặp ⇒ bỏ qua + event.
+        let orders = orders_by_pair(&conn);
+        assert_eq!(orders.len(), 1, "chỉ mua BTC, không đặt nhầm mã Tech: {orders:?}");
+        assert_eq!(orders[0].0, "BTC-USDT");
+        let events = list_events(&conn);
+        let unavailable: Vec<&Value> = events
+            .iter()
+            .filter(|(e, _)| e == "EXEC_PAIR_UNAVAILABLE_ON_NETWORK")
+            .map(|(_, p)| p)
+            .collect();
+        assert_eq!(unavailable.len(), 1, "phải ghi rõ EXEC_PAIR_UNAVAILABLE_ON_NETWORK: {events:?}");
+        assert_eq!(unavailable[0]["signalSymbol"], "NVDA");
+        assert_eq!(unavailable[0]["network"], "arbitrum");
+        assert_eq!(unavailable[0]["sector"], "tech");
+        assert_eq!(unavailable[0]["code"], "EXEC_PAIR_UNAVAILABLE_ON_NETWORK");
+        assert!(unavailable[0]["targetWeight"].as_f64().unwrap() > 0.05);
+        assert!(events.iter().any(|(e, p)| e == "V4_BUY_REJECTED"
+            && p["code"] == "EXEC_PAIR_UNAVAILABLE_ON_NETWORK"));
+        let rows = db::list_pair_states(&conn).unwrap();
+        assert!(!rows.iter().any(|r| r.pair == "NVDAX-USDT" || r.pair == "NVDA"));
+        assert!(rows.iter().any(|r| r.pair == "BTC-USDT"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotation_worker_passes_realized_portfolio_vol_from_equity_history() {
+        let dir = std::env::temp_dir().join(format!(
+            "ath-v4-rot-vol-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        let state = build_v4_test_state(
+            &dir,
+            "http://127.0.0.1:9",
+            &[
+                ("NETWORK", "solana"),
+                ("V4_ROTATION_SYMBOLS", "BTC-USDT,NVDA"),
+            ],
+        );
+        let conn = db::open_file(&state.db_path()).unwrap();
+        db::migrate(&conn).unwrap();
+        seed_daily_series(&conn, "BTC-USDT", TEST_REBALANCE_DAY - 1, 200, 100.0, 0.012, 0.010);
+        seed_daily_series(&conn, "NVDA", TEST_REBALANCE_DAY - 1, 200, 80.0, 0.012, 0.015);
+        let now1 = test_day_noon_ms(TEST_REBALANCE_DAY);
+        // Equity history dao động mạnh ⇒ realized_port_vol_20d cao ⇒ vol_scale = 0.30.
+        let mut history = Vec::new();
+        for i in 0..25i64 {
+            history.push(PortfolioEquityDay {
+                day: TEST_REBALANCE_DAY - 25 + i,
+                equity: if i % 2 == 0 { 1_000.0 } else { 1_300.0 },
+            });
+        }
+        write_runtime_json(&conn, PORTFOLIO_EQUITY_HISTORY_KEY, &history, now1);
+        let mut ctx = ExecutionContext::<HttpSolanaTransport>::default();
+        run_v4_rotation_tick_at::<HttpSolanaTransport>(&state, None, &mut ctx, now1).unwrap();
+        let orders = orders_by_pair(&conn);
+        assert_eq!(orders.len(), 2, "{orders:?}");
+        for (pair, _, notional) in &orders {
+            // 0.40 × vol_scale(0.30) × $1,000 = $120 (thay vì $380 khi không có vol history).
+            assert!(
+                *notional <= 125.0 && *notional >= 50.0,
+                "vol-targeting từ equity history phải hạ notional {pair} xuống ~$120, got {notional}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotation_worker_respects_kill_switch_and_recovery_gate() {
+        let dir = std::env::temp_dir().join(format!(
+            "ath-v4-rot-gates-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        let state = build_v4_test_state(
+            &dir,
+            "http://127.0.0.1:9",
+            &[
+                ("NETWORK", "arbitrum"),
+                ("V4_ROTATION_SYMBOLS", "BTC-USDT"),
+            ],
+        );
+        let conn = db::open_file(&state.db_path()).unwrap();
+        db::migrate(&conn).unwrap();
+        seed_daily_series(&conn, "BTC-USDT", TEST_REBALANCE_DAY - 1, 200, 100.0, 0.012, 0.01);
+        let now1 = test_day_noon_ms(TEST_REBALANCE_DAY);
+
+        // Kill switch (file HALT) ⇒ Halted, không đặt lệnh.
+        std::fs::write(state.halt_file(), b"halt").unwrap();
+        let mut ctx = ExecutionContext::<HttpSolanaTransport>::default();
+        let (out_halt, _) =
+            run_v4_rotation_tick_at::<HttpSolanaTransport>(&state, None, &mut ctx, now1).unwrap();
+        assert_eq!(out_halt, V4TickOutcome::Halted);
+        assert_eq!(count_orders(&conn), 0);
+        let _ = std::fs::remove_file(state.halt_file());
+
+        // RecoveryGate: order UNKNOWN chưa đối soát ⇒ chặn BUY (không thêm order mới).
+        db::insert_order(
+            &conn,
+            &db::OrderRow {
+                id: "rot-unknown-1".to_string(),
+                client_order_id: "rot-cid-unknown-1".to_string(),
+                network: "arbitrum".to_string(),
+                pair: "ETH-USDT".to_string(),
+                side: "BUY".to_string(),
+                status: "UNKNOWN".to_string(),
+                amount_in: "100000000".to_string(),
+                min_amount_out: "1".to_string(),
+                amount_out: None,
+                tx_hash: Some(format!("0x{}", "22".repeat(32))),
+                fee_tier: Some(500),
+                nonce: Some(1),
+                last_valid_block_height: None,
+                error_code: None,
+                error_message: None,
+                created_ms: 1_000,
+                updated_ms: 1_000,
+            },
+        )
+        .unwrap();
+        let orders_before = count_orders(&conn);
+        let (out_rec, _) =
+            run_v4_rotation_tick_at::<HttpSolanaTransport>(&state, None, &mut ctx, now1).unwrap();
+        assert!(matches!(out_rec, V4TickOutcome::Evaluated { filled: false, .. }));
+        assert_eq!(count_orders(&conn), orders_before, "RecoveryGate không được gửi BUY mới");
+        let events = list_events(&conn);
+        assert!(events.iter().any(|(e, p)| e == "V4_BUY_REJECTED"
+            && p["code"] == CODE_RECOVERY_BLOCKED));
+        // Kỳ rebalance bị từ chối một phần ⇒ KHÔNG ghi last_rebalance_day_index (còn retry).
+        assert_eq!(
+            read_runtime_json::<i64>(&conn, LAST_REBALANCE_DAY_INDEX_KEY),
+            None,
+            "RECOVERY_BLOCKED không được đánh dấu rebalance hoàn tất"
+        );
+
+        // RecoveryGate hết chặn trong cùng ngày UTC ⇒ tick kế tiếp retry và hoàn tất rebalance.
+        conn.execute("DELETE FROM orders WHERE id = 'rot-unknown-1'", [])
+            .unwrap();
+        let (out_retry, _) =
+            run_v4_rotation_tick_at::<HttpSolanaTransport>(&state, None, &mut ctx, now1 + 60_000)
+                .unwrap();
+        assert!(
+            matches!(out_retry, V4TickOutcome::Evaluated { filled: true, .. }),
+            "phải retry được chân lệnh lỗi trong cùng ngày: {out_retry:?}"
+        );
+        assert_eq!(count_orders(&conn), 1, "retry phải đặt được lệnh BUY");
+        assert_eq!(
+            read_runtime_json::<i64>(&conn, LAST_REBALANCE_DAY_INDEX_KEY),
+            Some(TEST_REBALANCE_DAY),
+            "hoàn tất sau retry mới lưu last_rebalance"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct TestBalanceReader {
+        balances: BTreeMap<String, f64>,
+        fail: std::collections::BTreeSet<String>,
+    }
+
+    impl TestBalanceReader {
+        fn new(entries: &[(&str, f64)]) -> Self {
+            let mut balances = BTreeMap::new();
+            for (k, v) in entries {
+                balances.insert((*k).to_string(), *v);
+            }
+            Self {
+                balances,
+                fail: std::collections::BTreeSet::new(),
+            }
+        }
+    }
+
+    impl ChainBalanceReader for TestBalanceReader {
+        fn token_balance_units(&self, token_key: &str) -> Result<f64, String> {
+            if self.fail.contains(token_key) {
+                return Err("MOCK_RPC_ERROR".to_string());
+            }
+            self.balances
+                .get(token_key)
+                .copied()
+                .ok_or_else(|| format!("MOCK_NO_TOKEN: {token_key}"))
+        }
+    }
+
+    fn open_position_state(qty: f64, entry_price: f64) -> V4PairWorkerState {
+        V4PairWorkerState {
+            equity_usd: 1_000.0,
+            initial_equity_usd: 1_000.0,
+            peak_equity_usd: 1_000.0,
+            base_qty: qty,
+            position: Some(V4PositionState {
+                entry_price,
+                peak_price: entry_price,
+                hard_sl_bps: 0.0,
+                hard_sl_price: 0.0,
+                chandelier_stop_price: None,
+                tp_price: None,
+                notional_usd: qty * entry_price,
+                is_range_mr: false,
+                entry_regime: engine::v4_regime::V4Regime::TrendUp,
+                hold_bars: 0,
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn startup_reconciliation_syncs_onchain_drift_over_2pct_and_never_resends_orders() {
+        let dir = std::env::temp_dir().join(format!(
+            "ath-v4-reconcile-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        let state = build_v4_test_state(&dir, "http://127.0.0.1:9", &[("NETWORK", "solana")]);
+        let conn = db::open_file(&state.db_path()).unwrap();
+        db::migrate(&conn).unwrap();
+
+        db::save_pair_state(
+            &conn,
+            "solana",
+            "NVDAX-USDT",
+            &open_position_state(1.0, 100.0),
+            1_000,
+        )
+        .unwrap();
+        db::save_pair_state(
+            &conn,
+            "solana",
+            "CBBTC-USDT",
+            &open_position_state(2.0, 50.0),
+            1_000,
+        )
+        .unwrap();
+        let pairs = vec!["NVDAX-USDT".to_string(), "CBBTC-USDT".to_string()];
+        let reader = TestBalanceReader::new(&[
+            ("NVDAX", 1.5), // lệch 33.3% > 2%
+            ("CBBTC", 2.0), // khớp 0%
+            ("USDT", 400.0),
+            ("USDC", 600.0),
+        ]);
+        let report = run_startup_reconciliation_with_reader(
+            &conn,
+            Network::Solana,
+            &pairs,
+            &reader,
+            &BTreeMap::new(),
+            None,
+            5_000,
+        )
+        .unwrap();
+        assert_eq!(report.checked_pairs, 2);
+        assert_eq!(report.synced_pairs, 1);
+        assert_eq!(report.events_recorded, 1);
+        assert!(report.stable_checked, "phải đọc cả USDT/USDC trên chain");
+        assert!(!report.stable_drift_recorded);
+        let stable_read: f64 = read_runtime_json(&conn, RECONCILE_STABLE_USD_KEY).unwrap();
+        assert!((stable_read - 1_000.0).abs() < 1e-9);
+
+        let nvda: V4PairWorkerState =
+            db::load_pair_state(&conn, "solana", "NVDAX-USDT").unwrap();
+        assert_eq!(nvda.base_qty, 1.5, "pair_state phải đồng bộ theo on-chain");
+        assert!(nvda.position.is_some());
+        assert_eq!(nvda.last_action, "RECONCILED_ONCHAIN");
+        assert!((nvda.position.unwrap().notional_usd - 150.0).abs() < 1e-9);
+        let btc: V4PairWorkerState = db::load_pair_state(&conn, "solana", "CBBTC-USDT").unwrap();
+        assert_eq!(btc.base_qty, 2.0, "drift 0% không đổi state");
+        assert_ne!(btc.last_action, "RECONCILED_ONCHAIN");
+
+        let events = list_events(&conn);
+        let drift_events: Vec<&Value> = events
+            .iter()
+            .filter(|(e, _)| e == RECONCILE_DRIFT_DETECTED)
+            .map(|(_, p)| p)
+            .collect();
+        assert_eq!(drift_events.len(), 1);
+        assert_eq!(drift_events[0]["pair"], "NVDAX-USDT");
+        assert_eq!(drift_events[0]["asset"], "NVDAX");
+        assert_eq!(drift_events[0]["recordedQty"], 1.0);
+        assert_eq!(drift_events[0]["onChainQty"], 1.5);
+        assert!(drift_events[0]["driftPct"].as_f64().unwrap() > 2.0);
+        assert_eq!(count_orders(&conn), 0, "reconciliation không được gửi lại lệnh cũ");
+
+        // Drift <= 2% (1%) ⇒ không đồng bộ, không thêm event.
+        let near = TestBalanceReader::new(&[("NVDAX", 1.515), ("CBBTC", 2.0)]);
+        let report_near = run_startup_reconciliation_with_reader(
+            &conn,
+            Network::Solana,
+            &pairs,
+            &near,
+            &BTreeMap::new(),
+            None,
+            6_000,
+        )
+        .unwrap();
+        assert_eq!(report_near.synced_pairs, 0);
+        let nvda_near: V4PairWorkerState =
+            db::load_pair_state(&conn, "solana", "NVDAX-USDT").unwrap();
+        assert_eq!(nvda_near.base_qty, 1.5);
+        assert_eq!(
+            list_events(&conn)
+                .iter()
+                .filter(|(e, _)| e == RECONCILE_DRIFT_DETECTED)
+                .count(),
+            1
+        );
+
+        // On-chain về 0 (người dùng bán tay) ⇒ đóng vị thế trong pair_states + event.
+        let zero = TestBalanceReader::new(&[("NVDAX", 0.0), ("CBBTC", 2.0)]);
+        run_startup_reconciliation_with_reader(
+            &conn,
+            Network::Solana,
+            &pairs,
+            &zero,
+            &BTreeMap::new(),
+            None,
+            7_000,
+        )
+        .unwrap();
+        let nvda_zero: V4PairWorkerState =
+            db::load_pair_state(&conn, "solana", "NVDAX-USDT").unwrap();
+        assert!(nvda_zero.position.is_none());
+        assert_eq!(nvda_zero.base_qty, 0.0);
+        assert_eq!(
+            list_events(&conn)
+                .iter()
+                .filter(|(e, _)| e == RECONCILE_DRIFT_DETECTED)
+                .count(),
+            2
+        );
+
+        // Phantom on-chain (có token nhưng DB chưa có vị thế) + stablecoin drift event.
+        let phantom = TestBalanceReader::new(&[
+            ("NVDAX", 0.0),
+            ("CBBTC", 2.0),
+            ("WSOL", 3.0),
+            ("USDT", 500.0),
+            ("USDC", 500.0),
+        ]);
+        let mut ref_prices = BTreeMap::new();
+        ref_prices.insert("SOL-USDT".to_string(), 150.0);
+        let report_phantom = run_startup_reconciliation_with_reader(
+            &conn,
+            Network::Solana,
+            &[String::from("SOL-USDT")],
+            &phantom,
+            &ref_prices,
+            Some(100.0),
+            8_000,
+        )
+        .unwrap();
+        assert_eq!(report_phantom.synced_pairs, 1);
+        assert!(report_phantom.stable_checked);
+        assert!(report_phantom.stable_drift_recorded);
+        let sol: V4PairWorkerState = db::load_pair_state(&conn, "solana", "SOL-USDT").unwrap();
+        assert_eq!(sol.base_qty, 3.0);
+        assert!(sol.position.is_some());
+        assert_eq!(sol.position.unwrap().entry_price, 150.0);
+        assert_eq!(count_orders(&conn), 0);
+        let stable_usd: f64 = read_runtime_json(&conn, RECONCILE_STABLE_USD_KEY).unwrap();
+        assert!((stable_usd - 1_000.0).abs() < 1e-9);
+
+        // Lỗi đọc token bị bỏ qua an toàn (không crash/lỗi).
+        let mut failing = TestBalanceReader::new(&[("CBBTC", 2.0)]);
+        failing.fail.insert("NVDAX".to_string());
+        let report_err = run_startup_reconciliation_with_reader(
+            &conn,
+            Network::Solana,
+            &pairs,
+            &failing,
+            &BTreeMap::new(),
+            None,
+            9_000,
+        )
+        .unwrap();
+        assert_eq!(report_err.checked_pairs, 1);
+        assert!(report_err.notes.iter().any(|n| n.contains("NVDAX-USDT")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconciliation_pairs_cover_rotation_universe_and_stored_states_beyond_enabled_pairs() {
+        let dir = std::env::temp_dir().join(format!(
+            "ath-v4-reconcile-universe-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        let state = build_v4_test_state(
+            &dir,
+            "http://127.0.0.1:9",
+            &[("NETWORK", "solana"), ("ENABLED_PAIRS", "SOL-USDT")],
+        );
+        let conn = db::open_file(&state.db_path()).unwrap();
+        db::migrate(&conn).unwrap();
+        db::save_pair_state(&conn, "solana", "SPCX-USDT", &V4PairWorkerState::default(), 1_000)
+            .unwrap();
+
+        let pairs = reconciliation_pairs_for_network(&state, "solana", "SOL-USDT", Some(&conn));
+        for expected in [
+            "SOL-USDT",
+            "CBBTC-USDT",
+            "NVDAX-USDT",
+            "GOOGLX-USDT",
+            "AAPLX-USDT",
+            "MSFTX-USDT",
+            "METAX-USDT",
+            "AMZNX-USDT",
+            "TSLAX-USDT",
+            "SPCX-USDT",
+        ] {
+            assert!(
+                pairs.iter().any(|p| p == expected),
+                "thiếu {expected} trong tập đối soát: {pairs:?}"
+            );
+        }
+        assert!(!pairs.iter().any(|p| p == "ETH-USDT"), "ETH không có exec pair trên Solana");
+
+        // Vị thế rotation mở ở CBBTC-USDT (ngoài ENABLED_PAIRS=SOL-USDT) vẫn bị phát hiện lệch on-chain.
+        db::save_pair_state(
+            &conn,
+            "solana",
+            "CBBTC-USDT",
+            &open_position_state(1.0, 100.0),
+            1_000,
+        )
+        .unwrap();
+        let reader = TestBalanceReader::new(&[
+            ("WSOL", 0.0),
+            ("CBBTC", 1.5),
+            ("NVDAX", 0.0),
+            ("GOOGLX", 0.0),
+            ("AAPLX", 0.0),
+            ("MSFTX", 0.0),
+            ("METAX", 0.0),
+            ("AMZNX", 0.0),
+            ("TSLAX", 0.0),
+            ("SPCX", 0.0),
+            ("USDT", 0.0),
+            ("USDC", 0.0),
+        ]);
+        let report = run_startup_reconciliation_with_reader(
+            &conn,
+            Network::Solana,
+            &pairs,
+            &reader,
+            &BTreeMap::new(),
+            None,
+            3_000,
+        )
+        .unwrap();
+        assert!(report.synced_pairs >= 1, "phải đồng bộ CBBTC-USDT: {report:?}");
+        let drift_pairs: Vec<String> = list_events(&conn)
+            .into_iter()
+            .filter(|(e, _)| e == RECONCILE_DRIFT_DETECTED)
+            .filter_map(|(_, p)| p["pair"].as_str().map(str::to_string))
+            .collect();
+        assert!(
+            drift_pairs.iter().any(|p| p == "CBBTC-USDT"),
+            "thiếu RECONCILE_DRIFT_DETECTED cho CBBTC-USDT: {drift_pairs:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconcile_drift_event_is_exposed_in_paper_summary_and_alerts() {
+        let dir = std::env::temp_dir().join(format!(
+            "ath-v4-reconcile-alert-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        let state = build_v4_test_state(&dir, "http://127.0.0.1:9", &[("NETWORK", "solana")]);
+        let conn = db::open_file(&state.db_path()).unwrap();
+        db::migrate(&conn).unwrap();
+        db::insert_event(
+            &conn,
+            2_000,
+            RECONCILE_DRIFT_DETECTED,
+            &json!({"network":"solana","pair":"NVDAX-USDT","action":"SYNCED_PAIR_STATE"})
+                .to_string(),
+        )
+        .unwrap();
+        let report_path = state.report_path();
+        write_v4_paper_summary_atomic(
+            &conn,
+            &report_path,
+            Mode::Paper,
+            Network::Solana,
+            "SOL-USDT",
+            &V4PairWorkerState::default(),
+            1_000,
+            2_000,
+            "ROTATION_HOLD",
+            "TEST",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let summary: Value =
+            serde_json::from_str(&std::fs::read_to_string(&report_path).unwrap()).unwrap();
+        assert_eq!(summary["alerts"], json!(1), "alerts phải đếm sự kiện drift");
+        assert_eq!(
+            summary["alertCodes"][RECONCILE_DRIFT_DETECTED],
+            json!(1),
+            "alertCodes phải có RECONCILE_DRIFT_DETECTED"
+        );
+        let alerts = crate::ledger::build_alerts(&state);
+        assert_eq!(alerts["total"], json!(1));
+        assert_eq!(alerts["codes"][RECONCILE_DRIFT_DETECTED], json!(1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn startup_reconciliation_skips_safely_in_paper_and_dry_run_without_clients() {
+        let dir = std::env::temp_dir().join(format!(
+            "ath-v4-reconcile-mode-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        for mode in ["PAPER", "DRY_RUN"] {
+            let state = build_v4_test_state(
+                &dir,
+                "http://127.0.0.1:9",
+                &[("NETWORK", "solana"), ("MODE", mode)],
+            );
+            assert!(state.solana_client.is_none());
+            let report = run_startup_reconciliation_once(&state).await.unwrap();
+            assert_eq!(report.checked_pairs, 0);
+            assert!(
+                report.skipped_reason.is_some(),
+                "mode {mode} phải bỏ qua an toàn khi thiếu client"
+            );
+        }
+        // LIVE nhưng thiếu client/allowlist cũng bỏ qua an toàn (không crash).
+        let live_state = build_v4_test_state(
+            &dir,
+            "http://127.0.0.1:9",
+            &[
+                ("NETWORK", "solana"),
+                ("MODE", "LIVE"),
+                ("LIVE_CONFIRM", "CONFIRM_LIVE"),
+            ],
+        );
+        let live_report = run_startup_reconciliation_once(&live_state).await.unwrap();
+        assert_eq!(live_report.checked_pairs, 0);
+        assert!(live_report.skipped_reason.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn solana_spl_balance_reader_reads_token_accounts_in_human_units() {
+        let allowlist = engine::chain::allowlist::parse_solana_allowlist_json(include_str!(
+            "../../../config/allowlist.solana.json"
+        ))
+        .unwrap();
+        let wsol = allowlist.find_token_by_key("WSOL").unwrap().mint.clone();
+        let usdt = allowlist.find_token_by_key("USDT").unwrap().mint.clone();
+        let mock = WorkerSolMock::new(&wsol, &usdt);
+        *mock.0.usdt.lock().unwrap() = 2_500_000; // 2.5 USDT (6 decimals)
+        let client = SolanaChainClient::new(
+            vec![engine::chain::solana::SolanaRpcEndpoint {
+                label: "mock".to_string(),
+                url: "https://mock-solana-rpc.local".to_string(),
+            }],
+            mock.clone(),
+        )
+        .unwrap();
+        let reader = SolanaSplBalanceReader {
+            client: &client,
+            owner: test_worker_keypair().pubkey_base58(),
+            allowlist: &allowlist,
+        };
+        assert!((reader.token_balance_units("USDT").unwrap() - 2.5).abs() < 1e-9);
+        assert!(reader.token_balance_units("NOPE").is_err());
+    }
+
+    #[test]
+    fn rotation_cash_shield_exit_escalates_slippage_50_100_200_on_solana() {
+        struct RunOut {
+            filled: bool,
+            quotes: Vec<u32>,
+            sends: usize,
+            position_still_open: bool,
+            events: Vec<(String, Value)>,
+            alert: Option<String>,
+        }
+        fn run(fail_first_sends: usize, tag: &str) -> RunOut {
+            let dir = std::env::temp_dir().join(format!(
+                "ath-v4-rot-esc-{tag}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("data")).unwrap();
+            let (mock_url, _ctrl, handle) = spawn_v4_mock_feeds();
+            let state = build_v4_test_state(
+                &dir,
+                &mock_url,
+                &[
+                    ("NETWORK", "solana"),
+                    ("MODE", "LIVE"),
+                    ("LIVE_CONFIRM", "CONFIRM_LIVE"),
+                    ("PROTECTIVE_EXIT_RETRY_INTERVAL_MS", "0"),
+                ],
+            );
+            let conn = db::open_file(&state.db_path()).unwrap();
+            db::migrate(&conn).unwrap();
+            let live = worker_sol_live_ctx(150.0);
+            *live.mock.0.fail_first_sends.lock().unwrap() = fail_first_sends;
+            let mut ps = open_position_state(0.5, 150.0);
+            let mut ctx = worker_sol_live_context(&live, 150.0);
+            let out = rotation_execute_sell(
+                &state,
+                &conn,
+                None,
+                Network::Solana,
+                "solana",
+                Mode::Live,
+                &mut ctx,
+                0.025,
+                100.0,
+                5_000,
+                "SOL-USDT",
+                "SOL-USDT",
+                &mut ps,
+                0.5,
+                150.0,
+                "CASH_SHIELD_EXIT",
+                "rot-sell-test-cid".to_string(),
+            );
+            let events = list_events(&conn);
+            let quotes = live.mock.0.quote_slippage_bps.lock().unwrap().clone();
+            let sends = *live.mock.0.sends.lock().unwrap();
+            stop_mock(&mock_url, handle, &dir);
+            RunOut {
+                filled: out.filled,
+                quotes,
+                sends,
+                position_still_open: ps.position.is_some(),
+                events,
+                alert: out.alert,
+            }
+        }
+
+        let ok = run(2, "fills");
+        assert!(ok.filled, "lần 3 (200 bps) phải khớp");
+        assert_eq!(ok.quotes, vec![50, 100, 200]);
+        assert_eq!(ok.sends, 3);
+        assert!(!ok.position_still_open);
+        assert_eq!(
+            ok.events
+                .iter()
+                .filter(|(e, _)| e == "V4_EXIT_RETRY")
+                .count(),
+            2
+        );
+        assert!(ok.events.iter().any(|(e, p)| e == "V4_EXIT"
+            && p["reason"] == "CASH_SHIELD_EXIT"
+            && p["rotation"] == true));
+
+        let fail = run(5, "fails");
+        assert!(!fail.filled);
+        assert_eq!(fail.quotes, vec![50, 100, 200]);
+        assert_eq!(fail.sends, 3);
+        assert!(fail.position_still_open, "thất bại cả 3 lần ⇒ giữ vị thế");
+        let alert = fail.alert.expect("phải có alert");
+        assert!(alert.contains("PROTECTIVE_EXIT CHƯA KHỚP") && alert.contains("200"), "{alert}");
+    }
+    #[test]
+    fn rotation_v4_2_plan_defaults_no_dd_budget_scale_no_halt_and_sector_caps() {
+        let cfg = PortfolioConfig::default();
+        assert_eq!(cfg.rebalance_days, 14);
+        assert_eq!(cfg.min_weight_delta, 0.05);
+        assert_eq!(cfg.portfolio_target_vol, 0.28);
+        assert_eq!(cfg.max_portfolio_dd, 0.25);
+        assert_eq!(cfg.sector_cap(AssetSector::Crypto), 1);
+        assert_eq!(cfg.sector_cap(AssetSector::Tech), 3);
+
+        let snap = |pair: &str, sector: AssetSector, rs: f64, vol: f64| PairSnapshot {
+            pair: pair.to_string(),
+            network: "solana".to_string(),
+            r7d: rs,
+            r14d: rs,
+            r30d: rs,
+            annualized_vol: vol,
+            regime: engine::v4_regime::V4Regime::TrendUp,
+            regime_prob: 1.0,
+            is_open: false,
+            current_notional_usd: 0.0,
+            sector,
+            close_1d: 110.0,
+            ema50_1d: 100.0,
+            ret_7d: rs,
+            ret_14d: rs,
+            ret_30d: rs,
+            ret_63d: rs,
+            ret_126d: rs,
+            ann_vol_20d: vol,
+            is_stale: false,
+        };
+        let snapshots = vec![
+            snap("BTC-USDT", AssetSector::Crypto, 0.20, 0.40),
+            snap("ETH-USDT", AssetSector::Crypto, 0.10, 0.40),
+            snap("NVDA", AssetSector::Tech, 0.30, 0.30),
+            snap("AAPL", AssetSector::Tech, 0.25, 0.30),
+            snap("MSFT", AssetSector::Tech, 0.20, 0.30),
+            snap("TSLA", AssetSector::Tech, 0.15, 0.30),
+        ];
+        // DD 30% (>= max_portfolio_dd 25%): V4.2 chỉ cảnh báo, KHÔNG halt / KHÔNG dd_budget_scale.
+        let plan = engine::v4_portfolio::compute_rotation_plan_with_vol(
+            &snapshots,
+            700.0,
+            1_000.0,
+            None::<f64>,
+            &cfg,
+        );
+        assert!(!plan.portfolio_dd_halted, "V4.2 không halt ở 23%/25%");
+        assert_eq!(plan.dd_budget_scale, 1.0, "dd_budget_scale đã bị xoá khỏi V4.2");
+        assert!(plan.alerts.iter().any(|a| a == "PORTFOLIO_DD_LIMIT"));
+        assert!(plan.total_target_exposure > 0.0, "không bán sạch về cash");
+        let selected: Vec<_> = plan.allocations.iter().filter(|a| a.selected).collect();
+        assert_eq!(selected.len(), 3, "top_k = 3");
+        assert_eq!(
+            selected
+                .iter()
+                .filter(|a| a.pair == "BTC-USDT" || a.pair == "ETH-USDT")
+                .count(),
+            1,
+            "crypto cap = 1"
+        );
+        assert!(plan
+            .allocations
+            .iter()
+            .all(|a| a.target_weight <= cfg.max_pair_weight + 1e-9));
+    }
+
+    #[test]
+    fn arbitrum_erc20_balance_reader_reads_allowlisted_tokens() {
+        let allowlist = engine::chain::allowlist::parse_arbitrum_allowlist_json(include_str!(
+            "../../../config/allowlist.arbitrum.json"
+        ))
+        .unwrap();
+        let holder = Address::repeat_byte(0xAA);
+        let weth = allowlist.tokens.iter().find(|t| t.key == "WETH").unwrap();
+        let usdt0 = allowlist.tokens.iter().find(|t| t.key == "USDT0").unwrap();
+        let reader = engine::chain::mock::mock_reader()
+            .with_token_balance(
+                weth.address,
+                holder,
+                alloy::primitives::U256::from(1_500_000_000_000_000_000u128),
+            )
+            .with_token_balance(
+                usdt0.address,
+                holder,
+                alloy::primitives::U256::from(2_500_000u128),
+            );
+        let br = ArbitrumErc20BalanceReader {
+            reader: &reader,
+            holder,
+            allowlist: &allowlist,
+        };
+        assert!((br.token_balance_units("WETH").unwrap() - 1.5).abs() < 1e-9);
+        // Alias USDT -> USDT0 (token thanh khoản trên Arbitrum).
+        assert!((br.token_balance_units("USDT").unwrap() - 2.5).abs() < 1e-9);
+        assert!(br.token_balance_units("LINK").is_err());
+        assert_eq!(
+            chain_token_key_for_pair(Network::Arbitrum, "ETH-USDT"),
+            Some("WETH")
+        );
+        assert_eq!(
+            chain_token_key_for_pair(Network::Arbitrum, "BTC-USDT"),
+            Some("WBTC")
+        );
+        assert_eq!(chain_token_key_for_pair(Network::Arbitrum, "SOL-USDT"), None);
+        assert_eq!(
+            chain_token_key_for_pair(Network::Solana, "CBBTC-USDT"),
+            Some("CBBTC")
+        );
+        assert_eq!(
+            chain_token_key_for_pair(Network::Solana, "NVDAX-USDT"),
+            Some("NVDAX")
+        );
+    }
+
+
+    // ─────────────────── Phase 3.1: weekend Tech DEX vs close_1d deviation ───────────────────
+
+    #[test]
+    fn weekend_tech_deviation_gate_contract() {
+        // 104 vs 100 = +400 bps.
+        let dev = price_deviation_bps(104.0, 100.0).expect("valid prices");
+        assert!((dev - 400.0).abs() < 1e-9);
+        assert!(price_deviation_bps(0.0, 100.0).is_none());
+        assert!(price_deviation_bps(f64::NAN, 100.0).is_none());
+
+        // Solana + Tech + Mỹ đóng cửa + lệch > 300 bps ⇒ chặn.
+        let rejected = weekend_tech_open_should_reject(
+            Network::Solana,
+            AssetSector::Tech,
+            false,
+            Some(104.0),
+            100.0,
+            300.0,
+        )
+        .expect("phải chặn");
+        assert!((rejected - 400.0).abs() < 1e-9);
+
+        // Trong ngưỡng (<= 3%) ⇒ không chặn.
+        assert!(weekend_tech_open_should_reject(
+            Network::Solana,
+            AssetSector::Tech,
+            false,
+            Some(102.9),
+            100.0,
+            300.0
+        )
+        .is_none());
+        // Thị trường mở ⇒ không áp cổng cuối tuần.
+        assert!(weekend_tech_open_should_reject(
+            Network::Solana,
+            AssetSector::Tech,
+            true,
+            Some(150.0),
+            100.0,
+            300.0
+        )
+        .is_none());
+        // Chỉ áp cho Solana + Tech.
+        assert!(weekend_tech_open_should_reject(
+            Network::Arbitrum,
+            AssetSector::Tech,
+            false,
+            Some(150.0),
+            100.0,
+            300.0
+        )
+        .is_none());
+        assert!(weekend_tech_open_should_reject(
+            Network::Solana,
+            AssetSector::Crypto,
+            false,
+            Some(150.0),
+            100.0,
+            300.0
+        )
+        .is_none());
+        // Thiếu giá DEX ⇒ không chặn oan (các cổng khác vẫn fail-closed nếu cần).
+        assert!(weekend_tech_open_should_reject(
+            Network::Solana,
+            AssetSector::Tech,
+            false,
+            None,
+            100.0,
+            300.0
+        )
+        .is_none());
+        // Ngưỡng env mặc định 300 bps, override hợp lệ và giá trị lạ về mặc định.
+        let dir = std::env::temp_dir().join(format!(
+            "ath-v4-weekend-cfg-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let default_state = build_v4_test_state(&dir, "http://127.0.0.1:9", &[]);
+        assert_eq!(max_dex_ref_deviation_bps(&default_state), 300.0);
+        let overridden = build_v4_test_state(
+            &dir,
+            "http://127.0.0.1:9",
+            &[("MAX_DEX_REF_DEVIATION_BPS", "500")],
+        );
+        assert_eq!(max_dex_ref_deviation_bps(&overridden), 500.0);
+        let bad = build_v4_test_state(
+            &dir,
+            "http://127.0.0.1:9",
+            &[("MAX_DEX_REF_DEVIATION_BPS", "-5")],
+        );
+        assert_eq!(max_dex_ref_deviation_bps(&bad), 300.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotation_buy_blocks_weekend_tech_deviation_on_solana_and_allows_open_market() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        fn spawn_ticker_mock(price: f64) -> (String, std::thread::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = std::thread::spawn(move || loop {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let target = req
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/");
+                if target == "/__stop" {
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+                    break;
+                }
+                let body = if target.starts_with("/api/v5/market/ticker") {
+                    json!({
+                        "code": "0",
+                        "msg": "",
+                        "data": [{
+                            "bidPx": format!("{price:.4}"),
+                            "askPx": format!("{price:.4}"),
+                            "ts": "1700000000000"
+                        }]
+                    })
+                    .to_string()
+                } else if target.starts_with("/0/public/Ticker") {
+                    json!({"error": ["EQuery:Unknown asset pair"], "result": {}}).to_string()
+                } else {
+                    json!({"code": "1", "msg": "unknown", "data": []}).to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            });
+            (format!("http://{addr}"), handle)
+        }
+
+        fn stop_mock(addr_url: &str, handle: std::thread::JoinHandle<()>) {
+            if let Ok(mut stream) =
+                std::net::TcpStream::connect(addr_url.trim_start_matches("http://"))
+            {
+                let _ = stream.write_all(
+                    b"GET /__stop HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                );
+            }
+            let _ = handle.join();
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "ath-v4-weekend-gate-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        let (mock_url, handle) = spawn_ticker_mock(104.0); // +4% so với close_1d 100
+        let state = build_v4_test_state(
+            &dir,
+            &mock_url,
+            &[
+                ("NETWORK", "solana"),
+                ("V4_ROTATION_SYMBOLS", "NVDA"),
+            ],
+        );
+        let conn = db::open_file(&state.db_path()).unwrap();
+        db::migrate(&conn).unwrap();
+        let now_ms = test_day_noon_ms(19_722); // Chủ nhật
+        let mut ctx = ExecutionContext::<HttpSolanaTransport>::default();
+
+        // Thị trường Mỹ đóng cửa + DEX 104 lệch 400 bps > 300 ⇒ từ chối mở mới, không đặt lệnh.
+        let mut ps = V4PairWorkerState::default();
+        let out = rotation_execute_buy(
+            &state,
+            &conn,
+            None,
+            Network::Solana,
+            "solana",
+            Mode::Paper,
+            &mut ctx,
+            0.025,
+            100.0,
+            now_ms,
+            19_722,
+            "NVDA",
+            AssetSector::Tech,
+            "NVDAX-USDT",
+            &mut ps,
+            100.0,
+            100.0,
+            false,
+            false, // is_us_market_open = false (cuối tuần)
+            true,
+        );
+        assert!(!out.filled);
+        assert_eq!(out.action, WEEKEND_PRICE_DEVIATION);
+        assert!(ps.position.is_none(), "bị chặn ⇒ không mở vị thế, giữ tiền");
+        assert_eq!(count_orders(&conn), 0, "không được đặt lệnh khi lệch cuối tuần");
+        let events = list_events(&conn);
+        let weekend = events
+            .iter()
+            .find(|(e, _)| e == WEEKEND_PRICE_DEVIATION)
+            .expect("phải ghi event WEEKEND_PRICE_DEVIATION");
+        assert_eq!(weekend.1["code"], WEEKEND_PRICE_DEVIATION);
+        assert_eq!(weekend.1["pair"], "NVDAX-USDT");
+        assert_eq!(weekend.1["signalSymbol"], "NVDA");
+        assert!((weekend.1["dexPrice"].as_f64().unwrap() - 104.0).abs() < 1e-6);
+        assert!((weekend.1["referenceClose"].as_f64().unwrap() - 100.0).abs() < 1e-6);
+        assert!(weekend.1["deviationBps"].as_f64().unwrap() > 300.0);
+        assert!(events.iter().any(|(e, p)| e == "V4_BUY_REJECTED"
+            && p["code"] == WEEKEND_PRICE_DEVIATION));
+        assert_eq!(ps.last_action, WEEKEND_PRICE_DEVIATION);
+
+        // Thị trường mở ⇒ cùng độ lệch vẫn cho mở mới (gate chỉ áp khi đóng cửa).
+        let mut ps_open = V4PairWorkerState::default();
+        let out_open = rotation_execute_buy(
+            &state,
+            &conn,
+            None,
+            Network::Solana,
+            "solana",
+            Mode::Paper,
+            &mut ctx,
+            0.025,
+            100.0,
+            now_ms,
+            19_732,
+            "NVDA",
+            AssetSector::Tech,
+            "NVDAX-USDT",
+            &mut ps_open,
+            100.0,
+            100.0,
+            false,
+            true, // is_us_market_open = true
+            true,
+        );
+        assert!(out_open.filled, "market open ⇒ không chặn: {:?}", out_open);
+        assert!(ps_open.position.is_some());
+        assert_eq!(count_orders(&conn), 1);
+
+        stop_mock(&mock_url, handle);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

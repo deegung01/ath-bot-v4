@@ -39,6 +39,8 @@ import type {
 
 export interface V4SimulatorViewProps {
   readonly token: string;
+  /** Phiên cookie HttpOnly (mở bằng trình duyệt ngoài qua one-time auth_code) — vẫn gọi được API. */
+  readonly sessionAuth?: boolean;
   readonly onBack: () => void;
   readonly defaultPair?: string | null;
   readonly network?: string | null;
@@ -266,14 +268,16 @@ function SymbolChip({ symbol, ticker, selected, onToggle }: {
   );
 }
 
-export function V4SimulatorView({ token, onBack, network = null }: V4SimulatorViewProps): ReactNode {
+export function V4SimulatorView({ token, sessionAuth = false, onBack, network = null }: V4SimulatorViewProps): ReactNode {
+  const connected = token !== '' || sessionAuth;
+  const authKey = token !== '' ? token : sessionAuth ? 'cookie-session' : '';
   // Rổ cài sẵn (GET /api/v4/portfolio/presets) — nguồn duy nhất cho 3 nút preset và rổ khuyến nghị.
   const [presets, setPresets] = useState<{ token: string; data: V4PortfolioPresetsPayload } | null>(null);
   const [presetsFailure, setPresetsFailure] = useState<{ token: string; failure: ApiFailure } | null>(null);
   const [presetsTick, setPresetsTick] = useState(0);
-  const presetsReady = presets !== null && presets.token === token;
-  const presetsError = presetsFailure !== null && presetsFailure.token === token ? presetsFailure.failure : null;
-  const presetsLoading = token !== '' && !presetsReady && presetsError === null;
+  const presetsReady = presets !== null && presets.token === authKey;
+  const presetsError = presetsFailure !== null && presetsFailure.token === authKey ? presetsFailure.failure : null;
+  const presetsLoading = connected && !presetsReady && presetsError === null;
   /** 404/405 = server chạy bản chưa có API xoay vòng. */
   const rotationApiMissing = presetsError !== null && (presetsError.status === 404 || presetsError.status === 405);
   const presetList: readonly PortfolioPreset[] = presetsReady ? presets.data.presets : NO_PRESETS;
@@ -314,27 +318,27 @@ export function V4SimulatorView({ token, onBack, network = null }: V4SimulatorVi
   };
 
   useEffect(() => {
-    if (token === '') return undefined;
+    if (!connected) return undefined;
     const ac = new AbortController();
-    setPresetsFailure((prev) => (prev !== null && prev.token === token ? null : prev));
+    setPresetsFailure((prev) => (prev !== null && prev.token === authKey ? null : prev));
     fetchV4PortfolioPresets(token, ac.signal)
       .then((data): void => {
-        setPresets({ token, data });
+        setPresets({ token: authKey, data });
       })
       .catch((e: unknown): void => {
         if (isAbort(e)) return;
-        setPresetsFailure({ token, failure: toFailure(e) });
+        setPresetsFailure({ token: authKey, failure: toFailure(e) });
       });
     return () => ac.abort();
-  }, [token, presetsTick]);
+  }, [authKey, connected, token, presetsTick]);
 
   // Khởi tạo rổ xoay vòng MỘT lần cho mỗi token: mặc định là rổ khuyến nghị (spec §2.3).
   const rotationInitRef = useRef<string | null>(null);
   const rotationSelRef = useRef<readonly string[]>(rotationSel);
   rotationSelRef.current = rotationSel;
   useEffect(() => {
-    if (rotationInitRef.current === token || presetsLoading) return;
-    rotationInitRef.current = token;
+    if (rotationInitRef.current === authKey || presetsLoading) return;
+    rotationInitRef.current = authKey;
     const recommended = recommendedPreset !== null ? recommendedPreset.pairs.filter((p) => universe.includes(p)) : [];
     if (recommendedPreset !== null && recommended.length > 0) {
       setRotationSel(recommended);
@@ -343,11 +347,11 @@ export function V4SimulatorView({ token, onBack, network = null }: V4SimulatorVi
       // Chưa có rổ khuyến nghị (mất token / API lỗi): chọn mã đầu để danh sách không trống, không phá rổ đã dựng.
       setRotationSel(universe.slice(0, 1));
     }
-    if (token !== '') setPresetRunTick((t) => t + 1);
-  }, [token, presetsLoading, recommendedPreset, universe]);
+    if (connected) setPresetRunTick((t) => t + 1);
+  }, [authKey, connected, presetsLoading, recommendedPreset, universe]);
 
   useEffect(() => {
-    if (token === '') {
+    if (!connected) {
       setBtData(null);
       setBtError(null);
       setBtLoading(false);
@@ -387,7 +391,7 @@ export function V4SimulatorView({ token, onBack, network = null }: V4SimulatorVi
       window.clearTimeout(timer);
       ac.abort();
     };
-  }, [token, presetsLoading, bars1d, btEquity, rotConfig, presetList, presetRunTick, reloadTick]);
+  }, [authKey, connected, token, presetsLoading, bars1d, btEquity, rotConfig, presetList, presetRunTick, reloadTick]);
 
   const metrics = btData?.metrics ?? null;
   const rotationLegs = btData !== null ? btData.trades.filter(isRotationLeg) : [];
@@ -414,7 +418,7 @@ export function V4SimulatorView({ token, onBack, network = null }: V4SimulatorVi
   };
 
   // Pair Selection Advisor: đếm tại chỗ + POST /evaluate-basket (debounce 300 ms) khi danh sách đổi.
-  const advisor = useBasketAdvisor(token, selectedPairs);
+  const advisor = useBasketAdvisor(token, selectedPairs, sessionAuth);
 
   const applyPreset = (preset: PortfolioPreset, suggested: RotationConfigSuggestion | null = null): void => {
     const pairs = preset.pairs.filter((p) => universe.includes(p));
@@ -455,9 +459,9 @@ export function V4SimulatorView({ token, onBack, network = null }: V4SimulatorVi
           <Btn
             kind="primary"
             small
-            disabled={btLoading || token === '' || rotationSel.length === 0}
+            disabled={btLoading || !connected || rotationSel.length === 0}
             onClick={() => setReloadTick((t) => t + 1)}
-            title={token === '' ? 'Cần dán token trước khi chạy backtest' : 'Gọi POST /api/v4/backtest'}
+            title={!connected ? 'Cần đăng nhập (token hoặc phiên cookie) trước khi chạy backtest' : 'Gọi POST /api/v4/backtest'}
           >
             {btLoading ? 'Đang chạy…' : 'Chạy kiểm thử'}
           </Btn>
@@ -712,9 +716,9 @@ export function V4SimulatorView({ token, onBack, network = null }: V4SimulatorVi
           ) : null}
         </div>
 
-        {token === '' ? (
+        {!connected ? (
           <p className="msg warn">
-            Cần token — dán DASHBOARD_AUTH_TOKEN ở đầu trang rồi bấm “Áp dụng” để chạy POST /api/v4/backtest.
+            Cần đăng nhập — dán DASHBOARD_AUTH_TOKEN ở đầu trang hoặc mở bằng mã đăng nhập một lần để chạy POST /api/v4/backtest.
           </p>
         ) : null}
 

@@ -157,11 +157,33 @@ impl EnvFile {
         if backup && self.path.exists() {
             let stamp = format_timestamp_now();
             let bpath = dir.join(format!("{}.bak.{}", self.path.file_name().unwrap().to_string_lossy(), stamp));
-            if let Err(e) = fs::copy(&self.path, &bpath) {
-                let _ = fs::remove_file(&temp_path);
-                return Err(format!("Lỗi tạo bản sao lưu {}: {}", bpath.display(), e));
+            // Không bao giờ để secret plaintext rơi vào file backup: nếu bản cũ còn plaintext thì ghi
+            // backup đã mã hóa DPAPI (hoặc bỏ qua backup nếu không mã hóa được — fail-safe).
+            let old_bytes = match fs::read(&self.path) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    let _ = fs::remove_file(&temp_path);
+                    return Err(format!("Lỗi đọc bản cũ để sao lưu {}: {}", self.path.display(), e));
+                }
+            };
+            let sanitized_backup: Option<Vec<u8>> = match std::str::from_utf8(&old_bytes) {
+                Ok(old_text)
+                    if !engine::secret_store::detect_plaintext_secrets_in_text(old_text).is_empty() =>
+                {
+                    match engine::secret_store::encrypt_env_text(old_text) {
+                        Ok(encrypted) => Some(encrypted.into_bytes()),
+                        Err(_) => None,
+                    }
+                }
+                _ => Some(old_bytes),
+            };
+            if let Some(content) = sanitized_backup {
+                if let Err(e) = fs::write(&bpath, &content) {
+                    let _ = fs::remove_file(&temp_path);
+                    return Err(format!("Lỗi tạo bản sao lưu {}: {}", bpath.display(), e));
+                }
+                backup_path_opt = Some(bpath);
             }
-            backup_path_opt = Some(bpath);
         }
 
         if let Err(e) = fs::rename(&temp_path, &self.path) {
@@ -281,6 +303,34 @@ mod tests {
         let updated = fs::read_to_string(&env_file).unwrap();
         assert!(updated.contains("MODE=DRY_RUN"));
 
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_atomic_save_never_writes_plaintext_secrets_to_backup() {
+        let temp_dir = std::env::temp_dir().join(format!("ath_test_bak_{}", std::process::id()));
+        let _ = fs::create_dir_all(&temp_dir);
+        let env_file = temp_dir.join(".env");
+        let plain = "0xplain-backup-secret-key";
+        fs::write(
+            &env_file,
+            format!("MODE=PAPER\r\nPRIVATE_KEY={plain}\r\nTELEGRAM_BOT_TOKEN=123:tg-secret\r\n"),
+        )
+        .unwrap();
+
+        let mut ef = EnvFile::load(&env_file).unwrap();
+        let protected = engine::secret_store::protect_secret(plain).unwrap();
+        ef.set("PRIVATE_KEY", &protected);
+        let backup = ef.save_atomic(true).unwrap().expect("phải có backup");
+        let backup_text = fs::read_to_string(&backup).unwrap();
+        assert!(!backup_text.contains(plain), "backup không được chứa plaintext secret");
+        assert!(!backup_text.contains("123:tg-secret"));
+        assert!(backup_text.contains(engine::secret_store::DPAPI_PREFIX));
+        assert!(
+            engine::secret_store::detect_plaintext_secrets_in_text(&backup_text).is_empty(),
+            "backup phải sạch plaintext"
+        );
         let _ = fs::remove_dir_all(&temp_dir);
     }
 }

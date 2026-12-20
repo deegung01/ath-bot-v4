@@ -40,6 +40,8 @@ pub fn apply_pragmas(conn: &Connection) -> rusqlite::Result<()> {
          PRAGMA cache_size = {PRAGMA_CACHE_SIZE_KIB};\n\
          PRAGMA auto_vacuum = INCREMENTAL;"
     ))?;
+    // `PRAGMA journal_mode` trả về một dòng chứ không phải số hàng bị ảnh hưởng; in-memory giữ "memory".
+    let _mode: String = conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
     Ok(())
 }
 
@@ -54,9 +56,127 @@ pub fn open_in_memory() -> rusqlite::Result<Connection> {
 pub fn open_file(path: &Path) -> rusqlite::Result<Connection> {
     let conn = Connection::open(path)?;
     apply_pragmas(&conn)?;
-    // `PRAGMA journal_mode` trả về một dòng chứ không phải số hàng bị ảnh hưởng.
-    let _mode: String = conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
     Ok(conn)
+}
+
+// ───────────────────────────── BACKUP TRƯỚC REBALANCE (Phase 3.2) ──────────────────────────────
+
+/// Số bản backup DB tối đa được giữ (xoay vòng bản cũ nhất).
+pub const BACKUP_KEEP_MAX: usize = 7;
+/// Thư mục con trong `DATA_DIR` chứa backup DB.
+pub const BACKUP_DIR_NAME: &str = "backups";
+
+/// Chuẩn hoá `now_ms` thành `YYYYMMDD` theo ngày UTC (dùng tên file `argx-YYYYMMDD.db`).
+pub fn utc_date_compact(now_ms: i64) -> String {
+    let days = now_ms.div_euclid(86_400_000);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    format!("{year:04}{m:02}{d:02}")
+}
+
+fn backup_day_from_name(name: &str) -> Option<&str> {
+    let middle = name.strip_prefix("argx-")?.strip_suffix(".db")?;
+    if middle.len() == 8 && middle.bytes().all(|b| b.is_ascii_digit()) {
+        Some(middle)
+    } else {
+        None
+    }
+}
+
+/// Xoá các bản backup cũ hơn, chỉ giữ `keep` bản mới nhất (theo ngày trong tên file).
+/// Trả số file đã xoá; thư mục chưa tồn tại ⇒ `Ok(0)`.
+pub fn prune_backups(backup_dir: &Path, keep: usize) -> Result<usize, String> {
+    let keep = keep.max(1);
+    let entries = match std::fs::read_dir(backup_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(format!("BACKUP_READ_DIR: {err}")),
+    };
+    let mut backups: Vec<(String, std::path::PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let is_file = entry.file_type().map(|t| t.is_file()).unwrap_or(false);
+        if !is_file {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if let Some(day) = backup_day_from_name(&name) {
+            backups.push((day.to_string(), entry.path()));
+        }
+    }
+    // Mới nhất trước (YYYYMMDD so sánh chuỗi = so sánh thời gian).
+    backups.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut removed = 0usize;
+    for (_, path) in backups.into_iter().skip(keep) {
+        if std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+/// Backup DB an toàn vào `<data_dir>/backups/argx-YYYYMMDD.db` trước kỳ rebalance, xoay vòng giữ tối
+/// đa [`BACKUP_KEEP_MAX`] bản gần nhất.
+///
+/// - DB chưa tồn tại ⇒ `Ok(None)` (không tạo file rỗng, không lỗi).
+/// - Dùng `VACUUM INTO` (snapshot nhất quán kể cả khi WAL đang có dữ liệu); nếu không khả dụng thì
+///   fallback `wal_checkpoint(TRUNCATE)` + copy file chính.
+/// - Ghi ra file tạm rồi rename/copy sang đích để không để lại bản backup cụt khi lỗi giữa đường.
+pub fn backup_database(
+    db_path: &Path,
+    data_dir: &Path,
+    now_ms: i64,
+) -> Result<Option<std::path::PathBuf>, String> {
+    if !db_path.is_file() {
+        return Ok(None);
+    }
+    let backup_dir = data_dir.join(BACKUP_DIR_NAME);
+    std::fs::create_dir_all(&backup_dir).map_err(|e| format!("BACKUP_MKDIR: {e}"))?;
+    let date = utc_date_compact(now_ms);
+    let dest = backup_dir.join(format!("argx-{date}.db"));
+    let tmp = backup_dir.join(format!(
+        ".argx-{date}.db.tmp-{}-{}",
+        std::process::id(),
+        now_ms.unsigned_abs()
+    ));
+    let _ = std::fs::remove_file(&tmp);
+
+    let vacuum_err: Option<String> = {
+        let source = Connection::open(db_path).map_err(|e| format!("BACKUP_OPEN: {e}"))?;
+        apply_pragmas(&source).map_err(|e| format!("BACKUP_PRAGMA: {e}"))?;
+        let tmp_sql = tmp.to_string_lossy().replace('\'', "''");
+        match source.execute_batch(&format!("VACUUM INTO '{tmp_sql}'")) {
+            Ok(()) => None,
+            Err(err) => {
+                // Fallback: checkpoint WAL để file chính tự chứa dữ liệu mới nhất rồi copy.
+                let _ = source.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+                Some(err.to_string())
+            }
+        }
+    };
+    if let Some(vacuum_err) = vacuum_err {
+        std::fs::copy(db_path, &tmp)
+            .map_err(|e| format!("BACKUP_COPY: {e} (vacuum: {vacuum_err})"))?;
+    }
+
+    if dest.exists() {
+        std::fs::remove_file(&dest).map_err(|e| format!("BACKUP_REPLACE: {e}"))?;
+    }
+    if std::fs::rename(&tmp, &dest).is_err() {
+        std::fs::copy(&tmp, &dest).map_err(|e| format!("BACKUP_FINALIZE: {e}"))?;
+        let _ = std::fs::remove_file(&tmp);
+    }
+    prune_backups(&backup_dir, BACKUP_KEEP_MAX)?;
+    Ok(Some(dest))
 }
 
 /// Phiên bản SQLite đang liên kết (kiểm tra `bundled` có thật sự biên dịch kèm, không mượn của hệ điều hành).
@@ -307,7 +427,7 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
 }
 
 /// Load persistent `V3State` from SQLite (returns `V3State::default()` if no row exists yet).
-pub fn load_v3_state(conn: &Connection) -> rusqlite::Result<crate::v3_engine::V3State> {
+pub fn load_v3_state(conn: &Connection) -> rusqlite::Result<crate::legacy_v3::V3State> {
     use rusqlite::OptionalExtension;
     let raw: Option<String> = conn
         .query_row("SELECT state_json FROM v3_state WHERE id = 1", [], |row| {
@@ -318,14 +438,14 @@ pub fn load_v3_state(conn: &Connection) -> rusqlite::Result<crate::v3_engine::V3
         Some(json_str) => serde_json::from_str(&json_str).map_err(|e| {
             rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
         }),
-        None => Ok(crate::v3_engine::V3State::default()),
+        None => Ok(crate::legacy_v3::V3State::default()),
     }
 }
 
 /// Persist `V3State` atomically to SQLite before finishing a candle cycle.
 pub fn save_v3_state(
     conn: &Connection,
-    state: &crate::v3_engine::V3State,
+    state: &crate::legacy_v3::V3State,
     now_ms: i64,
 ) -> rusqlite::Result<()> {
     let json_str = serde_json::to_string(state).map_err(|e| {
@@ -2099,5 +2219,119 @@ mod tests {
         let row = get_order(&conn, "ord-m").unwrap().unwrap();
         assert_eq!(row.min_amount_out, "99500000000000000");
         assert_eq!(row.amount_out.as_deref(), Some("100000000000000000"));
+    }
+
+    #[test]
+    fn open_file_applies_wal_synchronous_busy_timeout_foreign_keys() {
+        let dir = std::env::temp_dir().join(format!("argx-v4-pragma-all-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("all_pragmas.sqlite");
+        {
+            let conn = open_file(&path).unwrap();
+            let journal: String = conn
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .unwrap();
+            let synchronous: i64 = conn
+                .query_row("PRAGMA synchronous", [], |r| r.get(0))
+                .unwrap();
+            let busy_timeout: i64 = conn
+                .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+                .unwrap();
+            let foreign_keys: i64 = conn
+                .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(journal.to_ascii_lowercase(), "wal");
+            assert_eq!(synchronous, 1, "PRAGMA synchronous = NORMAL (1)");
+            assert_eq!(busy_timeout, 5_000, "PRAGMA busy_timeout = 5000ms");
+            assert_eq!(foreign_keys, 1, "PRAGMA foreign_keys = ON");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backup_database_rotates_to_7_newest_and_is_safe_without_file() {
+        let dir = std::env::temp_dir().join(format!("argx-v4-backup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data_dir = dir.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let db_path = data_dir.join("argx.db");
+
+        // Không có file DB ⇒ Ok(None), không tạo backup rỗng, không panic.
+        let missing = backup_database(&dir.join("missing.db"), &data_dir, 1_704_067_200_000).unwrap();
+        assert!(missing.is_none());
+        assert!(!data_dir.join(BACKUP_DIR_NAME).exists());
+
+        {
+            let conn = open_file(&db_path).unwrap();
+            migrate(&conn).unwrap();
+            insert_event(&conn, 123, "RECOVERY_GATE", r#"{"ok":true}"#).unwrap();
+        }
+
+        let day_ms = 86_400_000_i64;
+        let base_ms = 1_704_067_200_000_i64; // 2024-01-01 00:00 UTC
+        assert_eq!(utc_date_compact(base_ms + 12 * 3_600_000), "20240101");
+        for i in 0..9i64 {
+            let now_ms = base_ms + i * day_ms + 12 * 3_600_000;
+            let dest = backup_database(&db_path, &data_dir, now_ms)
+                .unwrap()
+                .expect("phải tạo backup");
+            let expected_name = format!("argx-{}.db", utc_date_compact(now_ms));
+            assert_eq!(dest.file_name().unwrap().to_str().unwrap(), expected_name);
+            assert!(dest.is_file(), "backup {expected_name} phải tồn tại");
+        }
+
+        let backup_dir = data_dir.join(BACKUP_DIR_NAME);
+        let mut names: Vec<String> = std::fs::read_dir(&backup_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter_map(|e| e.file_name().to_str().map(str::to_string))
+            .filter(|n| n.ends_with(".db"))
+            .collect();
+        names.sort();
+        assert_eq!(names.len(), BACKUP_KEEP_MAX, "chỉ giữ tối đa 7 bản: {names:?}");
+        assert_eq!(
+            names,
+            vec![
+                "argx-20240103.db",
+                "argx-20240104.db",
+                "argx-20240105.db",
+                "argx-20240106.db",
+                "argx-20240107.db",
+                "argx-20240108.db",
+                "argx-20240109.db",
+            ]
+        );
+
+        // Backup mới nhất mở được, có dữ liệu đã ghi trước đó.
+        {
+            let conn = open_file(&backup_dir.join("argx-20240109.db")).unwrap();
+            let n: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM events WHERE event = 'RECOVERY_GATE'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1, "backup phải chứa dữ liệu DB tại thời điểm backup");
+        }
+
+        // Cùng ngày backup lại ⇒ ghi đè, vẫn giữ đúng 7 bản.
+        let same_day = backup_database(&db_path, &data_dir, base_ms + 8 * day_ms + 18 * 3_600_000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(same_day.file_name().unwrap().to_str().unwrap(), "argx-20240109.db");
+        let count = std::fs::read_dir(&backup_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| backup_day_from_name(n).is_some())
+            })
+            .count();
+        assert_eq!(count, BACKUP_KEEP_MAX);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -12,6 +12,7 @@ export const SUPPORTED_TRADING_PAIRS: readonly SupportedTradingPair[] = PAIR_CAT
 
 export interface MarketScannerBarProps {
   readonly token: string;
+  readonly sessionAuth?: boolean;
   readonly scanner: Poll<MarketScannerPayload>;
   readonly v4Portfolio?: Poll<V4PortfolioPayload>;
   readonly selectedPair: SupportedTradingPair;
@@ -53,6 +54,7 @@ export function isSupportedPair(p: string): p is SupportedTradingPair {
 
 export function MarketScannerBar({
   token,
+  sessionAuth = false,
   scanner,
   v4Portfolio,
   selectedPair,
@@ -60,6 +62,7 @@ export function MarketScannerBar({
   onSelectPair,
   onActivated
 }: MarketScannerBarProps): ReactNode {
+  const connected = token !== '' || sessionAuth;
   const [activatingPair, setActivatingPair] = useState<string | null>(null);
   const [actionMsg, setActionMsg] = useState<string | null>(null);
 
@@ -67,7 +70,7 @@ export function MarketScannerBar({
   const portfolioPairs = v4Portfolio?.data?.pairs ?? [];
 
   const handleActivate = async (pair: SupportedTradingPair): Promise<void> => {
-    if (token === '') return;
+    if (!connected) return;
     setActivatingPair(pair);
     setActionMsg(null);
     const ac = new AbortController();
@@ -143,7 +146,7 @@ export function MarketScannerBar({
                 <span className="text-[13px] font-mono text-[var(--text-muted)]">
                   {item.low24h !== null && item.high24h !== null
                     ? `Thấp ${fmtPrice(item.low24h)} · Cao ${fmtPrice(item.high24h)}`
-                    : token === ''
+                    : !connected
                       ? 'Cần kết nối để quét giá'
                       : 'Đang tải dữ liệu 24h…'}
                 </span>
@@ -153,7 +156,7 @@ export function MarketScannerBar({
                   <span onClick={(e) => e.stopPropagation()}>
                     <Btn
                       small
-                      disabled={token === '' || activatingPair !== null}
+                      disabled={!connected || activatingPair !== null}
                       onClick={() => void handleActivate(pairKey)}
                       title={`Chuyển bot sang giao dịch cặp ${pairKey}`}
                     >

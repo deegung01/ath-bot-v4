@@ -2,8 +2,11 @@
  * P9-4 — TẦNG GỌI API (loopback, cùng origin).
  *
  * Bất biến:
- *  - token chỉ đi qua **header** `Authorization: Bearer …` — KHÔNG query-string, KHÔNG cookie,
- *    KHÔNG localStorage, KHÔNG log ra console (brief §5 + DASHBOARD_SPEC "luật cứng");
+ *  - token chỉ đi qua **header** `Authorization: Bearer …` (hoặc cookie phiên `HttpOnly` cấp bởi
+ *    `POST /api/auth/exchange`) — KHÔNG query-string, KHÔNG localStorage, KHÔNG log ra console;
+ *  - `credentials: 'include'` để cookie phiên HttpOnly đi cùng request same-origin/loopback;
+ *  - token launcher WebView2 inject vào RAM (`window.__ATH_AUTH_TOKEN__`) chỉ đọc một chiều,
+ *    KHÔNG ghi storage, KHÔNG đưa lại vào URL;
  *  - `cache: 'no-store'` (mọi số phải là lần đọc MỚI, không phải bản sao của trình duyệt);
  *  - lỗi API là JSON `{error, detail?}` ⇒ đọc ra chữ để hiện NGAY CẠNH chỗ gây lỗi;
  *  - `AbortController` để huỷ request khi đổi token/khoá poll — không rò request rác.
@@ -11,9 +14,11 @@
 
 import type {
   ApiErrorBody,
+  AuthExchangePayload,
   BasketEvaluation,
   ConfigSummaryPayload,
   DiagnosticsPayload,
+  EncryptSecretsPayload,
   ExecutionReadinessPayload,
   FleetPayload,
   LicenseStatusPayload,
@@ -96,6 +101,55 @@ export function isAbort(e: unknown): boolean {
   return e instanceof DOMException && e.name === 'AbortError';
 }
 
+/**
+ * Đọc token launcher WebView2 inject vào RAM (`window.__ATH_AUTH_TOKEN__`).
+ * Chỉ đọc từ bộ nhớ renderer — KHÔNG localStorage, KHÔNG URL, KHÔNG ghi log.
+ */
+export function readInjectedAuthToken(): string {
+  try {
+    const value = window.__ATH_AUTH_TOKEN__;
+    return typeof value === 'string' ? value.trim() : '';
+  } catch {
+    return '';
+  }
+}
+
+/** Header xác thực: token thủ công (nếu có) đi qua `Authorization: Bearer`; không bao giờ log. */
+function authHeaders(token: string, extra: Record<string, string> = {}): Record<string, string> {
+  const headers: Record<string, string> = { accept: 'application/json', ...extra };
+  if (token !== '') headers.Authorization = `Bearer ${token}`;
+  return headers;
+}
+
+/**
+ * `POST /api/auth/exchange` — đổi one-time `auth_code` (từ `?auth_code=...`) lấy cookie phiên
+ * `HttpOnly; SameSite=Strict` (trình duyệt ngoài). Không gửi Bearer, không lưu/không log code.
+ */
+export async function exchangeAuthCode(code: string, signal: AbortSignal): Promise<AuthExchangePayload> {
+  const trimmed = code.trim();
+  if (trimmed === '') throw new ApiError(400, 'invalid_code', 'thiếu mã đổi phiên');
+  let res: Response;
+  try {
+    res = await fetch(apiUrl('/api/auth/exchange'), {
+      method: 'POST',
+      headers: { accept: 'application/json', 'content-type': 'application/json' },
+      body: JSON.stringify({ code: trimmed }),
+      credentials: 'include',
+      cache: 'no-store',
+      signal
+    });
+  } catch (e) {
+    if (isAbort(e)) throw e;
+    throw new ApiError(0, NETWORK_ERROR, e instanceof Error ? e.message : String(e));
+  }
+  if (!res.ok) throw await readErrorBody(res);
+  try {
+    return (await res.json()) as AuthExchangePayload;
+  } catch (e) {
+    throw new ApiError(res.status, UNKNOWN_API_ERROR, `body không phải JSON: ${e instanceof Error ? e.message : String(e)}`);
+  }
+}
+
 /** Lấy `{error, detail, activeJobId}` từ body lỗi; body không phải JSON lỗi ⇒ mã tổng quát. */
 async function readErrorBody(res: Response): Promise<ApiError> {
   let code = UNKNOWN_API_ERROR;
@@ -117,11 +171,16 @@ async function readErrorBody(res: Response): Promise<ApiError> {
  * AbortError (bị huỷ) hoặc `ApiError(NETWORK_ERROR)` khi không gọi được.
  */
 export async function getJson<T>(path: string, req: JsonRequest): Promise<T> {
-  const headers: Record<string, string> = { accept: 'application/json' };
-  if (req.token !== '') headers.Authorization = `Bearer ${req.token}`;
+  const headers = authHeaders(req.token);
   let res: Response;
   try {
-    res = await fetch(apiUrl(path), { method: 'GET', headers, cache: 'no-store', signal: req.signal });
+    res = await fetch(apiUrl(path), {
+      method: 'GET',
+      headers,
+      credentials: 'include',
+      cache: 'no-store',
+      signal: req.signal
+    });
   } catch (e) {
     if (isAbort(e)) throw e;
     throw new ApiError(0, NETWORK_ERROR, e instanceof Error ? e.message : String(e));
@@ -139,11 +198,16 @@ export async function getJson<T>(path: string, req: JsonRequest): Promise<T> {
  * AbortError (bị huỷ) hoặc `ApiError(NETWORK_ERROR)` khi không gọi được.
  */
 export async function postJson<T>(path: string, req: JsonRequest): Promise<T> {
-  const headers: Record<string, string> = { accept: 'application/json' };
-  if (req.token !== '') headers.Authorization = `Bearer ${req.token}`;
+  const headers = authHeaders(req.token);
   let res: Response;
   try {
-    res = await fetch(apiUrl(path), { method: 'POST', headers, cache: 'no-store', signal: req.signal });
+    res = await fetch(apiUrl(path), {
+      method: 'POST',
+      headers,
+      credentials: 'include',
+      cache: 'no-store',
+      signal: req.signal
+    });
   } catch (e) {
     if (isAbort(e)) throw e;
     throw new ApiError(0, NETWORK_ERROR, e instanceof Error ? e.message : String(e));
@@ -329,17 +393,14 @@ export async function resetPaperAccount(
 }
 
 export async function postJsonBody<T>(path: string, body: unknown, req: JsonRequest): Promise<T> {
-  const headers: Record<string, string> = {
-    accept: 'application/json',
-    'content-type': 'application/json'
-  };
-  if (req.token !== '') headers.Authorization = `Bearer ${req.token}`;
+  const headers = authHeaders(req.token, { 'content-type': 'application/json' });
   let res: Response;
   try {
     res = await fetch(apiUrl(path), {
       method: 'POST',
       headers,
       body: JSON.stringify(body),
+      credentials: 'include',
       cache: 'no-store',
       signal: req.signal
     });
@@ -353,6 +414,11 @@ export async function postJsonBody<T>(path: string, body: unknown, req: JsonRequ
   } catch (e) {
     throw new ApiError(res.status, UNKNOWN_API_ERROR, `body không phải JSON: ${e instanceof Error ? e.message : String(e)}`);
   }
+}
+
+/** `POST /api/security/encrypt-secrets` — mã hóa tại chỗ secret plaintext trong `.env` bằng DPAPI. */
+export async function encryptSecrets(token: string, signal: AbortSignal): Promise<EncryptSecretsPayload> {
+  return postJson<EncryptSecretsPayload>('/api/security/encrypt-secrets', { token, signal });
 }
 
 export async function activateLicenseKey(

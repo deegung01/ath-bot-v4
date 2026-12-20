@@ -2061,6 +2061,7 @@ dependencies = [
  "sha2",
  "thiserror 2.0.21",
  "tokio",
+ "windows-sys 0.52.0",
  "zeroize",
 ]
 
@@ -3376,6 +3377,7 @@ version = "5.0.0"
 dependencies = [
  "bs58",
  "ed25519-dalek",
+ "engine",
  "hex",
  "k256",
  "rand 0.8.8",
@@ -6660,6 +6662,13 @@ dependencies = [
  "libc",
  "once_cell",
  "pkg-config",
+]
+
+[[package]]
+name = "xtask"
+version = "5.0.0"
+dependencies = [
+ "sha2",
 ]
 
 [[package]]

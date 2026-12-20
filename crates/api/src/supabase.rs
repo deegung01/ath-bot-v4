@@ -3,11 +3,11 @@
 //! Zero new dependencies: reuses `reqwest::blocking::Client` (called only inside `spawn_blocking`).
 
 use std::collections::BTreeMap;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use engine::chain::sanitize_rpc_error;
 use engine::db::TradeRecord;
-use engine::v3_engine::V3State;
+use engine::legacy_v3::V3State;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -42,35 +42,6 @@ fn pick_env(env: &BTreeMap<String, String>, key: &str) -> Option<String> {
         })
 }
 
-pub(crate) fn format_utc_rfc3339(now_ms: i64) -> String {
-    let secs = now_ms.max(0) / 1000;
-    let days = secs.div_euclid(86_400);
-    let sod = secs.rem_euclid(86_400);
-    let hour = sod / 3600;
-    let min = (sod % 3600) / 60;
-    let sec = sod % 60;
-
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = mp + if mp < 10 { 3 } else { -9 };
-    let year = y + if m <= 2 { 1 } else { 0 };
-    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
-}
-
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(i64::MAX as u128) as i64
-}
-
 impl SupabaseConfig {
     /// Load Supabase config from `AppState.env` first, falling back to process environment variables.
     pub fn from_env_map(env: &BTreeMap<String, String>) -> Option<Self> {
@@ -80,7 +51,9 @@ impl SupabaseConfig {
         if !(url.starts_with("http://") || url.starts_with("https://")) {
             return None;
         }
-        let key = pick_env(env, "SUPABASE_SERVICE_ROLE_KEY")?;
+        // Desktop hỗ trợ `SUPABASE_ANON_KEY` + RLS khi không có service_role key.
+        let key = pick_env(env, "SUPABASE_SERVICE_ROLE_KEY")
+            .or_else(|| pick_env(env, "SUPABASE_ANON_KEY"))?;
         Some(Self {
             url,
             service_role_key: key,
@@ -129,30 +102,6 @@ impl SupabaseConfig {
         Ok(Some(parsed))
     }
 
-    /// Upsert `V3State` into `public.v3_state` (`id = 1`).
-    pub fn upsert_v3_state(&self, state: &V3State) -> Result<(), String> {
-        let client = Self::client()?;
-        let endpoint = format!("{}/rest/v1/v3_state", self.url);
-        let body = json!({
-            "id": 1,
-            "state_json": state,
-            "updated_at": format_utc_rfc3339(now_ms()),
-        });
-        let resp = client
-            .post(&endpoint)
-            .header("apikey", &self.service_role_key)
-            .header("Authorization", format!("Bearer {}", self.service_role_key))
-            .header("Prefer", "resolution=merge-duplicates")
-            .json(&body)
-            .send()
-            .map_err(|e| format!("supabase_post_err: {}", sanitize_rpc_error(&e.to_string())))?;
-
-        if !resp.status().is_success() {
-            return Err(format!("supabase_http_{}", resp.status().as_u16()));
-        }
-        Ok(())
-    }
-
     /// Upsert a filled trade leg into `public.trades` matching `cloud/supabase/schema.sql`.
     pub fn upsert_trade(&self, t: &TradeRecord) -> Result<(), String> {
         let client = Self::client()?;
@@ -184,29 +133,6 @@ impl SupabaseConfig {
             .json(&body)
             .send()
             .map_err(|e| format!("supabase_trade_err: {}", sanitize_rpc_error(&e.to_string())))?;
-
-        if !resp.status().is_success() {
-            return Err(format!("supabase_http_{}", resp.status().as_u16()));
-        }
-        Ok(())
-    }
-
-    /// Append a structured event to `public.bot_events`.
-    pub fn log_event(&self, at_ms: i64, event: &str, payload: Value) -> Result<(), String> {
-        let client = Self::client()?;
-        let endpoint = format!("{}/rest/v1/bot_events", self.url);
-        let body = json!({
-            "at_ms": at_ms,
-            "event": event,
-            "payload": payload,
-        });
-        let resp = client
-            .post(&endpoint)
-            .header("apikey", &self.service_role_key)
-            .header("Authorization", format!("Bearer {}", self.service_role_key))
-            .json(&body)
-            .send()
-            .map_err(|e| format!("supabase_event_err: {}", sanitize_rpc_error(&e.to_string())))?;
 
         if !resp.status().is_success() {
             return Err(format!("supabase_http_{}", resp.status().as_u16()));
@@ -355,20 +281,14 @@ mod tests {
     }
 
     #[test]
-    fn utc_rfc3339_formatting_is_exact() {
-        assert_eq!(format_utc_rfc3339(0), "1970-01-01T00:00:00Z");
-        assert_eq!(format_utc_rfc3339(1_762_012_800_000), "2025-11-01T16:00:00Z");
-    }
-
-    #[test]
-    fn mock_supabase_upsert_state_trade_event_and_fetch() {
+    fn mock_supabase_fetch_v3_state_and_upsert_trade() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let captured: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
         let captured_srv = Arc::clone(&captured);
 
         let handle = std::thread::spawn(move || {
-            for idx in 0..5 {
+            for idx in 0..3 {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut buf = [0u8; 8192];
                 let n = stream.read(&mut buf).unwrap();
@@ -380,7 +300,7 @@ mod tests {
                     .unwrap()
                     .push((first_line.clone(), req.clone(), body));
 
-                let (status, resp_body) = if idx == 4 {
+                let (status, resp_body) = if idx == 2 {
                     ("503 Service Unavailable", r#"{"message":"down"}"#)
                 } else if first_line.starts_with("GET /rest/v1/v3_state") {
                     (
@@ -402,18 +322,6 @@ mod tests {
             url: format!("http://{addr}"),
             service_role_key: "sb_test_key_do_not_leak".to_string(),
         };
-        let st = V3State {
-            active: true,
-            entry_px: 2500.0,
-            peak_px: 2600.0,
-            hard_sl_px: 2412.5,
-            last_bar_h: 500,
-            equity_usd: 1020.0,
-            entry_notional_usd: 950.0,
-            open_cycle_id: Some("v3-500".to_string()),
-            ..Default::default()
-        };
-        sb.upsert_v3_state(&st).unwrap();
         let fetched = sb.fetch_v3_state().unwrap().unwrap();
         assert_eq!(fetched.entry_px, 2500.0);
         assert_eq!(fetched.last_bar_h, 500);
@@ -438,21 +346,17 @@ mod tests {
             note: Some("V3 PAPER BUY".to_string()),
         };
         sb.upsert_trade(&tr).unwrap();
-        sb.log_event(1_762_012_800_000, "V3_BUY", json!({"px": 2500.0}))
-            .unwrap();
 
-        let err = sb.upsert_v3_state(&st).unwrap_err();
+        let err = sb.upsert_trade(&tr).unwrap_err();
         assert_eq!(err, "supabase_http_503");
         assert!(!err.contains("sb_test_key_do_not_leak"));
 
         handle.join().unwrap();
         let logs = captured.lock().unwrap();
-        assert!(logs[0].0.starts_with("POST /rest/v1/v3_state"));
-        assert!(logs[0].1.to_ascii_lowercase().contains("prefer: resolution=merge-duplicates"));
-        assert!(logs[0].2.contains("\"updated_at\""));
+        assert!(logs[0].0.starts_with("GET /rest/v1/v3_state"));
+        assert!(logs[1].0.starts_with("POST /rest/v1/trades"));
+        assert!(logs[1].2.contains("\"trade_id\":\"v3-500-BUY\""));
         assert!(logs[2].0.starts_with("POST /rest/v1/trades"));
-        assert!(logs[2].2.contains("\"trade_id\":\"v3-500-BUY\""));
-        assert!(logs[3].0.starts_with("POST /rest/v1/bot_events"));
     }
 
     #[test]

@@ -23,6 +23,13 @@ base64 = "0.23"
 sha2 = "0.10"
 zeroize = "1.9"
 
+# Phase 2.1 — Windows DPAPI (`secret_store.rs`): CryptProtectData/CryptUnprotectData + LocalFree.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.52", features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+] }
+
 [dev-dependencies]
 # CHỈ dùng trong TEST: ghim sha256 của fixture vàng (§E4). Không có phép ghim này thì "khớp fixture" chỉ
 # là khớp với một file ai cũng sửa được ⇒ sửa gold là test xanh im lặng (đúng lớp lỗi đã xảy ra với một

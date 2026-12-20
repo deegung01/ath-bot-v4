@@ -522,20 +522,18 @@ pub struct RuntimeConfigPatch {
 }
 
 fn build_config_summary(state: &AppState, overrides: &crate::app::V3RuntimeOverrides) -> Value {
-    let mut cfg = engine::v3_engine::V3Config::from_env(&state.env);
-    overrides.apply_to_v3_config(&mut cfg);
-    let capital_mode = match cfg.capital_mode {
-        engine::v3_engine::CapitalMode::Auto => "AUTO",
-        engine::v3_engine::CapitalMode::Manual => "MANUAL",
-    };
+    let cfg = engine::legacy_v3::LegacyRuntimeConfig::from_env(&state.env);
+    let capital_mode = overrides.capital_mode;
     let strategy_profile = overrides.strategy_profile_label.as_str();
-    let order_size_pct_100 = (cfg.order_size_pct.clamp(0.05, 0.95) * 1000.0).round() / 10.0;
-    let eff_size_pct = match cfg.capital_mode {
-        engine::v3_engine::CapitalMode::Auto => {
-            (engine::v3_engine::adaptive_order_size_pct(1_000.0, 0) * 1000.0).round() / 10.0
+    let order_size_pct_100 =
+        (overrides.order_size_pct.clamp(0.05, 0.95) * 1000.0).round() / 10.0;
+    let eff_size_pct = match capital_mode {
+        engine::legacy_v3::CapitalMode::Auto => {
+            (engine::legacy_v3::adaptive_order_size_pct(1_000.0, 0) * 1000.0).round() / 10.0
         }
-        engine::v3_engine::CapitalMode::Manual => order_size_pct_100,
+        engine::legacy_v3::CapitalMode::Manual => order_size_pct_100,
     };
+    let security = state.security_json();
     json!({
         "network": overrides.network_enum().as_str(),
         "mode": state.config.mode.as_str(),
@@ -543,14 +541,14 @@ fn build_config_summary(state: &AppState, overrides: &crate::app::V3RuntimeOverr
         "strategyVersion": overrides.normalized_strategy_version(),
         "tradingPair": overrides.trading_pair,
         "strategyProfile": strategy_profile,
-        "capitalMode": capital_mode,
+        "capitalMode": capital_mode.as_str(),
         "orderSizePct": order_size_pct_100,
         "effectiveOrderSizePct": eff_size_pct,
-        "hardSlBps": cfg.hard_sl_bps,
-        "trailActivateBps": cfg.trail_activate_bps,
-        "trailDistanceBps": cfg.trail_distance_bps,
+        "hardSlBps": overrides.hard_sl_bps.clamp(100.0, 1500.0),
+        "trailActivateBps": overrides.trail_activate_bps.clamp(100.0, 2000.0),
+        "trailDistanceBps": overrides.trail_distance_bps.clamp(100.0, 1500.0),
         "maxSlippageBps": cfg.max_slippage_bps,
-        "maxGasUsd": cfg.max_gas_usd_per_tx,
+        "maxGasUsd": overrides.max_gas_usd.clamp(0.005, 1.0),
         "targetVolPct": overrides.target_vol_pct,
         "kellyFraction": overrides.kelly_fraction,
         "solanaJitoEnabled": overrides.solana_jito_enabled,
@@ -560,6 +558,11 @@ fn build_config_summary(state: &AppState, overrides: &crate::app::V3RuntimeOverr
         "cloudMode": state.cloud_mode,
         "supabaseEnabled": SupabaseConfig::from_env_map(&state.env).is_some(),
         "telegramEnabled": state.env_str("TELEGRAM_BOT_TOKEN").is_some(),
+        // Phase 2.1: cảnh báo bảo mật (camelCase, chỉ TÊN khoá — không bao giờ chứa giá trị secret).
+        "plaintextSecretsDetected": security["plaintextSecretsDetected"],
+        "serviceRoleInDesktop": security["serviceRoleInDesktop"],
+        "supabaseAnonKeyConfigured": security["supabaseAnonKeyConfigured"],
+        "security": security,
     })
 }
 
@@ -659,8 +662,8 @@ pub async fn config_runtime_handler(
     if let Some(ref cm_raw) = patch.capital_mode {
         let up = cm_raw.trim().to_ascii_uppercase();
         next.capital_mode = match up.as_str() {
-            "AUTO" => engine::v3_engine::CapitalMode::Auto,
-            "MANUAL" => engine::v3_engine::CapitalMode::Manual,
+            "AUTO" => engine::legacy_v3::CapitalMode::Auto,
+            "MANUAL" => engine::legacy_v3::CapitalMode::Manual,
             _ => {
                 return bad_request(
                     "invalid_runtime_config",
@@ -1006,7 +1009,7 @@ mod tests {
         let reloaded = crate::app::V3RuntimeOverrides::load_with_sqlite(&state.env, &state.db_path());
         assert_eq!(reloaded.network, "solana");
         assert_eq!(reloaded.trading_pair, "SOL-USDT");
-        assert_eq!(reloaded.strategy_profile, engine::v3_engine::StrategyProfile::Hybrid);
+        assert_eq!(reloaded.strategy_profile, "HYBRID");
         assert_eq!(reloaded.strategy_profile_label, "HYBRID");
         assert!((reloaded.target_vol_pct - 22.0).abs() < 1e-9);
         assert!(reloaded.solana_jito_enabled);

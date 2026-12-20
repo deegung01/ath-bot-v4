@@ -2,6 +2,7 @@ import { useEffect, useState, type ReactNode } from 'react';
 
 import {
   describeFailure,
+  encryptSecrets,
   ENV_API_BASE,
   fetchDiagnostics,
   fetchExecutionReadiness,
@@ -37,6 +38,8 @@ import type {
 
 export interface ServiceCenterViewProps {
   readonly token: string;
+  /** `true` khi đã đăng nhập bằng cookie phiên HttpOnly (không có Bearer token trong RAM). */
+  readonly sessionAuth?: boolean;
   readonly license: Poll<LicenseStatusPayload>;
   readonly onRefreshAll: () => void;
   readonly onBack: () => void;
@@ -56,15 +59,20 @@ ALTER TABLE public.pair_states ENABLE ROW LEVEL SECURITY; ALTER TABLE public.ord
 
 export function ServiceCenterView({
   token,
+  sessionAuth = false,
   license,
   onRefreshAll,
   onBack,
   lite = false,
   network = null
 }: ServiceCenterViewProps): ReactNode {
+  const connected = token !== '' || sessionAuth;
   const [endpointDraft, setEndpointDraft] = useState<string>(() => getApiBase());
   const [endpointMsg, setEndpointMsg] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [encrypting, setEncrypting] = useState(false);
+  const [securityMsg, setSecurityMsg] = useState<string | null>(null);
+  const [securityErr, setSecurityErr] = useState<string | null>(null);
 
   const [serviceInfo, setServiceInfo] = useState<ServiceInfoPayload | null>(null);
   const [configSummary, setConfigSummary] = useState<ConfigSummaryPayload | null>(null);
@@ -109,7 +117,7 @@ export function ServiceCenterView({
   };
 
   const loadFleet = (): void => {
-    if (token === '') return;
+    if (!connected) return;
     setFleetLoading(true);
     const controller = new AbortController();
     fetchFleetInstances(token, controller.signal)
@@ -229,7 +237,7 @@ export function ServiceCenterView({
   };
 
   const loadConfigSummary = (): void => {
-    if (token === '') {
+    if (!connected) {
       setConfigSummary(null);
       setConfigError(null);
       return;
@@ -249,7 +257,7 @@ export function ServiceCenterView({
   };
 
   const handleApplyHotConfig = async (): Promise<void> => {
-    if (token === '') return;
+    if (!connected) return;
     setHotSaving(true);
     setHotMsg(null);
     const controller = new AbortController();
@@ -286,7 +294,7 @@ export function ServiceCenterView({
   };
 
   const loadReadiness = (): void => {
-    if (token === '') {
+    if (!connected) {
       setReadiness(null);
       return;
     }
@@ -299,13 +307,13 @@ export function ServiceCenterView({
   };
 
   useEffect(() => {
-    if (token !== '') loadFleet();
-  }, [token, endpointDraft]);
+    if (connected) loadFleet();
+  }, [token, endpointDraft, connected]);
 
   // Rổ khuyến nghị cho nút "Áp dụng rổ khuyến nghị". Server cũ (404) hay lỗi mạng ⇒ không có nút,
   // mọi khối khác của trang vẫn chạy như cũ.
   useEffect(() => {
-    if (token === '') return undefined;
+    if (!connected) return undefined;
     const ac = new AbortController();
     fetchV4PortfolioPresets(token, ac.signal)
       .then((data): void => {
@@ -317,14 +325,14 @@ export function ServiceCenterView({
         if (isAbort(e)) return;
       });
     return () => ac.abort();
-  }, [token, endpointDraft]);
+  }, [token, endpointDraft, connected]);
 
   useEffect(() => {
     loadReadiness();
-  }, [token, endpointDraft]);
+  }, [token, endpointDraft, connected]);
 
   useEffect(() => {
-    if (token === '') {
+    if (!connected) {
       setConfigSummary(null);
       setConfigError(null);
       return undefined;
@@ -342,7 +350,42 @@ export function ServiceCenterView({
       })
       .finally(() => setConfigLoading(false));
     return () => controller.abort();
-  }, [token, endpointDraft]);
+  }, [token, endpointDraft, connected]);
+
+  // Phase 2.1 — mã hóa tại chỗ secret plaintext trong `.env` (DPAPI) rồi đọc lại config summary.
+  const handleEncryptSecrets = async (): Promise<void> => {
+    if (encrypting || !connected) return;
+    setEncrypting(true);
+    setSecurityMsg(null);
+    setSecurityErr(null);
+    const controller = new AbortController();
+    try {
+      const result = await encryptSecrets(token, controller.signal);
+      const remaining = result.remainingPlaintextKeys ?? [];
+      const encrypted = result.encryptedKeys ?? [];
+      if (remaining.length > 0) {
+        setSecurityErr(`Đã mã hóa ${encrypted.length} khoá nhưng còn plaintext: ${remaining.join(', ')}`);
+      } else {
+        setSecurityMsg(`Đã mã hóa ${encrypted.length} secret bằng Windows DPAPI.`);
+      }
+      try {
+        const refreshed = await fetchRuntimeConfig(token, controller.signal);
+        setConfigSummary(refreshed);
+        syncHotDraftFromSummary(refreshed);
+      } catch (e) {
+        if (!isAbort(e)) {
+          setSecurityErr(`Đã mã hóa xong nhưng không đọc lại được cấu hình: ${describeFailure(toFailure(e))}`);
+        }
+      }
+      onRefreshAll();
+    } catch (e) {
+      if (!isAbort(e)) {
+        setSecurityErr(`Không mã hóa được secret: ${describeFailure(toFailure(e))}`);
+      }
+    } finally {
+      setEncrypting(false);
+    }
+  };
 
   const handleApplyEndpoint = (target: string): void => {
     setApiBase(target);
@@ -378,6 +421,13 @@ export function ServiceCenterView({
   const activeTier = lic?.planTier ?? 'FULL';
   const isSolana = String(network ?? configSummary?.network ?? '').toLowerCase().includes('solana');
   const pairOptions = pairsForNetwork(configSummary?.network ?? network ?? '');
+  // Phase 2.1 — cờ cảnh báo bảo mật từ /api/config/summary (chỉ tên khoá, không có giá trị secret).
+  const security = configSummary?.security ?? null;
+  const plaintextDetected =
+    configSummary?.plaintextSecretsDetected === true || security?.plaintextSecretsDetected === true;
+  const plaintextKeys = security?.plaintextSecretKeys ?? [];
+  const serviceRoleInDesktop =
+    configSummary?.serviceRoleInDesktop === true || security?.serviceRoleInDesktop === true;
 
   // Pair Selection Advisor cho cặp đang chọn (POST /evaluate-basket, debounce 300 ms trong hook).
   const advisor = useBasketAdvisor(token, [hotPair]);
@@ -664,14 +714,14 @@ export function ServiceCenterView({
     </>
   ) : (
     <div className="svc-hint">
-      {token === ''
+      {!connected
         ? 'Nhập API Token để kiểm tra 6 chốt an toàn trước khi bật LIVE.'
         : 'Đang đọc /api/execution/readiness…'}
     </div>
   );
 
   const readinessBtn = (
-    <Btn kind="normal" small disabled={readinessLoading || token === ''} onClick={loadReadiness}>
+    <Btn kind="normal" small disabled={readinessLoading || !connected} onClick={loadReadiness}>
       {readinessLoading ? 'Đang kiểm tra…' : 'Kiểm tra lại'}
     </Btn>
   );
@@ -691,6 +741,55 @@ export function ServiceCenterView({
           ← Quay lại Tổng quan
         </Btn>
       </div>
+
+      {/* Cảnh báo bảo mật Phase 2.1 — chỉ hiện khi có cờ thật từ config summary */}
+      {plaintextDetected || serviceRoleInDesktop ? (
+        <div className="flex flex-col gap-2 min-w-0" aria-label="Cảnh báo bảo mật">
+          {plaintextDetected ? (
+            <section className="svc-banner warn" role="alert">
+              <div className="svc-banner-body">
+                <span className="svc-banner-title">Phát hiện secret đang lưu plaintext trong .env</span>
+                <p className="svc-banner-text">
+                  {plaintextKeys.length > 0 ? `Khoá: ${plaintextKeys.join(', ')}. ` : ''}
+                  Mã hóa bằng Windows DPAPI để khoá không còn nằm dạng chữ thường trên đĩa.
+                </p>
+              </div>
+              <div className="svc-banner-actions">
+                <Btn
+                  kind="primary"
+                  small
+                  disabled={encrypting || !connected}
+                  onClick={() => void handleEncryptSecrets()}
+                >
+                  {encrypting ? 'Đang mã hóa…' : 'Mã hóa secret ngay'}
+                </Btn>
+              </div>
+            </section>
+          ) : null}
+          {serviceRoleInDesktop ? (
+            <section className="svc-banner danger" role="alert">
+              <div className="svc-banner-body">
+                <span className="svc-banner-title">Rủi ro cao: SUPABASE_SERVICE_ROLE_KEY trong chế độ desktop</span>
+                <p className="svc-banner-text">
+                  Khoá service_role bỏ qua Row Level Security. Desktop chỉ nên dùng SUPABASE_ANON_KEY + RLS — hãy xoá
+                  khoá này khỏi .env.
+                </p>
+              </div>
+            </section>
+          ) : null}
+        </div>
+      ) : null}
+
+      {securityMsg !== null ? (
+        <div className="svc-msg" role="status" aria-live="polite">
+          {securityMsg}
+        </div>
+      ) : null}
+      {securityErr !== null ? (
+        <p className="msg err m-0" role="alert">
+          {securityErr}
+        </p>
+      ) : null}
 
       {/* Hàng 1: Kết nối Hybrid (Local <-> Cloud) */}
       {lite ? null : (
@@ -741,22 +840,22 @@ export function ServiceCenterView({
         <div className="svc-config-head">
           <div className="svc-config-title">
             <h3 className="svc-h3">Cấu hình Bot</h3>
-            <Pill tone={configSummary ? 'ok' : token === '' ? 'warn' : 'bad'}>
+            <Pill tone={configSummary ? 'ok' : !connected ? 'warn' : 'bad'}>
               {configSummary
                 ? `${configSummary.network.toUpperCase()} · ${configSummary.mode} · ${configSummary.tradingPair ?? hotPair} · Xoay vòng 1D`
-                : token === ''
+                : !connected
                   ? 'CHƯA NẠP TOKEN'
                   : 'CHƯA ĐỌC ĐƯỢC'}
             </Pill>
           </div>
           <div className="svc-config-actions">
-            <Btn kind="normal" small disabled={configLoading || token === ''} onClick={loadConfigSummary}>
+            <Btn kind="normal" small disabled={configLoading || !connected} onClick={loadConfigSummary}>
               {configLoading ? 'Đang đọc…' : 'Đọc lại'}
             </Btn>
             <Btn
               kind="primary"
               small
-              disabled={hotSaving || token === ''}
+              disabled={hotSaving || !connected}
               onClick={() => void handleApplyHotConfig()}
             >
               {hotSaving ? 'Đang áp dụng…' : 'Áp dụng ngay'}
@@ -837,13 +936,13 @@ export function ServiceCenterView({
             <Pill tone="default">{fleet ? (fleet.source ?? 'local').toUpperCase() : 'CHƯA NẠP TOKEN'}</Pill>
           </div>
           <div className="flex items-center gap-2 flex-wrap">
-            <Btn kind="normal" small disabled={fleetLoading || token === ''} onClick={loadFleet}>
+            <Btn kind="normal" small disabled={fleetLoading || !connected} onClick={loadFleet}>
               {fleetLoading ? 'Đang tải…' : 'Làm mới Fleet'}
             </Btn>
             <Btn
               kind="normal"
               small
-              disabled={diagLoading || token === ''}
+              disabled={diagLoading || !connected}
               onClick={() => void handleDownloadDiagnostics()}
             >
               {diagLoading ? 'Đang tạo gói…' : 'Tải Diagnostics (.json)'}
@@ -876,7 +975,7 @@ export function ServiceCenterView({
           </div>
         ) : (
           <div className="text-xs text-[var(--text-muted)]">
-            {token === '' ? 'Nhập API Token ở thanh trên để xem danh sách máy đang chạy.' : 'Chưa có máy nào đồng bộ heartbeat.'}
+            {!connected ? 'Nhập API Token ở thanh trên để xem danh sách máy đang chạy.' : 'Chưa có máy nào đồng bộ heartbeat.'}
           </div>
         )}
       </section>

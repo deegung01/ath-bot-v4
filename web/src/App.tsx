@@ -12,15 +12,26 @@
  *  4. **Chi tiết đầy đủ** giữ nguyên MỌI khối neo `id` (#status #latency #pool #prices #volume #liquidity
  *     #chart #swap #ledger #alerts #notes) — mỗi khối được bọc trong `.card`, bảng kiểu mẫu.
  *
- * Sở hữu duy nhất của file này: **token trong bộ nhớ**, tham số truy vấn (khung nến `tf`, khoảng sổ lệnh
- * `range`) và **các nhịp poll**: `/health` + `/api/status` + `/api/market` + `/api/ledger` 3 s ·
- * `/api/candles` 60 s hoặc ngay khi đổi `tf` · `/api/alerts` 15 s; tab ẩn ⇒ bộ đếm chung TẠM DỪNG (`poll.ts`).
+ * Sở hữu duy nhất của file này: **auth trong bộ nhớ** (`window.__ATH_AUTH_TOKEN__` do launcher
+ * WebView2 inject RAM, legacy `#token=`, hoặc phiên cookie HttpOnly từ `?auth_code=...` →
+ * `POST /api/auth/exchange`; KHÔNG localStorage, KHÔNG token trong URL, KHÔNG log), tham số truy vấn
+ * (khung nến `tf`, khoảng sổ lệnh `range`) và **các nhịp poll**: `/health` + `/api/status` +
+ * `/api/market` + `/api/ledger` 3 s · `/api/candles` 60 s hoặc ngay khi đổi `tf` · `/api/alerts` 15 s;
+ * tab ẩn ⇒ bộ đếm chung TẠM DỪNG (`poll.ts`).
  */
 
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 
 import { Header, type DashboardTab } from './Header';
-import { describeFailure, getApiBase, updateRuntimeConfig } from './api';
+import {
+  describeFailure,
+  exchangeAuthCode,
+  getApiBase,
+  isAbort,
+  readInjectedAuthToken,
+  toFailure,
+  updateRuntimeConfig
+} from './api';
 import { CANDLE_BARS } from './chart/tv';
 import { DecisionCard } from './components/DecisionCard';
 import { EventLogTicker } from './components/EventLogTicker';
@@ -93,8 +104,14 @@ function useClockMs(periodMs = 1000): number {
 
 export default function App(): ReactNode {
   // Token: CHỈ trong bộ nhớ của phiên này. `draft` là ô nhập, `token` là giá trị đã ÁP DỤNG.
-  const [draft, setDraft] = useState('');
-  const [token, setToken] = useState('');
+  // Nguồn: (1) `window.__ATH_AUTH_TOKEN__` launcher WebView2 inject RAM, (2) legacy `#token=`
+  // (đọc rồi xoá khỏi URL), (3) ô nhập thủ công. Không ghi localStorage, không để token lại URL.
+  const [draft, setDraft] = useState<string>(() => readInjectedAuthToken());
+  const [token, setToken] = useState<string>(() => readInjectedAuthToken());
+  // Phiên cookie HttpOnly (mở bằng trình duyệt ngoài qua `?auth_code=...` → POST /api/auth/exchange).
+  const [cookieSession, setCookieSession] = useState(false);
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
+  const authBootstrappedRef = useRef(false);
   const [selectedNetwork, setSelectedNetwork] = useState<string | null>(null);
   const [chartPair, setChartPair] = useState<SupportedTradingPair | null>(null);
   const [tf, setTf] = useState('4H');
@@ -106,24 +123,58 @@ export default function App(): ReactNode {
   const isOverview = activeTab === 'overview';
   const needsLiveMarket = isOverview || activeTab === 'telemetry';
 
+  const authenticated = token !== '' || cookieSession;
+  const pollAuth = { sessionAuth: cookieSession };
+
   const clearUrlHashIfPresent = (): void => {
     if (window.location.hash && window.location.hash !== '') {
       window.history.replaceState(null, '', window.location.pathname + window.location.search);
     }
   };
 
-  // Zero-Token Auto-Login: `#token=<TOKEN>` do Launcher mở → nạp vào bộ nhớ phiên,
-  // dọn ngay khỏi URL/history (replaceState), KHÔNG chuyển tab telemetry cho hash này.
+  // Bootstrap đăng nhập 1 lần khi tải trang (ref chặn StrictMode double-invoke đổi mã 2 lần):
+  //  1. `window.__ATH_AUTH_TOKEN__` (launcher WebView2 inject RAM) — ưu tiên;
+  //  2. `#token=<TOKEN>` legacy → nạp RAM rồi xoá khỏi URL/history;
+  //  3. `?auth_code=<one-time>` → POST /api/auth/exchange (cookie HttpOnly) rồi xoá query khỏi URL.
+  // Tuyệt đối không log token/code, không ghi localStorage.
   useEffect(() => {
+    if (authBootstrappedRef.current) return;
+    authBootstrappedRef.current = true;
+
+    const injected = readInjectedAuthToken();
+    if (injected !== '') {
+      setToken(injected);
+      setDraft(injected);
+    }
+
     const initialHash = window.location.hash;
     if (initialHash.startsWith('#token=')) {
       const value = decodeURIComponent(initialHash.slice('#token='.length));
-      if (value !== '') {
+      if (value !== '' && injected === '') {
         setToken(value);
         setDraft(value);
       }
       window.history.replaceState(null, '', window.location.pathname + window.location.search);
     }
+
+    const params = new URLSearchParams(window.location.search);
+    const authCode = params.get('auth_code');
+    if (authCode === null) return;
+    // Xoá mã một lần khỏi URL/history NGAY trước khi gọi mạng.
+    params.delete('auth_code');
+    const cleanQuery = params.toString();
+    const cleanHash = window.location.hash.startsWith('#token=') ? '' : window.location.hash;
+    const cleanUrl = `${window.location.pathname}${cleanQuery === '' ? '' : `?${cleanQuery}`}${cleanHash}`;
+    window.history.replaceState(null, '', cleanUrl);
+    exchangeAuthCode(authCode, new AbortController().signal)
+      .then(() => {
+        setCookieSession(true);
+        setAuthNotice(null);
+      })
+      .catch((e: unknown) => {
+        if (isAbort(e)) return;
+        setAuthNotice(`Không đổi được mã đăng nhập một lần: ${describeFailure(toFailure(e))}`);
+      });
   }, []);
 
   // Bắt sự kiện đổi hash (#swap, #status, #chart...) để tự chuyển tab tương ứng mà không mất link neo
@@ -145,26 +196,37 @@ export default function App(): ReactNode {
     return () => window.removeEventListener('hashchange', handleHash);
   }, []);
 
-  const health = usePoll<HealthPayload>('/health', HEALTH_POLL_MS, token, { publicAccess: true });
-  const status = usePoll<DashboardStatus>('/api/status', STATUS_POLL_MS, token);
+  const health = usePoll<HealthPayload>('/health', HEALTH_POLL_MS, token, {
+    publicAccess: true,
+    sessionAuth: cookieSession
+  });
+  const status = usePoll<DashboardStatus>('/api/status', STATUS_POLL_MS, token, pollAuth);
   const market = usePoll<MarketPayload>(
     needsLiveMarket || activeTab === 'swap' ? '/api/market' : null,
     MARKET_POLL_MS,
-    token
+    token,
+    pollAuth
   );
   const ledger = usePoll<LedgerPayload>(
     needsLiveMarket || activeTab === 'swap'
       ? `/api/ledger?range=${encodeURIComponent(range)}&limit=${LEDGER_LIMIT}`
       : null,
     LEDGER_POLL_MS,
-    token
+    token,
+    pollAuth
   );
   // Đọc danh sách cặp/cấu hình trước để chọn đúng cặp mặc định theo runtime (không đoán cứng CBBTC-USDT).
-  const scanner = usePoll<MarketScannerPayload>(isOverview ? '/api/market/scanner' : null, ALERTS_POLL_MS, token);
+  const scanner = usePoll<MarketScannerPayload>(
+    isOverview ? '/api/market/scanner' : null,
+    ALERTS_POLL_MS,
+    token,
+    pollAuth
+  );
   const configSummary = usePoll<ConfigSummaryPayload>(
     isOverview || activeTab === 'swap' ? '/api/config/summary' : null,
     SLOW_META_POLL_MS,
-    token
+    token,
+    pollAuth
   );
   const activePair = configSummary.data?.tradingPair ?? scanner.data?.activePair ?? 'ETH-USDT';
   const pairReady = chartPair !== null || configSummary.data !== null || scanner.data !== null;
@@ -175,26 +237,51 @@ export default function App(): ReactNode {
       ? `/api/candles?tf=${encodeURIComponent(tf)}&bars=${CANDLE_BARS}&pair=${encodeURIComponent(effectivePair)}`
       : null,
     CANDLES_POLL_MS,
-    token
+    token,
+    pollAuth
   );
-  const alerts = usePoll<AlertsPayload>(needsLiveMarket ? '/api/alerts' : null, ALERTS_POLL_MS, token);
+  const alerts = usePoll<AlertsPayload>(needsLiveMarket ? '/api/alerts' : null, ALERTS_POLL_MS, token, pollAuth);
   const v4Signal = usePoll<V4SignalPayload>(
     (needsLiveMarket || activeTab === 'swap') && pairReady
       ? `/api/v4/signal?pair=${encodeURIComponent(effectivePair)}`
       : null,
     MARKET_POLL_MS,
-    token
+    token,
+    pollAuth
   );
-  const v4Portfolio = usePoll<V4PortfolioPayload>(isOverview ? '/api/v4/portfolio' : null, STATUS_POLL_MS, token);
-  const orders = usePoll<OrdersPayload>(isOverview ? `/api/orders?limit=${LEDGER_LIMIT}` : null, LEDGER_POLL_MS, token);
+  const v4Portfolio = usePoll<V4PortfolioPayload>(
+    isOverview ? '/api/v4/portfolio' : null,
+    STATUS_POLL_MS,
+    token,
+    pollAuth
+  );
+  const orders = usePoll<OrdersPayload>(
+    isOverview ? `/api/orders?limit=${LEDGER_LIMIT}` : null,
+    LEDGER_POLL_MS,
+    token,
+    pollAuth
+  );
   const license = usePoll<LicenseStatusPayload>(
     isOverview || activeTab === 'service' ? '/api/license/status' : null,
     SLOW_META_POLL_MS,
-    token
+    token,
+    pollAuth
   );
-  const readiness = usePoll<ExecutionReadinessPayload>(isOverview ? '/api/execution/readiness' : null, SLOW_META_POLL_MS, token);
+  const readiness = usePoll<ExecutionReadinessPayload>(
+    isOverview ? '/api/execution/readiness' : null,
+    SLOW_META_POLL_MS,
+    token,
+    pollAuth
+  );
 
   const unauthorized = status.error !== null && status.error.status === 401 ? describeFailure(status.error) : null;
+
+  // Cookie phiên hết hạn/thu hồi ⇒ về màn kết nối thay vì poll 401 liên tục.
+  useEffect(() => {
+    if (cookieSession && status.error !== null && status.error.status === 401) {
+      setCookieSession(false);
+    }
+  }, [cookieSession, status.error]);
 
   /** Nút "Đọc lại" của cột trái: làm mới đúng những nguồn mà cột đó đang hiện. */
   const refreshStatus = (): void => {
@@ -211,7 +298,7 @@ export default function App(): ReactNode {
   };
   /** Đổi cặp bot đang giao dịch trực tiếp từ Tổng quan (PATCH runtime config). */
   const setTradingPair = async (pair: SupportedTradingPair): Promise<void> => {
-    if (token === '') throw new Error('Chưa kết nối API token');
+    if (!authenticated) throw new Error('Chưa kết nối API token');
     const controller = new AbortController();
     await updateRuntimeConfig(token, { tradingPair: pair }, controller.signal);
     setChartPair(pair);
@@ -344,43 +431,46 @@ export default function App(): ReactNode {
 
         <div className="v5-side-meta">
           <div className="v5-status-row">
-            <span className={`v5-dot${token === '' ? ' off' : isHalted ? ' paused' : health.error ? ' bad' : ''}`} />
+            <span className={`v5-dot${!authenticated ? ' off' : isHalted ? ' paused' : health.error ? ' bad' : ''}`} />
             <span>
-              {token === '' ? 'Chưa kết nối' : isHalted ? 'Đã dừng khẩn cấp' : health.error ? 'Mất kết nối' : 'Đang chạy tự động'}
+              {!authenticated ? 'Chưa kết nối' : isHalted ? 'Đã dừng khẩn cấp' : health.error ? 'Mất kết nối' : 'Đang chạy tự động'}
             </span>
           </div>
           <div className="v5-side-kv">
             <span>Chế độ</span>
-            <strong style={{ color: token === '' ? 'var(--text-muted)' : modeLabel === 'LIVE' ? 'var(--semantic-warning)' : 'var(--semantic-success)' }}>
-              {token === '' ? '—' : modeLabel === 'LIVE' ? 'Tiền thật (LIVE)' : 'Thử nghiệm'}
+            <strong style={{ color: !authenticated ? 'var(--text-muted)' : modeLabel === 'LIVE' ? 'var(--semantic-warning)' : 'var(--semantic-success)' }}>
+              {!authenticated ? '—' : modeLabel === 'LIVE' ? 'Tiền thật (LIVE)' : 'Thử nghiệm'}
             </strong>
           </div>
           <div className="v5-side-kv">
             <span>Mạng</span>
-            <strong>{token === '' ? '—' : netLabel}</strong>
+            <strong>{!authenticated ? '—' : netLabel}</strong>
           </div>
           <div className="v5-side-kv">
             <span>Phí mạng</span>
-            <strong>{token === '' ? '—' : networkFeeText}</strong>
+            <strong>{!authenticated ? '—' : networkFeeText}</strong>
           </div>
         </div>
       </aside>
 
       <div className="v5-main">
         <div className="v5-container">
-          {(proMode || token === '') ? (
+          {(proMode || !authenticated) ? (
             <Header
             draft={draft}
             onDraft={setDraft}
             onApply={(value) => {
               setToken(value);
               setDraft(value);
+              setCookieSession(false);
+              setAuthNotice(null);
             }}
             onClear={() => {
               setToken('');
               setDraft('');
+              setCookieSession(false);
             }}
-            applied={token !== ''}
+            applied={authenticated}
             token={token}
             onHalted={refreshStatus}
             unauthorized={unauthorized}
@@ -429,7 +519,7 @@ export default function App(): ReactNode {
           ) : null}
           <main className="main">
         {/* TAB 1: TỔNG QUAN — Lite-First (mặc định gọn 4 khối) | Pro Mode (đầy đủ quant & controls) */}
-        {activeTab === 'overview' && token === '' && (
+        {activeTab === 'overview' && !authenticated && (
           <section className="card p-6 flex flex-col gap-3 max-w-2xl mx-auto my-6" aria-label="Hướng dẫn kết nối nhanh">
             <h2 className="text-base font-bold m-0 text-[var(--text-primary)]">
               Chào mừng đến với ATH Bot
@@ -441,13 +531,16 @@ export default function App(): ReactNode {
               <li>Mở <strong>ATH-Bot.exe</strong> và bấm <strong>&quot;Mở Dashboard&quot;</strong> — app tự đăng nhập, không cần dán mã.</li>
               <li>Nếu mở Dashboard thủ công bằng trình duyệt: bấm <strong>&quot;Chép mã đăng nhập&quot;</strong> trong ATH-Bot.exe, dán vào ô <strong>Kết nối API</strong> ở trên rồi bấm <strong>Áp dụng</strong>.</li>
             </ol>
+            {authNotice !== null ? (
+              <p className="msg err m-0" role="alert">{authNotice}</p>
+            ) : null}
             <p className="text-xs m-0 text-[var(--text-muted)]">
               Mặc định bot chạy ở chế độ <strong>Thử nghiệm (PAPER)</strong> — hoàn toàn an toàn, không dùng tiền thật.
             </p>
           </section>
         )}
 
-        {activeTab === 'overview' && token !== '' && !proMode && (
+        {activeTab === 'overview' && authenticated && !proMode && (
           <OverviewV5
             status={status}
             ledger={ledger}
@@ -469,10 +562,11 @@ export default function App(): ReactNode {
           />
         )}
 
-        {activeTab === 'overview' && token !== '' && proMode && (
+        {activeTab === 'overview' && authenticated && proMode && (
           <>
             <PortfolioHeroStrip
               token={token}
+              sessionAuth={cookieSession}
               status={status}
               ledger={ledger}
               v4Portfolio={v4Portfolio}
@@ -489,6 +583,7 @@ export default function App(): ReactNode {
             />
             <MarketScannerBar
               token={token}
+              sessionAuth={cookieSession}
               scanner={scanner}
               v4Portfolio={v4Portfolio}
               selectedPair={effectivePair}
@@ -555,6 +650,7 @@ export default function App(): ReactNode {
                   <section className="card pro-side-stack" aria-label="Cấu hình nhanh và tài khoản">
                     <QuickPresetsCard
                       token={token}
+                      sessionAuth={cookieSession}
                       configSummary={configSummary.data}
                       onApplied={() => {
                         configSummary.refresh();
@@ -679,6 +775,7 @@ export default function App(): ReactNode {
         {activeTab === 'simulator' && (
           <V4SimulatorView
             token={token}
+            sessionAuth={cookieSession}
             defaultPair={activePair}
             network={status.data?.network ?? configSummary.data?.network ?? null}
             onBack={() => {
@@ -693,6 +790,7 @@ export default function App(): ReactNode {
         {activeTab === 'service' && (
           <ServiceCenterView
             token={token}
+            sessionAuth={cookieSession}
             license={license}
             lite={!proMode}
             network={status.data?.network ?? null}
@@ -716,7 +814,7 @@ export default function App(): ReactNode {
 
         <footer className="rules">
           {proMode
-            ? `Nguyên tắc an toàn: Kết nối ${getApiBase() === '' ? 'loopback 127.0.0.1' : getApiBase()} · Token chỉ lưu trong bộ nhớ phiên (Authorization header) · Mọi số liệu kèm nguồn và mốc thời gian thực.`
+            ? `Nguyên tắc an toàn: Kết nối ${getApiBase() === '' ? 'loopback 127.0.0.1' : getApiBase()} · Token chỉ ở bộ nhớ phiên (Authorization) hoặc cookie HttpOnly · Không lưu localStorage/URL.`
             : 'ATH Bot chạy cục bộ trên máy của bạn · Dữ liệu lưu trực tiếp trên máy, không gửi ra ngoài.'}
         </footer>
           </main>

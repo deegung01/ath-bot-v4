@@ -1,14 +1,21 @@
 //! settings.rs — Settings DTO, strict security validation, and atomic .env persistence.
 //! Enforces:
 //! - NETWORK: Strictly "Arbitrum One" or "Solana".
+//! - Sensitive secrets (PRIVATE_KEY, SOLANA_PRIVATE_KEY, TELEGRAM_BOT_TOKEN, SUPABASE_SERVICE_ROLE_KEY)
+//!   are encrypted with Windows DPAPI (`dpapi:<base64>`) via `engine::secret_store` before being
+//!   written to `.env`. Legacy plaintext `.env` files stay readable; every save migrates them.
 //! - PRIVATE_KEY: Never sent back to UI; masked as "••••••••" when present; verifies address derivation match (fail-closed).
+//! - Desktop Supabase dùng `SUPABASE_ANON_KEY` + RLS (UI/form/DTO); `SUPABASE_SERVICE_ROLE_KEY`
+//!   vẫn được đọc/migrate tương thích ngược nhưng không còn là trường mặc định trên UI desktop.
 //! - TELEGRAM_BOT_TOKEN & SUPABASE_SERVICE_ROLE_KEY: Masked as "••••••••" on load/save; preserved when unchanged.
+//! - DASHBOARD_AUTH_TOKEN & RPC URLs are NOT secret-store keys and are never DPAPI-encrypted.
 //! - DASHBOARD_HOST: Strictly loopback ("127.0.0.1", "localhost", "::1").
 //! - DASHBOARD_AUTH_TOKEN: 32-hex crypto random token generator.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use engine::secret_store;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
@@ -17,6 +24,52 @@ use crate::keys::{derive_address, is_same_address, validate_address_for_network}
 use crate::paths::ProjectPaths;
 
 pub const MASKED_KEY: &str = "••••••••";
+
+/// `true` nếu giá trị là placeholder masked từ UI ("••••••••" hiện tại hoặc "****" kiểu cũ).
+pub fn is_masked_secret(value: &str) -> bool {
+    let trimmed = unquote_env_value(value);
+    trimmed == MASKED_KEY || trimmed == "****"
+}
+
+/// Bỏ cặp nháy bao ngoài (nếu có) khi đọc giá trị từ `.env` do người dùng tự sửa.
+fn unquote_env_value(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 {
+        let bytes = trimmed.as_bytes();
+        let (first, last) = (bytes[0], bytes[bytes.len() - 1]);
+        if (first == b'"' && last == b'"') || (first == b'\'' && last == b'\'') {
+            return trimmed[1..trimmed.len() - 1].trim();
+        }
+    }
+    trimmed
+}
+
+/// Mã hóa một giá trị secret thành `dpapi:<base64>` trước khi ghi `.env`.
+/// Giá trị rỗng, masked hoặc đã có tiền tố `dpapi:` được giữ nguyên (idempotent).
+/// Thông báo lỗi chỉ chứa tên khóa, không bao giờ chứa giá trị secret.
+pub fn protect_secret_for_storage(label: &str, raw: &str) -> Result<String, String> {
+    let value = unquote_env_value(raw);
+    if value.is_empty() || is_masked_secret(value) || secret_store::is_dpapi(value) {
+        return Ok(value.to_string());
+    }
+    secret_store::protect_secret(value)
+        .map_err(|e| format!("Không thể mã hóa {} bằng Windows DPAPI: {}", label, e))
+}
+
+/// Giải mã secret `dpapi:<base64>` trong RAM để kiểm tra nội bộ (vd. dẫn xuất địa chỉ ví).
+/// Plaintext cũ (file chưa mã hóa) được trả nguyên trạng để tương thích ngược; lỗi DPAPI fail-closed.
+fn decrypt_secret_for_use(label: &str, raw: &str) -> Result<String, String> {
+    let value = unquote_env_value(raw);
+    if value.is_empty() {
+        return Ok(String::new());
+    }
+    if secret_store::is_dpapi(value) {
+        secret_store::unprotect_secret(value)
+            .map_err(|e| format!("Không thể giải mã {} đã mã hóa DPAPI trong .env: {}", label, e))
+    } else {
+        Ok(value.to_string())
+    }
+}
 
 fn default_paper() -> String {
     "PAPER".to_string()
@@ -105,6 +158,9 @@ pub struct SettingsDto {
     pub supabase_url: String,
     pub supabase_service_role_key: String,
     pub has_supabase_key: bool,
+    /// Desktop ưu tiên `SUPABASE_ANON_KEY` + RLS (an toàn hơn service_role).
+    pub supabase_anon_key: String,
+    pub has_supabase_anon_key: bool,
     pub ath_license_key: String,
     pub v3_capital_mode: String,
     pub v3_order_size_pct: String,
@@ -162,6 +218,8 @@ pub struct SaveSettingsInput {
     pub supabase_url: String,
     #[serde(default)]
     pub supabase_service_role_key: String,
+    #[serde(default)]
+    pub supabase_anon_key: String,
     #[serde(default)]
     pub ath_license_key: String,
     #[serde(default)]
@@ -513,6 +571,8 @@ pub fn load_settings_dto(env_path: &Path) -> SettingsDto {
         .get("SUPABASE_SERVICE_ROLE_KEY")
         .map(|k| !k.trim().is_empty())
         .unwrap_or(false);
+    let supabase_anon_key = env.get("SUPABASE_ANON_KEY").unwrap_or("").trim().to_string();
+    let has_supabase_anon_key = !supabase_anon_key.is_empty();
 
     let default_rpc = if network == "Solana" {
         "https://api.mainnet-beta.solana.com"
@@ -578,6 +638,8 @@ pub fn load_settings_dto(env_path: &Path) -> SettingsDto {
             String::new()
         },
         has_supabase_key,
+        supabase_anon_key,
+        has_supabase_anon_key,
         ath_license_key: env.get("ATH_LICENSE_KEY").unwrap_or("").to_string(),
         v3_capital_mode: if env
             .get("V3_CAPITAL_MODE")
@@ -693,10 +755,18 @@ pub fn validate_and_save_settings(env_path: &Path, input: &SaveSettingsInput) ->
             .map_err(|e| format!("Địa chỉ ví không hợp lệ: {}", e))?;
     }
 
-    let priv_key = input.private_key.trim();
-    let is_new_key = !priv_key.is_empty() && priv_key != MASKED_KEY;
-    if is_new_key {
-        let derived = derive_address(net, priv_key)
+    let priv_key_raw = input.private_key.trim();
+    let priv_key_plain: Option<String> = if priv_key_raw.is_empty() || is_masked_secret(priv_key_raw) {
+        None
+    } else if secret_store::is_dpapi(unquote_env_value(priv_key_raw)) {
+        // Cho phép client gửi lại giá trị đã mã hóa: giải mã trong RAM chỉ để kiểm tra ví.
+        Some(decrypt_secret_for_use("PRIVATE_KEY", priv_key_raw)?)
+    } else {
+        Some(unquote_env_value(priv_key_raw).to_string())
+    };
+    let is_new_key = priv_key_plain.is_some();
+    if let Some(new_key) = priv_key_plain.as_deref() {
+        let derived = derive_address(net, new_key)
             .map_err(|e| format!("Khoá riêng không hợp lệ: {}", e))?;
 
         if wallet.is_empty() {
@@ -712,16 +782,15 @@ pub fn validate_and_save_settings(env_path: &Path, input: &SaveSettingsInput) ->
                 derived, wallet
             ));
         }
-    } else if let Some(existing_key) = EnvFile::load(env_path)
-        .ok()
-        .and_then(|f| {
-            f.get("PRIVATE_KEY")
-                .map(str::trim)
-                .filter(|k| !k.is_empty())
-                .map(str::to_string)
-        })
-    {
+    } else if let Some(existing_raw) = EnvFile::load(env_path).ok().and_then(|f| {
+        f.get("PRIVATE_KEY")
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .map(str::to_string)
+    }) {
+        // Khoá cũ có thể còn plaintext (file cũ) hoặc đã `dpapi:` — giải mã trong RAM rồi kiểm tra.
         // Fail-closed khi đổi mạng mà khoá cũ vẫn nằm trong .env: khoá phải dẫn xuất ra đúng ví mới.
+        let existing_key = decrypt_secret_for_use("PRIVATE_KEY", &existing_raw)?;
         let derived = derive_address(net, &existing_key)
             .map_err(|e| format!("Khoá riêng đang lưu không dùng được cho mạng {}: {}", net, e))?;
         if wallet.is_empty() || !is_same_address(net, &derived, wallet) {
@@ -744,6 +813,13 @@ pub fn validate_and_save_settings(env_path: &Path, input: &SaveSettingsInput) ->
     validate_rpc_for_network("Arbitrum One", "ARB_RPC_FALLBACK_2", arb_rpc_fallback_2)?;
     let supabase_url = input.supabase_url.trim().trim_end_matches('/');
     validate_http_url("SUPABASE_URL", supabase_url)?;
+    let supabase_anon_key = input.supabase_anon_key.trim();
+    if supabase_anon_key
+        .chars()
+        .any(|c| c == '\r' || c == '\n' || c.is_control())
+    {
+        return Err("SUPABASE_ANON_KEY chứa ký tự không hợp lệ".to_string());
+    }
 
     parse_u64_range("MAX_SLIPPAGE_BPS", &input.max_slippage_bps, 1, 5000)?;
     parse_u64_range("MAX_QUOTE_AGE_MS", &input.max_quote_age_ms, 500, 60000)?;
@@ -793,7 +869,11 @@ pub fn validate_and_save_settings(env_path: &Path, input: &SaveSettingsInput) ->
     updates.insert("STRATEGY_VERSION".to_string(), strategy_version.to_string());
     updates.insert("WALLET_ADDRESS".to_string(), wallet.to_string());
     if is_new_key {
-        updates.insert("PRIVATE_KEY".to_string(), priv_key.to_string());
+        // Mã hóa DPAPI trước khi ghi; giá trị đã `dpapi:` được giữ nguyên (không mã hóa hai lần).
+        updates.insert(
+            "PRIVATE_KEY".to_string(),
+            protect_secret_for_storage("PRIVATE_KEY", priv_key_raw)?,
+        );
     }
     updates.insert("LIVE_CONFIRM".to_string(), input.live_confirm.trim().to_string());
     updates.insert("RPC_URL_PRIMARY".to_string(), rpc_primary.to_string());
@@ -802,6 +882,7 @@ pub fn validate_and_save_settings(env_path: &Path, input: &SaveSettingsInput) ->
     updates.insert("ARB_RPC_FALLBACK_1".to_string(), arb_rpc_fallback_1.to_string());
     updates.insert("ARB_RPC_FALLBACK_2".to_string(), arb_rpc_fallback_2.to_string());
     updates.insert("SUPABASE_URL".to_string(), supabase_url.to_string());
+    updates.insert("SUPABASE_ANON_KEY".to_string(), supabase_anon_key.to_string());
     updates.insert(
         "ATH_LICENSE_KEY".to_string(),
         input.ath_license_key.trim().to_ascii_uppercase(),
@@ -828,14 +909,20 @@ pub fn validate_and_save_settings(env_path: &Path, input: &SaveSettingsInput) ->
     updates.insert("DASHBOARD_AUTH_TOKEN".to_string(), input.token.trim().to_string());
 
     let tg_token = input.tg_token.trim();
-    if tg_token != MASKED_KEY {
-        updates.insert("TELEGRAM_BOT_TOKEN".to_string(), tg_token.to_string());
+    if !is_masked_secret(tg_token) {
+        updates.insert(
+            "TELEGRAM_BOT_TOKEN".to_string(),
+            protect_secret_for_storage("TELEGRAM_BOT_TOKEN", tg_token)?,
+        );
     }
     updates.insert("TELEGRAM_CHAT_ID".to_string(), input.tg_chat.trim().to_string());
 
     let sb_key = input.supabase_service_role_key.trim();
-    if sb_key != MASKED_KEY {
-        updates.insert("SUPABASE_SERVICE_ROLE_KEY".to_string(), sb_key.to_string());
+    if !is_masked_secret(sb_key) {
+        updates.insert(
+            "SUPABASE_SERVICE_ROLE_KEY".to_string(),
+            protect_secret_for_storage("SUPABASE_SERVICE_ROLE_KEY", sb_key)?,
+        );
     }
 
     if !input.max_slippage_bps.trim().is_empty() {
@@ -911,6 +998,22 @@ pub fn validate_and_save_settings(env_path: &Path, input: &SaveSettingsInput) ->
     }
 
     env.set_many(&updates);
+
+    // Bảo đảm MỌI secret còn plaintext trong `.env` (kể cả SOLANA_PRIVATE_KEY không có trong form,
+    // hoặc giá trị cũ được preserve khi UI gửi masked) đều được mã hóa DPAPI trước khi ghi.
+    // DASHBOARD_AUTH_TOKEN và RPC URL không nằm trong SECRET_KEYS nên không bị đụng tới.
+    for key in secret_store::SECRET_KEYS {
+        let Some(current) = env.get(key).map(str::trim).map(str::to_string) else {
+            continue;
+        };
+        let value = unquote_env_value(&current);
+        if value.is_empty() || is_masked_secret(value) || secret_store::is_dpapi(value) {
+            continue;
+        }
+        let stored = protect_secret_for_storage(key, value)?;
+        env.set(key, &stored);
+    }
+
     let backup = env.save_atomic(true)?;
     Ok(match backup {
         Some(p) => format!("Đã lưu .env thành công (backup: {})", p.display()),
@@ -969,6 +1072,7 @@ mod tests {
             arb_rpc_fallback_2: "https://1rpc.io/arb".to_string(),
             supabase_url: "".to_string(),
             supabase_service_role_key: "".to_string(),
+            supabase_anon_key: "".to_string(),
             ath_license_key: "".to_string(),
             v3_capital_mode: "AUTO".to_string(),
             v3_order_size_pct: "0.95".to_string(),
@@ -1050,10 +1154,23 @@ mod tests {
         assert_eq!(dto_saved.tg_token, MASKED_KEY);
         assert!(dto_saved.has_tg_token);
 
-        // Saving MASKED_KEY preserves existing TELEGRAM_BOT_TOKEN in .env
+        // Secret được mã hóa DPAPI trước khi ghi .env; DTO chỉ trả masked.
+        let stored_tg = EnvFile::load(&path)
+            .unwrap()
+            .get("TELEGRAM_BOT_TOKEN")
+            .expect("TELEGRAM_BOT_TOKEN must be stored")
+            .to_string();
+        assert!(secret_store::is_dpapi(&stored_tg), "TELEGRAM_BOT_TOKEN phải được mã hóa DPAPI");
+        assert!(!stored_tg.contains("123:abc"));
+        assert_eq!(secret_store::unprotect_secret(&stored_tg).unwrap(), "123:abc");
+
+        // Saving MASKED_KEY preserves existing encrypted TELEGRAM_BOT_TOKEN in .env
         inp.tg_token = MASKED_KEY.to_string();
         assert!(validate_and_save_settings(&path, &inp).is_ok());
-        assert_eq!(EnvFile::load(&path).unwrap().get("TELEGRAM_BOT_TOKEN"), Some("123:abc"));
+        assert_eq!(
+            EnvFile::load(&path).unwrap().get("TELEGRAM_BOT_TOKEN"),
+            Some(stored_tg.as_str())
+        );
 
         inp.tg_token = "".to_string();
         inp.rpc_fallback = "".to_string();
@@ -1118,12 +1235,21 @@ mod tests {
         assert_eq!(dto.v3_hard_sl_bps, "325");
         assert_eq!(dto.circuit_breaker_lock_h, "48");
 
-        // Re-saving with MASKED_KEY preserves sb_secret_xyz in .env
+        let stored_sb = EnvFile::load(&path)
+            .unwrap()
+            .get("SUPABASE_SERVICE_ROLE_KEY")
+            .expect("SUPABASE_SERVICE_ROLE_KEY must be stored")
+            .to_string();
+        assert!(secret_store::is_dpapi(&stored_sb), "SUPABASE_SERVICE_ROLE_KEY phải mã hóa DPAPI");
+        assert!(!stored_sb.contains("sb_secret_xyz"));
+        assert_eq!(secret_store::unprotect_secret(&stored_sb).unwrap(), "sb_secret_xyz");
+
+        // Re-saving with MASKED_KEY preserves encrypted SUPABASE_SERVICE_ROLE_KEY in .env
         good.supabase_service_role_key = MASKED_KEY.to_string();
         assert!(validate_and_save_settings(&path, &good).is_ok());
         assert_eq!(
             EnvFile::load(&path).unwrap().get("SUPABASE_SERVICE_ROLE_KEY"),
-            Some("sb_secret_xyz")
+            Some(stored_sb.as_str())
         );
 
         // Clearing with empty string removes secret
@@ -1132,6 +1258,45 @@ mod tests {
         let cleared = load_settings_dto(&path);
         assert_eq!(cleared.supabase_service_role_key, "");
         assert!(!cleared.has_supabase_key);
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn test_supabase_anon_key_saved_loaded_and_cleared_for_desktop_rls() {
+        let path = temp_env_path("supabase_anon");
+        let _ = fs::remove_file(&path);
+        fs::write(&path, "NETWORK=Arbitrum One\r\nMODE=PAPER\r\n").unwrap();
+
+        let mut inp = base_input();
+        inp.supabase_url = "https://demo.supabase.co".to_string();
+        inp.supabase_anon_key = "anon-key-value".to_string();
+        assert!(validate_and_save_settings(&path, &inp).is_ok());
+
+        let dto = load_settings_dto(&path);
+        assert_eq!(dto.supabase_anon_key, "anon-key-value");
+        assert!(dto.has_supabase_anon_key);
+        assert_eq!(
+            EnvFile::load(&path).unwrap().get("SUPABASE_ANON_KEY"),
+            Some("anon-key-value")
+        );
+        // Anon key là khoá công khai cho RLS (không bị DPAPI/che như service_role).
+        assert!(!secret_store::is_dpapi(&dto.supabase_anon_key));
+
+        // Legacy JSON thiếu supabaseAnonKey vẫn đọc được (default rỗng), xoá khi gửi rỗng.
+        inp.supabase_anon_key = "".to_string();
+        assert!(validate_and_save_settings(&path, &inp).is_ok());
+        assert_eq!(
+            EnvFile::load(&path).unwrap().get("SUPABASE_ANON_KEY"),
+            Some("")
+        );
+        let cleared = load_settings_dto(&path);
+        assert_eq!(cleared.supabase_anon_key, "");
+        assert!(!cleared.has_supabase_anon_key);
+
+        // Ký tự điều khiển/newline bị từ chối.
+        inp.supabase_anon_key = "anon\ninjected=1".to_string();
+        assert!(validate_and_save_settings(&path, &inp).is_err());
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
@@ -1580,6 +1745,191 @@ mod tests {
         let dto_arb = load_settings_dto(&path);
         assert_eq!(dto_arb.v3_trading_pair, "ETH-USDT");
 
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn test_save_encrypts_secrets_with_dpapi_and_dto_never_leaks_plaintext() {
+        let path = temp_env_path("dpapi_save");
+        let _ = fs::remove_file(&path);
+        // Legacy .env còn plaintext SOLANA_PRIVATE_KEY (không có trong form) phải được mã hóa khi lưu.
+        fs::write(
+            &path,
+            "NETWORK=Arbitrum One\r\nSOLANA_PRIVATE_KEY=solana-legacy-plain-secret\r\n",
+        )
+        .unwrap();
+
+        let secret_key = "0000000000000000000000000000000000000000000000000000000000000001";
+        let mut inp = base_input();
+        inp.private_key = secret_key.to_string();
+        inp.wallet = "0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf".to_string();
+        inp.token = "0123456789abcdef0123456789abcdef".to_string();
+        inp.tg_token = "123:tg-plain-secret".to_string();
+        inp.supabase_url = "https://demo.supabase.co".to_string();
+        inp.supabase_service_role_key = "sb_secret_plain_key".to_string();
+        inp.rpc_primary = "https://arb1.arbitrum.io/rpc".to_string();
+
+        assert!(validate_and_save_settings(&path, &inp).is_ok());
+        let env = EnvFile::load(&path).unwrap();
+
+        for (key, expected_plain) in [
+            ("PRIVATE_KEY", secret_key),
+            ("SOLANA_PRIVATE_KEY", "solana-legacy-plain-secret"),
+            ("TELEGRAM_BOT_TOKEN", "123:tg-plain-secret"),
+            ("SUPABASE_SERVICE_ROLE_KEY", "sb_secret_plain_key"),
+        ] {
+            let stored = env.get(key).unwrap_or_else(|| panic!("{key} must be stored"));
+            assert!(
+                secret_store::is_dpapi(stored),
+                "{key} phải được mã hóa dpapi:<base64>, nhận: {}",
+                &stored[..stored.len().min(12)]
+            );
+            assert!(!stored.contains(expected_plain), "{key} không được chứa plaintext");
+            assert_eq!(
+                secret_store::unprotect_secret(stored).unwrap(),
+                expected_plain,
+                "{key} roundtrip DPAPI"
+            );
+        }
+
+        // Token dashboard và RPC URL KHÔNG phải secret-store keys ⇒ không bị mã hóa.
+        assert_eq!(
+            env.get("DASHBOARD_AUTH_TOKEN"),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+        assert!(!secret_store::is_dpapi(env.get("DASHBOARD_AUTH_TOKEN").unwrap()));
+        assert_eq!(env.get("RPC_URL_PRIMARY"), Some("https://arb1.arbitrum.io/rpc"));
+        assert!(!secret_store::is_dpapi(env.get("RPC_URL_PRIMARY").unwrap()));
+
+        // DTO không bao giờ trả plaintext secret hoặc ciphertext.
+        let dto = load_settings_dto(&path);
+        assert!(dto.has_private_key);
+        assert!(dto.has_tg_token);
+        assert!(dto.has_supabase_key);
+        assert_eq!(dto.tg_token, MASKED_KEY);
+        assert_eq!(dto.supabase_service_role_key, MASKED_KEY);
+        assert_eq!(dto.token, "0123456789abcdef0123456789abcdef");
+        let dto_json = serde_json::to_string(&dto).unwrap();
+        for plain in [
+            secret_key,
+            "solana-legacy-plain-secret",
+            "123:tg-plain-secret",
+            "sb_secret_plain_key",
+            "dpapi:",
+        ] {
+            assert!(!dto_json.contains(plain), "DTO leak secret material: {plain}");
+        }
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn test_legacy_plaintext_env_readable_and_migrated_on_next_save() {
+        let path = temp_env_path("dpapi_legacy_migrate");
+        let _ = fs::remove_file(&path);
+        let secret_key = "0000000000000000000000000000000000000000000000000000000000000001";
+        fs::write(
+            &path,
+            format!(
+                "NETWORK=Arbitrum One\r\nMODE=PAPER\r\nWALLET_ADDRESS=0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf\r\nPRIVATE_KEY={secret_key}\r\nSOLANA_PRIVATE_KEY=legacy-sol-secret\r\nTELEGRAM_BOT_TOKEN=123:legacy-tg\r\nDASHBOARD_AUTH_TOKEN=legacy-dashboard-token\r\n"
+            ),
+        )
+        .unwrap();
+
+        let mut inp = base_input();
+        inp.wallet = "0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf".to_string();
+        inp.private_key = MASKED_KEY.to_string();
+        inp.token = "legacy-dashboard-token".to_string();
+        inp.tg_token = MASKED_KEY.to_string();
+        inp.supabase_service_role_key = MASKED_KEY.to_string();
+
+        // Đọc/validate khoá plaintext cũ được (tương thích ngược) và tự mã hóa khi lưu.
+        assert!(validate_and_save_settings(&path, &inp).is_ok());
+        let env_after = EnvFile::load(&path).unwrap();
+        for (key, expected_plain) in [
+            ("PRIVATE_KEY", secret_key),
+            ("SOLANA_PRIVATE_KEY", "legacy-sol-secret"),
+            ("TELEGRAM_BOT_TOKEN", "123:legacy-tg"),
+        ] {
+            let stored = env_after.get(key).unwrap();
+            assert!(secret_store::is_dpapi(stored), "{key} phải được mã hóa");
+            assert_eq!(secret_store::unprotect_secret(stored).unwrap(), expected_plain);
+        }
+        assert_eq!(
+            env_after.get("DASHBOARD_AUTH_TOKEN"),
+            Some("legacy-dashboard-token")
+        );
+        let stored_private = env_after.get("PRIVATE_KEY").unwrap().to_string();
+        let stored_tg = env_after.get("TELEGRAM_BOT_TOKEN").unwrap().to_string();
+
+        // Lưu lại khi UI gửi masked/****: giải mã DPAPI để validate ví, không mã hóa lại (idempotent).
+        for masked in [MASKED_KEY, "****"] {
+            inp.private_key = masked.to_string();
+            inp.tg_token = masked.to_string();
+            assert!(validate_and_save_settings(&path, &inp).is_ok());
+            let env_again = EnvFile::load(&path).unwrap();
+            assert_eq!(env_again.get("PRIVATE_KEY"), Some(stored_private.as_str()));
+            assert_eq!(env_again.get("TELEGRAM_BOT_TOKEN"), Some(stored_tg.as_str()));
+        }
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn test_encrypt_helpers_idempotent_skip_empty_masked_and_dpapi() {
+        assert_eq!(protect_secret_for_storage("TELEGRAM_BOT_TOKEN", "").unwrap(), "");
+        assert_eq!(
+            protect_secret_for_storage("TELEGRAM_BOT_TOKEN", MASKED_KEY).unwrap(),
+            MASKED_KEY
+        );
+        assert_eq!(protect_secret_for_storage("TELEGRAM_BOT_TOKEN", "****").unwrap(), "****");
+
+        let protected = protect_secret_for_storage("TELEGRAM_BOT_TOKEN", "123:abc").unwrap();
+        assert!(secret_store::is_dpapi(&protected));
+        assert!(!protected.contains("123:abc"));
+        // Không mã hóa hai lần giá trị đã dpapi.
+        assert_eq!(
+            protect_secret_for_storage("TELEGRAM_BOT_TOKEN", &protected).unwrap(),
+            protected
+        );
+        assert_eq!(secret_store::unprotect_secret(&protected).unwrap(), "123:abc");
+
+        // Lưu input đã là dpapi: ghi nguyên trạng, không bọc lại lần nữa.
+        let path = temp_env_path("dpapi_already");
+        let _ = fs::remove_file(&path);
+        let mut inp = base_input();
+        inp.tg_token = protected.clone();
+        assert!(validate_and_save_settings(&path, &inp).is_ok());
+        assert_eq!(
+            EnvFile::load(&path).unwrap().get("TELEGRAM_BOT_TOKEN"),
+            Some(protected.as_str())
+        );
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn test_malformed_dpapi_secret_fails_closed_without_leaking_value() {
+        let path = temp_env_path("dpapi_malformed");
+        let _ = fs::remove_file(&path);
+        let broken = "dpapi:%%%not-base64%%%";
+        fs::write(
+            &path,
+            format!(
+                "NETWORK=Arbitrum One\r\nWALLET_ADDRESS=0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf\r\nPRIVATE_KEY={broken}\r\n"
+            ),
+        )
+        .unwrap();
+        let mut inp = base_input();
+        inp.wallet = "0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf".to_string();
+        let err = validate_and_save_settings(&path, &inp).unwrap_err();
+        assert!(err.contains("PRIVATE_KEY"), "{err}");
+        assert!(!err.contains("%%%"), "error must not leak ciphertext: {err}");
+        assert_eq!(
+            EnvFile::load(&path).unwrap().get("PRIVATE_KEY"),
+            Some(broken),
+            "failed validation must not rewrite .env"
+        );
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }

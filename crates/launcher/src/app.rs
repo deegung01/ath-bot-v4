@@ -3,6 +3,7 @@
 //! `EnvFile`, `keys`, and `settings` via IPC + periodic state push.
 
 use std::fs;
+use std::path::Path;
 use std::ptr;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -17,7 +18,9 @@ use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use wry::{WebView, WebViewBuilder};
 
-use crate::connectivity::{run_connectivity_tests, TestConnectivityInput};
+use crate::connectivity::{
+    parse_http_url, run_connectivity_tests, winhttp_request, TestConnectivityInput,
+};
 use crate::envfile::EnvFile;
 use crate::keys::derive_address;
 use crate::paths::ProjectPaths;
@@ -27,11 +30,15 @@ use crate::settings::{
     normalize_host, validate_and_save_settings, SaveSettingsInput, MASKED_KEY,
 };
 
+/// Timeout xin one-time code từ API local (loopback) khi mở Dashboard bằng trình duyệt ngoài.
+const AUTH_CODE_REQUEST_TIMEOUT_MS: i32 = 1_500;
+
 #[derive(Debug)]
 enum UserEvent {
     PollTick,
     IpcMessage(String),
     ConnectivityResult(String),
+    LogLine(String),
 }
 
 #[derive(Debug, Deserialize)]
@@ -100,9 +107,16 @@ pub fn run_app() {
         .build(&event_loop)
         .expect("Failed to create launcher window");
 
+    let paths = ProjectPaths::discover();
+    let initial_auth_token = auth_token_from_env_file(&paths.env_path);
+    let init_script = webview_auth_token_init_script(&initial_auth_token);
+
     let ipc_proxy = proxy.clone();
     let webview: WebView = WebViewBuilder::new()
         .with_html(include_str!("ui.html"))
+        // Token Dashboard chỉ nằm trong RAM renderer WebView2 (`window.__ATH_AUTH_TOKEN__`),
+        // không ghi localStorage, không nằm trong URL/history.
+        .with_initialization_script(&init_script)
         .with_ipc_handler(move |req| {
             let _ = ipc_proxy.send_event(UserEvent::IpcMessage(req.body().clone()));
         })
@@ -111,7 +125,7 @@ pub fn run_app() {
 
     let state = Arc::new(Mutex::new(AppState {
         process: ProcessManager::new(),
-        paths: ProjectPaths::discover(),
+        paths,
         last_log_seq: u64::MAX,
         last_status_key: String::new(),
         cached_env_mtime: None,
@@ -152,6 +166,11 @@ pub fn run_app() {
                     json
                 ));
             }
+            Event::UserEvent(UserEvent::LogLine(line)) => {
+                if let Ok(st) = state.lock() {
+                    st.process.add_log(&line);
+                }
+            }
             _ => {}
         }
     });
@@ -186,6 +205,7 @@ fn handle_ipc(
                         .add_log(&format!("[CẢNH BÁO] Khởi tạo .env lần đầu thất bại: {}", e)),
                 }
             }
+            sync_webview_auth_token(state, webview);
             push_state(state, webview, true);
         }
         IpcCommand::StartBot => {
@@ -196,6 +216,7 @@ fn handle_ipc(
                 }
                 start_bot(&mut st);
             }
+            sync_webview_auth_token(state, webview);
             push_state(state, webview, true);
         }
         IpcCommand::StopBot => {
@@ -225,9 +246,9 @@ fn handle_ipc(
                     webview.evaluate_script(&format!("window.__ATH_ON_COPY_TOKEN__({});", json));
             }
             if let Ok(st) = state.lock() {
-                open_dashboard(&st);
+                open_dashboard(&st, proxy);
                 st.process.add_log(
-                    "[OK] Đã tự chép API Token vào Clipboard — nhấn Ctrl+V vào ô Token trên Web Dashboard để đăng nhập.",
+                    "[OK] Đã tự chép API Token vào Clipboard — có thể dán thủ công vào ô Token nếu Dashboard không tự đăng nhập.",
                 );
             }
             push_state(state, webview, true);
@@ -289,6 +310,7 @@ fn handle_ipc(
                 Err(err) => serde_json::json!({ "ok": false, "message": err }),
             };
             let _ = webview.evaluate_script(&format!("window.__ATH_ON_SAVE_RESULT__({});", resp));
+            sync_webview_auth_token(state, webview);
             push_state(state, webview, true);
         }
         IpcCommand::ClearPrivateKey => {
@@ -427,7 +449,94 @@ fn start_bot(st: &mut AppState) {
     }
 }
 
-fn open_dashboard(st: &AppState) {
+/// Sinh script inject token Dashboard vào RAM của WebView2 (`window.__ATH_AUTH_TOKEN__`).
+/// Token chỉ tồn tại trong bộ nhớ renderer: KHÔNG ghi localStorage/sessionStorage, KHÔNG đưa
+/// vào URL/history và không bao giờ được log.
+pub fn webview_auth_token_init_script(token: &str) -> String {
+    let json = serde_json::to_string(token.trim()).unwrap_or_else(|_| "\"\"".to_string());
+    format!("window.__ATH_AUTH_TOKEN__ = {};", json)
+}
+
+fn auth_token_from_env_file(env_path: &Path) -> String {
+    EnvFile::load(env_path)
+        .ok()
+        .and_then(|env| {
+            env.get("DASHBOARD_AUTH_TOKEN")
+                .map(|token| token.trim().to_string())
+        })
+        .unwrap_or_default()
+}
+
+/// Đồng bộ `window.__ATH_AUTH_TOKEN__` khi token trong `.env` thay đổi (first-run / lưu cài đặt).
+fn sync_webview_auth_token(state: &Arc<Mutex<AppState>>, webview: &WebView) {
+    let token = match state.lock() {
+        Ok(st) => auth_token_from_env_file(&st.paths.env_path),
+        Err(_) => return,
+    };
+    let _ = webview.evaluate_script(&webview_auth_token_init_script(&token));
+}
+
+fn dashboard_base_url(host: &str, port: u16) -> String {
+    if host == "::1" {
+        format!("http://[::1]:{}/", port)
+    } else {
+        format!("http://{}:{}/", host, port)
+    }
+}
+
+/// URL Dashboard cho trình duyệt ngoài: chỉ chứa one-time `auth_code`, KHÔNG bao giờ chứa Bearer token.
+fn dashboard_one_time_url(base_url: &str, code: &str) -> String {
+    format!("{}?auth_code={}", base_url, code)
+}
+
+fn is_valid_one_time_code(code: &str) -> bool {
+    !code.is_empty()
+        && code.len() <= 256
+        && code
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Gọi `POST /api/auth/issue-code` bằng `Authorization: Bearer <token>` (token launcher biết),
+/// nhận one-time code sống 30 giây. Thông báo lỗi không chứa token/code.
+pub fn request_one_time_auth_code(base_url: &str, bearer_token: &str) -> Result<String, String> {
+    let token = bearer_token.trim();
+    if token.is_empty() {
+        return Err("thiếu DASHBOARD_AUTH_TOKEN".to_string());
+    }
+    let base = base_url.trim_end_matches('/');
+    let endpoint = format!("{}/api/auth/issue-code", base);
+    let parsed = parse_http_url(&endpoint)?;
+    let auth_header = format!("Bearer {}", token);
+    let (status, body) = winhttp_request(
+        "POST",
+        &parsed,
+        &[
+            ("Authorization", auth_header.as_str()),
+            ("Content-Type", "application/json"),
+        ],
+        // Endpoint không đọc body; gửi body rỗng tránh server đóng kết nối khi còn byte chưa đọc.
+        None,
+        AUTH_CODE_REQUEST_TIMEOUT_MS,
+    )?;
+    if status != 200 {
+        return Err(format!("API issue-code trả HTTP {}", status));
+    }
+    let json: serde_json::Value = serde_json::from_slice(&body)
+        .map_err(|_| "phản hồi issue-code không phải JSON hợp lệ".to_string())?;
+    let code = json
+        .get("code")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|code| !code.is_empty())
+        .ok_or_else(|| "phản hồi issue-code thiếu code".to_string())?;
+    if !is_valid_one_time_code(code) {
+        return Err("mã đăng nhập một lần không hợp lệ".to_string());
+    }
+    Ok(code.to_string())
+}
+
+fn open_dashboard(st: &AppState, proxy: &EventLoopProxy<UserEvent>) {
     let env = EnvFile::load(&st.paths.env_path)
         .unwrap_or_else(|_| EnvFile::parse(st.paths.env_path.clone(), ""));
     let raw_host = env.get("DASHBOARD_HOST").unwrap_or("127.0.0.1");
@@ -444,28 +553,44 @@ fn open_dashboard(st: &AppState) {
         .and_then(|p| p.parse().ok())
         .unwrap_or(8787);
 
-    let base_url = if host == "::1" {
-        format!("http://[::1]:{}/", port)
-    } else {
-        format!("http://{}:{}/", host, port)
-    };
-
-    let auth_token = env.get("DASHBOARD_AUTH_TOKEN").unwrap_or("").trim();
-    let url = if auth_token.is_empty() {
-        base_url.clone()
-    } else {
-        format!("{}#token={}", base_url, auth_token)
-    };
-
-    st.process.add_log(&format!(
-        "[Vỏ] Mở trình duyệt mặc định: {}{}",
-        base_url,
-        if auth_token.is_empty() { "" } else { " (tự động đăng nhập)" }
-    ));
+    let base_url = dashboard_base_url(host, port);
+    let auth_token = env
+        .get("DASHBOARD_AUTH_TOKEN")
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let proxy_bg = proxy.clone();
 
     thread::spawn(move || {
+        // Không đưa Bearer token vào URL/history: xin one-time code (30s, dùng 1 lần) qua header
+        // Authorization rồi mở `http://loopback:<port>/?auth_code=<code>`.
+        let (open_url, log_line) = if auth_token.is_empty() {
+            (
+                base_url.clone(),
+                format!("[Vỏ] Mở trình duyệt mặc định: {}", base_url),
+            )
+        } else {
+            match request_one_time_auth_code(&base_url, &auth_token) {
+                Ok(code) => (
+                    dashboard_one_time_url(&base_url, &code),
+                    format!(
+                        "[Vỏ] Mở trình duyệt mặc định: {} (đăng nhập bằng mã một lần)",
+                        base_url
+                    ),
+                ),
+                Err(err) => (
+                    base_url.clone(),
+                    format!(
+                        "[CẢNH BÁO] Không xin được mã đăng nhập một lần từ API ({}). Mở Dashboard ở chế độ nhập mã thủ công.",
+                        err
+                    ),
+                ),
+            }
+        };
+        let _ = proxy_bg.send_event(UserEvent::LogLine(log_line));
+
         let wide_op: Vec<u16> = "open\0".encode_utf16().collect();
-        let wide_url: Vec<u16> = format!("{}\0", url).encode_utf16().collect();
+        let wide_url: Vec<u16> = format!("{}\0", open_url).encode_utf16().collect();
         unsafe {
             ShellExecuteW(
                 0,
@@ -477,4 +602,145 @@ fn open_dashboard(st: &AppState) {
             );
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, TcpListener, TcpStream};
+
+    /// Đọc trọn HTTP request (headers + body) trước khi trả lời để tránh RST/12030 trên Windows.
+    fn read_http_request(stream: &mut TcpStream) -> String {
+        let mut data = Vec::new();
+        let mut buf = [0u8; 1024];
+        let header_end = loop {
+            let n = stream.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                break None;
+            }
+            data.extend_from_slice(&buf[..n]);
+            if let Some(pos) = data.windows(4).position(|window| window == b"\r\n\r\n") {
+                break Some(pos + 4);
+            }
+            if data.len() > 64 * 1024 {
+                break None;
+            }
+        };
+        if let Some(header_end) = header_end {
+            let headers = String::from_utf8_lossy(&data[..header_end]);
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    if name.trim().eq_ignore_ascii_case("content-length") {
+                        value.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            while data.len() < header_end + content_length {
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                data.extend_from_slice(&buf[..n]);
+            }
+        }
+        String::from_utf8_lossy(&data).into_owned()
+    }
+
+    fn write_http_response(stream: &mut TcpStream, response: &str) {
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+        let _ = stream.shutdown(Shutdown::Write);
+    }
+
+    #[test]
+    fn webview_init_script_injects_token_in_ram_only() {
+        let script = webview_auth_token_init_script("secret\"to\nken");
+        assert!(script.starts_with("window.__ATH_AUTH_TOKEN__ = "));
+        assert!(script.contains(r#""secret\"to\nken""#));
+        assert_eq!(webview_auth_token_init_script("  abc  "), "window.__ATH_AUTH_TOKEN__ = \"abc\";");
+        assert!(!script.contains("localStorage"));
+        assert!(!script.contains("sessionStorage"));
+        assert!(!script.contains("location"));
+        assert!(!script.contains("history"));
+    }
+
+    #[test]
+    fn one_time_dashboard_url_never_contains_bearer_token() {
+        let base = dashboard_base_url("127.0.0.1", 8787);
+        assert_eq!(base, "http://127.0.0.1:8787/");
+        let url = dashboard_one_time_url(&base, "abc123");
+        assert_eq!(url, "http://127.0.0.1:8787/?auth_code=abc123");
+        assert!(!url.contains("token="));
+        assert!(!url.contains('#'));
+        assert_eq!(dashboard_base_url("::1", 8787), "http://[::1]:8787/");
+    }
+
+    #[test]
+    fn request_one_time_auth_code_sends_bearer_header_and_parses_code() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let req = read_http_request(&mut stream);
+            assert!(req.starts_with("POST /api/auth/issue-code "), "{req}");
+            assert!(
+                req.to_ascii_lowercase()
+                    .contains("authorization: bearer test_token_123"),
+                "{req}"
+            );
+            assert!(!req.contains("GET /?token"), "bearer token must not be placed in URL");
+            let body = r#"{"ok":true,"code":"abcdef012345","expiresInSec":30}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            write_http_response(&mut stream, &resp);
+        });
+        let base = format!("http://127.0.0.1:{}/", addr.port());
+        let code = request_one_time_auth_code(&base, "test_token_123").unwrap();
+        assert_eq!(code, "abcdef012345");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn request_one_time_auth_code_rejects_http_error_and_bad_code_without_leaking_token() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for response in [
+                (
+                    "HTTP/1.1 401 Unauthorized",
+                    r#"{"error":"unauthorized"}"#,
+                ),
+                (
+                    "HTTP/1.1 200 OK",
+                    r#"{"ok":true,"code":"bad code&inject=1"}"#,
+                ),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _req = read_http_request(&mut stream);
+                let resp = format!(
+                    "{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    response.0,
+                    response.1.len(),
+                    response.1
+                );
+                write_http_response(&mut stream, &resp);
+            }
+        });
+        let base = format!("http://127.0.0.1:{}/", addr.port());
+        let err_401 = request_one_time_auth_code(&base, "SUPER_SECRET_BEARER").unwrap_err();
+        assert_eq!(err_401, "API issue-code trả HTTP 401");
+        assert!(!err_401.contains("SUPER_SECRET_BEARER"));
+        let err_bad = request_one_time_auth_code(&base, "SUPER_SECRET_BEARER").unwrap_err();
+        assert_eq!(err_bad, "mã đăng nhập một lần không hợp lệ");
+        assert!(!err_bad.contains("SUPER_SECRET_BEARER"));
+        server.join().unwrap();
+    }
 }

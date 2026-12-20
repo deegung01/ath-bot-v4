@@ -13,7 +13,7 @@
 //! trực tiếp trong handler Axum (đang chạy TRONG runtime tokio) ⇒ `block_on` lồng nhau ⇒ **panic**
 //! (nợ đã ghi ở `notes_P9-3.md` §5). Vì vậy mọi lời gọi chain/feed được đẩy sang `spawn_blocking`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -117,9 +117,10 @@ pub struct V3RuntimeOverrides {
     pub strategy_version: String,
     pub network: String,
     pub trading_pair: String,
-    pub strategy_profile: engine::v3_engine::StrategyProfile,
+    /// Legacy label kept for backward-compatible payloads/DB rows; runtime always runs V4 rotation.
+    pub strategy_profile: String,
     pub strategy_profile_label: String,
-    pub capital_mode: engine::v3_engine::CapitalMode,
+    pub capital_mode: engine::legacy_v3::CapitalMode,
     pub order_size_pct: f64,
     pub hard_sl_bps: f64,
     pub trail_activate_bps: f64,
@@ -132,7 +133,7 @@ pub struct V3RuntimeOverrides {
 
 impl V3RuntimeOverrides {
     pub fn from_env_map(env: &BTreeMap<String, String>) -> Self {
-        let cfg = engine::v3_engine::V3Config::from_env(env);
+        let cfg = engine::legacy_v3::LegacyRuntimeConfig::from_env(env);
         let strategy_version = env
             .get("STRATEGY_VERSION")
             .map(|s| s.trim())
@@ -159,12 +160,10 @@ impl V3RuntimeOverrides {
             .filter(|s| !s.is_empty())
             .unwrap_or(default_pair);
         let canonical_pair = canonical_pair_for_network(net_str, pair_raw).unwrap_or(default_pair);
-        let strategy_profile = env
-            .get("STRATEGY_PROFILE")
-            .or_else(|| env.get("V3_STRATEGY_PROFILE"))
-            .and_then(|s| engine::v3_engine::StrategyProfile::from_str(s))
-            .unwrap_or(cfg.strategy_profile);
-        let profile_label = strategy_profile.as_str().to_string();
+        // Legacy STRATEGY_PROFILE / V3_STRATEGY_PROFILE values stay readable in old `.env` files,
+        // but retired strategies never run — runtime is always V4 rotation (canonical label HYBRID).
+        let strategy_profile = "HYBRID".to_string();
+        let profile_label = strategy_profile.clone();
         let target_vol_pct = env
             .get("V4_TARGET_VOL_PCT")
             .and_then(|s| s.trim().parse::<f64>().ok())
@@ -226,7 +225,7 @@ impl V3RuntimeOverrides {
         // Also allow granular individual keys if present
         // Ép canonical V4: giá trị V2/V3 cũ trong SQLite/.env được migrate khi khởi động.
         base.strategy_version = "V4".to_string();
-        base.strategy_profile = engine::v3_engine::StrategyProfile::Hybrid;
+        base.strategy_profile = "HYBRID".to_string();
         base.strategy_profile_label = "HYBRID".to_string();
         if let Ok(Some(row)) = engine::db::get_runtime_config(&conn, "network") {
             if let Ok(v) = serde_json::from_str::<String>(&row.value_json) {
@@ -248,7 +247,7 @@ impl V3RuntimeOverrides {
             .unwrap_or_else(|_| default_pair_for_network(net_str))
             .to_string();
         base.strategy_version = "V4".to_string();
-        base.strategy_profile = engine::v3_engine::StrategyProfile::Hybrid;
+        base.strategy_profile = "HYBRID".to_string();
         base.strategy_profile_label = "HYBRID".to_string();
         base
     }
@@ -287,16 +286,6 @@ impl V3RuntimeOverrides {
         let _ = engine::db::set_runtime_config(&conn, "network", &net_json, now_ms);
         let _ = engine::db::set_runtime_config(&conn, "trading_pair", &pair_json, now_ms);
         Ok(())
-    }
-
-    pub fn apply_to_v3_config(&self, cfg: &mut engine::v3_engine::V3Config) {
-        cfg.strategy_profile = self.strategy_profile;
-        cfg.capital_mode = self.capital_mode;
-        cfg.order_size_pct = self.order_size_pct.clamp(0.05, 0.95);
-        cfg.hard_sl_bps = self.hard_sl_bps.clamp(100.0, 1500.0);
-        cfg.trail_activate_bps = self.trail_activate_bps.clamp(100.0, 2000.0);
-        cfg.trail_distance_bps = self.trail_distance_bps.clamp(100.0, 1500.0);
-        cfg.max_gas_usd_per_tx = self.max_gas_usd.clamp(0.005, 1.0);
     }
 }
 
@@ -362,12 +351,63 @@ pub struct AppState {
     pub solana_note: Option<String>,
     /// Làn nonce Arbitrum dùng chung cho LIVE worker.
     pub arbitrum_nonce_lane: Arc<std::sync::Mutex<Option<engine::chain::nonce::NonceLane>>>,
-    /// Cờ khoá đơn luồng WFO (1 job tại một thời điểm — N6000 4GB RAM guard).
-    pub wfo_active: Arc<std::sync::atomic::AtomicBool>,
     /// Trạng thái WFO job hiện tại.
     pub wfo_job: Arc<tokio::sync::RwLock<Option<ActiveWfoJob>>>,
     /// Đánh thức worker nền ngay khi `/api/config/runtime` đổi cấu hình.
     pub worker_wakeup: Arc<tokio::sync::Notify>,
+    /// Đường dẫn file `.env` đang dùng (`None` khi cloud mode dùng process env / test không có file).
+    pub env_path: Option<PathBuf>,
+    /// Cảnh báo bảo mật (plaintext secret / service_role trong desktop) — chỉ chứa TÊN khoá.
+    pub security: Arc<std::sync::RwLock<crate::security::SecurityStatus>>,
+    /// One-time codes + session tokens trong RAM (Phase 2.2) — không ghi đĩa, không log.
+    pub auth: Arc<std::sync::Mutex<crate::auth::AuthState>>,
+    /// Bộ đếm rate-limit cơ bản cho các route mutation.
+    pub mutation_rate: Arc<std::sync::Mutex<MutationRateLimiter>>,
+}
+
+/// Số request mutation tối đa trong một cửa sổ (mặc định 10/60s, override bằng env).
+pub const DEFAULT_MUTATION_RATE_LIMIT_MAX: usize = 10;
+/// Cửa sổ rate-limit mutation (ms).
+pub const DEFAULT_MUTATION_RATE_LIMIT_WINDOW_MS: u64 = 60_000;
+
+/// Rate-limiter cửa sổ trượt đơn giản cho route mutation (đủ cho desktop 1 người dùng).
+#[derive(Debug, Default)]
+pub struct MutationRateLimiter {
+    hits: VecDeque<Instant>,
+}
+
+impl MutationRateLimiter {
+    /// Trả `Some(retry_after_ms)` nếu vượt ngưỡng; ngược lại ghi nhận request và trả `None`.
+    pub fn check_and_record(
+        &mut self,
+        now: Instant,
+        max_requests: usize,
+        window: Duration,
+    ) -> Option<u64> {
+        while let Some(front) = self.hits.front().copied() {
+            if now.duration_since(front) >= window {
+                self.hits.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.hits.len() >= max_requests.max(1) {
+            let retry_after_ms = self
+                .hits
+                .front()
+                .copied()
+                .map(|oldest| {
+                    window
+                        .saturating_sub(now.duration_since(oldest))
+                        .as_millis()
+                        .min(u128::from(u64::MAX)) as u64
+                })
+                .unwrap_or(0);
+            return Some(retry_after_ms);
+        }
+        self.hits.push_back(now);
+        None
+    }
 }
 
 /// Một slot cache: (thời điểm nạp, khoá (vd `tf/bars`), payload JSON). `tokio::sync::Mutex` để giữ
@@ -549,6 +589,23 @@ impl AppState {
             self.halt_file().display().to_string(),
         )
     }
+
+    /// Ảnh chụp cảnh báo bảo mật hiện tại (luôn cập nhật `env_path_configured` theo state).
+    pub fn security_status_snapshot(&self) -> crate::security::SecurityStatus {
+        let mut status = self
+            .security
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        status.env_path_configured = self.env_path.is_some();
+        status.cloud_mode = self.cloud_mode;
+        status
+    }
+
+    /// Payload JSON an toàn cho `/api/status` và `/api/config/summary` (chỉ tên khoá, không giá trị).
+    pub fn security_json(&self) -> Value {
+        self.security_status_snapshot().to_json()
+    }
 }
 
 /// Giải một đường dẫn tương đối trong `.env` theo `base_dir`; `None`/rỗng ⇒ `<base_dir>/<fallback>`.
@@ -605,6 +662,12 @@ pub fn router(state: AppState) -> Router {
         .route("/api/support/diagnostics", get(crate::license::support_diagnostics_handler))
         .route("/api/fleet/instances", get(crate::license::fleet_instances_handler))
         .route("/api/config/summary", get(crate::license::config_summary_handler))
+        .route("/api/auth/issue-code", post(crate::auth::issue_code_handler))
+        .route("/api/auth/exchange", post(crate::auth::exchange_code_handler))
+        .route(
+            "/api/security/encrypt-secrets",
+            post(crate::security::encrypt_secrets_handler),
+        )
         .route(
             "/api/config/runtime",
             get(crate::license::config_runtime_get_handler)
@@ -625,6 +688,10 @@ pub fn router(state: AppState) -> Router {
             let service = static_service.clone();
             async move { static_or_404(service, request).await }
         })
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            backend_security_middleware,
+        ))
         .layer(axum::middleware::from_fn(cloud_cors_middleware))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
@@ -683,6 +750,156 @@ pub async fn config_runtime_post_guarded(
     crate::license::config_runtime_handler(State(state), headers, Json(patch)).await
 }
 
+/// `true` nếu authority (Host) chỉ về loopback: `127.0.0.1`, `localhost`, `::1` (kèm port tuỳ ý).
+pub fn authority_is_loopback(raw: &str) -> bool {
+    let authority = raw.trim();
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let lower = authority.to_ascii_lowercase();
+    let host = if lower.starts_with('[') {
+        let Some(end) = lower.find(']') else {
+            return false;
+        };
+        let host = &lower[1..end];
+        let rest = &lower[end + 1..];
+        if !rest.is_empty() {
+            let Some(port) = rest.strip_prefix(':') else {
+                return false;
+            };
+            if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+                return false;
+            }
+        }
+        host
+    } else if lower.matches(':').count() == 1 {
+        let Some((host, port)) = lower.split_once(':') else {
+            return false;
+        };
+        if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+            return false;
+        }
+        host
+    } else {
+        lower.as_str()
+    };
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+/// `true` nếu `Origin` là HTTP(S) loopback (`http://127.0.0.1:8787`, `http://localhost:...`,
+/// `http://[::1]:...`). Origin lạ / `null` / scheme khác ⇒ `false`.
+pub fn origin_is_loopback(origin: &str) -> bool {
+    let trimmed = origin.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = if lower.starts_with("http://") {
+        &trimmed["http://".len()..]
+    } else if lower.starts_with("https://") {
+        &trimmed["https://".len()..]
+    } else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    authority_is_loopback(authority)
+}
+
+fn forbidden_origin_response() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({
+            "error": "forbidden_origin",
+            "detail": "Origin/Host không phải loopback (chỉ chấp nhận 127.0.0.1 / localhost / ::1 khi CLOUD_MODE=false)",
+        })),
+    )
+        .into_response()
+}
+
+/// Route mutation chịu rate-limit cơ bản (spec Phase 2.2).
+pub fn is_rate_limited_mutation_route(method: &axum::http::Method, path: &str) -> bool {
+    let mutation_method = !matches!(
+        *method,
+        axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
+    );
+    if !mutation_method {
+        return false;
+    }
+    matches!(
+        path,
+        "/api/config/runtime" | "/api/halt" | "/api/resume" | "/halt" | "/resume" | "/api/swap"
+    ) || path.starts_with("/api/swap/")
+}
+
+/// Middleware bảo mật desktop (Phase 2.2):
+/// 1. `CLOUD_MODE=false`: request có `Origin` hoặc `Host` không phải loopback ⇒ **403**
+///    (request không có các header này — test/client CLI — vẫn được chấp nhận).
+/// 2. Rate-limit cơ bản cho route mutation ⇒ **429** khi vượt ngưỡng (mặc định 10 request/60s).
+async fn backend_security_middleware(
+    State(state): State<AppState>,
+    request: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if !state.cloud_mode {
+        if let Some(origin) = request
+            .headers()
+            .get(header::ORIGIN)
+            .and_then(|value| value.to_str().ok())
+        {
+            if !origin_is_loopback(origin) {
+                return forbidden_origin_response();
+            }
+        }
+        if let Some(host) = request
+            .headers()
+            .get(header::HOST)
+            .and_then(|value| value.to_str().ok())
+        {
+            if !authority_is_loopback(host) {
+                return forbidden_origin_response();
+            }
+        }
+    }
+
+    // Chỉ rate-limit request ĐÃ xác thực: giữ nguyên 401 cho token sai/thiếu (auth không bị che bởi 429).
+    if is_rate_limited_mutation_route(request.method(), request.uri().path())
+        && is_authenticated(&state, request.headers())
+    {
+        let max_requests = state
+            .env_i64("MUTATION_RATE_LIMIT_MAX")
+            .filter(|value| *value > 0)
+            .map(|value| value.min(10_000) as usize)
+            .unwrap_or(DEFAULT_MUTATION_RATE_LIMIT_MAX);
+        let window_ms = state
+            .env_i64("MUTATION_RATE_LIMIT_WINDOW_MS")
+            .filter(|value| *value > 0)
+            .map(|value| value.min(3_600_000) as u64)
+            .unwrap_or(DEFAULT_MUTATION_RATE_LIMIT_WINDOW_MS);
+        let retry_after_ms = {
+            let mut limiter = state
+                .mutation_rate
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            limiter.check_and_record(Instant::now(), max_requests, Duration::from_millis(window_ms))
+        };
+        if let Some(retry_after_ms) = retry_after_ms {
+            let retry_after_secs = retry_after_ms.div_ceil(1000).max(1).to_string();
+            let mut response = (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({
+                    "error": "rate_limited",
+                    "detail": "quá nhiều yêu cầu thay đổi cấu hình/trạng thái — thử lại sau",
+                    "retryAfterMs": retry_after_ms,
+                })),
+            )
+                .into_response();
+            if let Ok(value) = axum::http::HeaderValue::from_str(&retry_after_secs) {
+                response.headers_mut().insert(header::RETRY_AFTER, value);
+            }
+            return response;
+        }
+    }
+
+    next.run(request).await
+}
+
 async fn cloud_cors_middleware(
     request: Request,
     next: axum::middleware::Next,
@@ -737,18 +954,51 @@ async fn static_or_404(service: ServeDir, request: Request) -> Response {
     }
 }
 
-/// Kiểm token của request. `Some(response 401)` = TỪ CHỐI (kèm JSON `{error, detail}`).
+/// Kiểm token của request: chấp nhận `Authorization: Bearer <DASHBOARD_AUTH_TOKEN>` như cũ **hoặc**
+/// cookie phiên `ath_session` hợp lệ (cấp bởi `POST /api/auth/exchange`, TTL ngắn hạn, lưu RAM).
+/// `Some(response 401)` = TỪ CHỐI (kèm JSON `{error, detail}`).
 pub fn require_token(state: &AppState, headers: &HeaderMap) -> Option<Response> {
-    if authorized(headers, Some(state.token.as_str())) {
-        return None;
+    if is_authenticated(state, headers) {
+        None
+    } else {
+        Some(unauthorized_response())
     }
-    Some(
-        (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "unauthorized", "detail": UNAUTHORIZED_DETAIL })),
-        )
-            .into_response(),
+}
+
+/// `true` nếu request có Bearer token đúng HOẶC cookie phiên hợp lệ (cùng luật với [`require_token`]).
+pub fn is_authenticated(state: &AppState, headers: &HeaderMap) -> bool {
+    if authorized(headers, Some(state.token.as_str())) {
+        return true;
+    }
+    if let Some(session) = crate::auth::cookie_value(headers, crate::auth::AUTH_SESSION_COOKIE) {
+        let now_ms = state.now_ms();
+        let mut auth = state
+            .auth
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if auth.is_valid_session(&session, now_ms) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Như [`require_token`] nhưng CHỈ chấp nhận Bearer header (dùng cho endpoint phát one-time code —
+/// cookie phiên không được tự phát thêm code).
+pub fn require_bearer(state: &AppState, headers: &HeaderMap) -> Option<Response> {
+    if authorized(headers, Some(state.token.as_str())) {
+        None
+    } else {
+        Some(unauthorized_response())
+    }
+}
+
+fn unauthorized_response() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({ "error": "unauthorized", "detail": UNAUTHORIZED_DETAIL })),
     )
+        .into_response()
 }
 
 /// Thân lỗi 400 (tham số sai) — UI hiện chữ ngay cạnh chỗ gây lỗi.
@@ -880,7 +1130,11 @@ WATCHDOG_ENABLED=true\r\n";
 
     pub fn state_with_env(env_text: &str) -> AppState {
         let config = load_from_env_text(env_text).expect("cấu hình test phải hợp lệ");
-        let env = Arc::new(engine::config::parse_env(env_text));
+        let raw_env = engine::config::parse_env(env_text);
+        let (decrypted_env, security_status) =
+            crate::security::prepare_env(&raw_env, false, false)
+                .expect("env test phải giải mã được secret");
+        let env = Arc::new(decrypted_env);
         let license = crate::license::resolve_initial_license(&env, false);
         let runtime_v3 = V3RuntimeOverrides::from_env_map(&env);
         AppState {
@@ -911,16 +1165,19 @@ WATCHDOG_ENABLED=true\r\n";
             solana_client: None,
             solana_note: Some("solana: mock trong test".to_string()),
             arbitrum_nonce_lane: Arc::new(std::sync::Mutex::new(None)),
-            wfo_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             wfo_job: Arc::new(tokio::sync::RwLock::new(None)),
             worker_wakeup: Arc::new(tokio::sync::Notify::new()),
+            env_path: None,
+            security: Arc::new(std::sync::RwLock::new(security_status)),
+            auth: Arc::new(std::sync::Mutex::new(crate::auth::AuthState::default())),
+            mutation_rate: Arc::new(std::sync::Mutex::new(MutationRateLimiter::default())),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::test_state;
+    use super::test_support::{state_with_env, test_state};
     use super::*;
     use axum::body::{to_bytes, Body};
     use axum::http::Request as HttpRequest;
@@ -1275,5 +1532,669 @@ mod tests {
         assert!(!constant_time_eq(b"abc", b"abcd"));
         assert!(!constant_time_eq(b"", b"a"));
         assert!(constant_time_eq(b"", b""));
+    }
+
+    // ═════════════════════ Phase 2.1 + 2.2 security/auth/origin/rate-limit tests ═════════════════════
+
+    fn phase2_env(dir: &std::path::Path, extra: &str) -> String {
+        format!(
+            "MODE=PAPER\r\nDASHBOARD_HOST=127.0.0.1\r\nDASHBOARD_PORT=8787\r\nDASHBOARD_AUTH_TOKEN=token-phase2-abc\r\nOKX_API_BASE=http://127.0.0.1:9\r\nKRAKEN_API_BASE=http://127.0.0.1:9\r\nDATA_DIR={}\r\nHALT_FILE={}\r\n{}\r\n",
+            dir.join("data").display(),
+            dir.join("data").join("HALT").display(),
+            extra
+        )
+    }
+
+    fn phase2_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("ath-phase2-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        dir
+    }
+
+    async fn get_with_headers(
+        app: Router,
+        uri: &str,
+        headers: &[(&str, &str)],
+    ) -> (StatusCode, Vec<(String, String)>, Value) {
+        let mut builder = HttpRequest::builder().uri(uri);
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        let response = app
+            .oneshot(builder.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let header_pairs: Vec<(String, String)> = response
+            .headers()
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.as_str().to_string(),
+                    value.to_str().unwrap_or("").to_string(),
+                )
+            })
+            .collect();
+        let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, header_pairs, body)
+    }
+
+    #[tokio::test]
+    async fn plaintext_secret_env_exposes_security_flags_without_values() {
+        let dir = phase2_dir("plaintext");
+        let env_text = phase2_env(
+            &dir,
+            "PRIVATE_KEY=0xplain-secret-private-key\r\nTELEGRAM_BOT_TOKEN=123:SECRET_TG\r\nSUPABASE_SERVICE_ROLE_KEY=sb_secret_service_role\r\nSUPABASE_ANON_KEY=anon-public-key-value\r\n",
+        );
+        let state = state_with_env(&env_text);
+        let sec = state.security_status_snapshot();
+        assert!(sec.plaintext_detected());
+        assert!(sec.plaintext_secret_keys.contains(&"PRIVATE_KEY".to_string()));
+        assert!(sec
+            .plaintext_secret_keys
+            .contains(&"TELEGRAM_BOT_TOKEN".to_string()));
+        assert!(sec
+            .plaintext_secret_keys
+            .contains(&"SUPABASE_SERVICE_ROLE_KEY".to_string()));
+        assert!(sec.service_role_in_desktop);
+        assert!(sec.supabase_anon_key_configured);
+
+        let bearer = format!("Bearer {}", state.token);
+        let app = router(state.clone());
+        let (status, _, summary) =
+            get_with_headers(app.clone(), "/api/config/summary", &[("authorization", &bearer)]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(summary["plaintextSecretsDetected"], json!(true));
+        assert_eq!(summary["serviceRoleInDesktop"], json!(true));
+        assert_eq!(summary["supabaseAnonKeyConfigured"], json!(true));
+
+        let (status_s, _, status_body) =
+            get_with_headers(app, "/api/status", &[("authorization", &bearer)]).await;
+        assert_eq!(status_s, StatusCode::OK);
+        for body in [&summary, &status_body] {
+            assert_eq!(body["security"]["plaintextSecretsDetected"], json!(true));
+            assert_eq!(body["security"]["serviceRoleInDesktop"], json!(true));
+            assert_eq!(body["security"]["supabaseAnonKeyConfigured"], json!(true));
+            let keys = body["security"]["plaintextSecretKeys"].as_array().unwrap();
+            assert!(keys.iter().any(|k| k == "PRIVATE_KEY"));
+            let warnings = body["security"]["warnings"].as_array().unwrap();
+            assert!(warnings
+                .iter()
+                .any(|w| w["code"] == engine::secret_store::PLAINTEXT_SECRET_DETECTED));
+            assert!(warnings.iter().any(|w| w["code"] == crate::security::SERVICE_ROLE_IN_DESKTOP_CODE));
+            let serialized = body.to_string();
+            for secret_value in [
+                "0xplain-secret-private-key",
+                "123:SECRET_TG",
+                "sb_secret_service_role",
+                "anon-public-key-value",
+            ] {
+                assert!(
+                    !serialized.contains(secret_value),
+                    "security payload must never expose secret value"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dpapi_env_values_decrypt_in_ram_and_do_not_trigger_plaintext_warning() {
+        let dir = phase2_dir("dpapi");
+        let secret_key = "0xdeadbeef-secret-private-key";
+        let protected_key = engine::secret_store::protect_secret(secret_key).unwrap();
+        let sb_secret = "sb_secret_service_role_value";
+        let protected_sb = engine::secret_store::protect_secret(sb_secret).unwrap();
+        let env_text = phase2_env(
+            &dir,
+            &format!(
+                "PRIVATE_KEY={protected_key}\r\nSUPABASE_SERVICE_ROLE_KEY={protected_sb}\r\nSUPABASE_ANON_KEY=anon-key\r\n"
+            ),
+        );
+        assert!(env_text.contains(engine::secret_store::DPAPI_PREFIX));
+        let state = state_with_env(&env_text);
+        assert_eq!(
+            state.env.get("PRIVATE_KEY").map(String::as_str),
+            Some(secret_key),
+            "giá trị dpapi: phải được giải mã trong RAM"
+        );
+        assert_eq!(
+            state.env.get("SUPABASE_SERVICE_ROLE_KEY").map(String::as_str),
+            Some(sb_secret)
+        );
+        let sec = state.security_status_snapshot();
+        assert!(
+            sec.plaintext_secret_keys.is_empty(),
+            "giá trị dpapi: không bị coi là plaintext"
+        );
+        assert!(sec.service_role_in_desktop);
+        assert!(sec.supabase_anon_key_configured);
+        let payload = state.security_json();
+        assert_eq!(payload["plaintextSecretsDetected"], json!(false));
+        assert_eq!(payload["serviceRoleInDesktop"], json!(true));
+        let serialized = payload.to_string();
+        assert!(!serialized.contains(secret_key));
+        assert!(!serialized.contains(sb_secret));
+        assert!(!serialized.contains(&protected_key));
+        assert!(!serialized.contains(&protected_sb));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn encrypt_secrets_rejects_safely_without_env_path() {
+        let dir = phase2_dir("nopath");
+        let state = state_with_env(&phase2_env(&dir, "PRIVATE_KEY=plain-secret"));
+        assert!(state.env_path.is_none());
+        let app = router(state.clone());
+        let bearer = format!("Bearer {}", state.token);
+        let req = HttpRequest::builder()
+            .method("POST")
+            .uri("/api/security/encrypt-secrets")
+            .header(header::AUTHORIZATION, &bearer)
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"], "env_path_unavailable");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn encrypt_secrets_endpoint_encrypts_env_file_in_place_and_clears_warning() {
+        let dir = phase2_dir("encrypt");
+        let env_path = dir.join(".env");
+        let secret_key = "0xplain-evm-secret";
+        let tg_secret = "999:plain-telegram-secret";
+        let sb_secret = "sb_plain_service_role";
+        let env_text = phase2_env(
+            &dir,
+            &format!(
+                "PRIVATE_KEY={secret_key}\r\nTELEGRAM_BOT_TOKEN={tg_secret}\r\nSUPABASE_SERVICE_ROLE_KEY={sb_secret}\r\n"
+            ),
+        );
+        std::fs::write(&env_path, &env_text).unwrap();
+        let mut state = state_with_env(&env_text);
+        state.env_path = Some(env_path.clone());
+        let token = state.token.clone();
+        let app = router(state.clone());
+
+        // No token -> 401, file untouched.
+        let no_auth = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/security/encrypt-secrets")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(no_auth.status(), StatusCode::UNAUTHORIZED);
+        assert!(std::fs::read_to_string(&env_path).unwrap().contains(secret_key));
+
+        let ok_resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/security/encrypt-secrets")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let bytes = to_bytes(ok_resp.into_body(), 1024 * 1024).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["ok"], json!(true));
+        assert_eq!(body["plaintextSecretsDetected"], json!(false));
+        assert_eq!(body["remainingPlaintextKeys"], json!([]));
+        let encrypted_keys = body["encryptedKeys"].as_array().unwrap();
+        for key in ["PRIVATE_KEY", "TELEGRAM_BOT_TOKEN", "SUPABASE_SERVICE_ROLE_KEY"] {
+            assert!(
+                encrypted_keys.iter().any(|k| k == key),
+                "missing encrypted key {key}"
+            );
+        }
+        let response_text = body.to_string();
+        for secret in [secret_key, tg_secret, sb_secret] {
+            assert!(!response_text.contains(secret), "response leaked secret");
+            assert!(
+                !std::fs::read_to_string(&env_path).unwrap().contains(secret),
+                "file .env vẫn còn plaintext secret"
+            );
+        }
+        let file_text = std::fs::read_to_string(&env_path).unwrap();
+        assert!(file_text.contains(engine::secret_store::DPAPI_PREFIX));
+        assert!(file_text.contains(&format!("DASHBOARD_AUTH_TOKEN={token}")));
+        // File mã hóa giải mã lại đúng secret gốc.
+        let decrypted_text = engine::secret_store::decrypt_env_text(&file_text).unwrap();
+        assert!(decrypted_text.contains(&format!("PRIVATE_KEY={secret_key}")));
+        assert!(decrypted_text.contains(&format!("TELEGRAM_BOT_TOKEN={tg_secret}")));
+        assert!(decrypted_text.contains(&format!("SUPABASE_SERVICE_ROLE_KEY={sb_secret}")));
+        // State cảnh báo đã cập nhật + config summary phản ánh ngay.
+        assert!(state.security_status_snapshot().plaintext_secret_keys.is_empty());
+        let summary = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/api/config/summary")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(summary.status(), StatusCode::OK);
+        let summary_body: Value =
+            serde_json::from_slice(&to_bytes(summary.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+        assert_eq!(summary_body["plaintextSecretsDetected"], json!(false));
+        assert_eq!(summary_body["security"]["plaintextSecretsDetected"], json!(false));
+        // Gọi lại lần 2: idempotent, không còn key plaintext.
+        let again = app
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/security/encrypt-secrets")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(again.status(), StatusCode::OK);
+        let again_body: Value =
+            serde_json::from_slice(&to_bytes(again.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+        assert_eq!(again_body["encryptedKeys"], json!([]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn encrypt_secrets_accepts_cookie_session_from_one_time_code() {
+        let dir = phase2_dir("encrypt_cookie");
+        let env_path = dir.join(".env");
+        let secret_key = "0xplain-cookie-secret";
+        let env_text = phase2_env(&dir, &format!("PRIVATE_KEY={secret_key}\r\n"));
+        std::fs::write(&env_path, &env_text).unwrap();
+        let mut state = state_with_env(&env_text);
+        state.env_path = Some(env_path.clone());
+        let token = state.token.clone();
+        let app = router(state.clone());
+
+        // Luồng trình duyệt ngoài: issue-code (Bearer) -> exchange (one-time code) -> session cookie.
+        let issue = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/auth/issue-code")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(issue.status(), StatusCode::OK);
+        let issue_body: Value =
+            serde_json::from_slice(&to_bytes(issue.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+        let code = issue_body["code"].as_str().unwrap().to_string();
+        let exchange = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/auth/exchange")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "code": code }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(exchange.status(), StatusCode::OK);
+        let set_cookie = exchange
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .expect("phải có Set-Cookie")
+            .to_string();
+        let cookie_header = set_cookie.split(';').next().unwrap().to_string();
+
+        // Token rỗng trong RAM (trình duyệt ngoài chỉ có cookie HttpOnly) vẫn mã hóa được secret.
+        let resp = app
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/security/encrypt-secrets")
+                    .header(header::COOKIE, &cookie_header)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+        assert_eq!(body["ok"], json!(true));
+        assert_eq!(body["plaintextSecretsDetected"], json!(false));
+        let file_text = std::fs::read_to_string(&env_path).unwrap();
+        assert!(!file_text.contains(secret_key), ".env vẫn còn plaintext secret");
+        assert!(file_text.contains(engine::secret_store::DPAPI_PREFIX));
+        assert!(!body.to_string().contains(secret_key));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn auth_issue_exchange_cookie_and_one_time_code() {
+        let dir = phase2_dir("auth");
+        let state = state_with_env(&phase2_env(&dir, ""));
+        let token = state.token.clone();
+        let app = router(state.clone());
+        let bearer = format!("Bearer {token}");
+
+        // issue-code cần Bearer token.
+        let no_auth = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/auth/issue-code")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(no_auth.status(), StatusCode::UNAUTHORIZED);
+
+        let issue = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/auth/issue-code")
+                    .header(header::AUTHORIZATION, &bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(issue.status(), StatusCode::OK);
+        let issue_body: Value =
+            serde_json::from_slice(&to_bytes(issue.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+        let code = issue_body["code"].as_str().unwrap().to_string();
+        assert!(!code.is_empty());
+        assert_ne!(code, token);
+        assert_eq!(issue_body["expiresInSec"], json!(30));
+
+        // exchange đổi code -> Set-Cookie HttpOnly; SameSite=Strict; Path=/
+        let exchange = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/auth/exchange")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "code": code }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(exchange.status(), StatusCode::OK);
+        let set_cookie = exchange
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .expect("phải có Set-Cookie")
+            .to_string();
+        assert!(set_cookie.contains("HttpOnly"));
+        assert!(set_cookie.contains("SameSite=Strict"));
+        assert!(set_cookie.contains("Path=/"));
+        let session_token = set_cookie
+            .split(';')
+            .next()
+            .and_then(|pair| pair.split_once('='))
+            .map(|(_, value)| value.trim().to_string())
+            .expect("cookie phải có giá trị");
+        assert!(!session_token.is_empty());
+        assert_ne!(session_token, token);
+        let exchange_text =
+            String::from_utf8_lossy(&to_bytes(exchange.into_body(), 1024 * 1024).await.unwrap())
+                .to_string();
+        assert!(!exchange_text.contains(&session_token), "token không nằm trong body");
+        assert!(!exchange_text.contains(&token));
+
+        // Cookie session hợp lệ mở được route /api/* cũ (không cần Bearer header).
+        let cookie_header = format!("{}={session_token}", crate::auth::AUTH_SESSION_COOKIE);
+        let with_cookie = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/api/config/summary")
+                    .header(header::COOKIE, &cookie_header)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(with_cookie.status(), StatusCode::OK);
+        let bad_cookie = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/api/config/summary")
+                    .header(header::COOKIE, "ath_session=invalid-session")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_cookie.status(), StatusCode::UNAUTHORIZED);
+
+        // Code dùng 1 lần: đổi lần 2 -> 401.
+        let replay = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/auth/exchange")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "code": code }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
+        let replay_body: Value =
+            serde_json::from_slice(&to_bytes(replay.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+        assert_eq!(replay_body["error"], "invalid_code");
+
+        // Code hết hạn -> 401 và bị xóa khỏi RAM.
+        {
+            let mut auth = state.auth.lock().unwrap();
+            auth.codes.insert("expired-code".to_string(), 1);
+        }
+        let expired = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/auth/exchange")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"code":"expired-code"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(expired.status(), StatusCode::UNAUTHORIZED);
+        assert!(!state.auth.lock().unwrap().codes.contains_key("expired-code"));
+
+        // Cookie phiên không được tự phát one-time code (issue-code cần Bearer).
+        let cookie_issue = app
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/auth/issue-code")
+                    .header(header::COOKIE, &cookie_header)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cookie_issue.status(), StatusCode::UNAUTHORIZED);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn loopback_origin_and_host_guard_blocks_foreign_browser_requests() {
+        let dir = phase2_dir("origin");
+        let state = state_with_env(&phase2_env(&dir, ""));
+        let bearer = format!("Bearer {}", state.token);
+        let app = router(state.clone());
+
+        for bad_origin in ["https://evil.example", "http://192.168.1.10:8787", "null"] {
+            let (status, _, body) = get_with_headers(
+                app.clone(),
+                "/api/status",
+                &[("authorization", &bearer), ("origin", bad_origin)],
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "origin {bad_origin}");
+            assert_eq!(body["error"], "forbidden_origin");
+        }
+        for bad_host in ["evil.example", "192.168.1.10:8787", "localhost.evil.com"] {
+            let (status, _, body) = get_with_headers(
+                app.clone(),
+                "/api/status",
+                &[("authorization", &bearer), ("host", bad_host)],
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "host {bad_host}");
+            assert_eq!(body["error"], "forbidden_origin");
+        }
+        for good_origin in [
+            "http://127.0.0.1:8787",
+            "http://localhost:8787",
+            "http://[::1]:8787",
+        ] {
+            let (status, _, _) = get_with_headers(
+                app.clone(),
+                "/api/status",
+                &[("authorization", &bearer), ("origin", good_origin)],
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "origin {good_origin}");
+        }
+        for good_host in ["127.0.0.1:8787", "localhost:8787", "[::1]:8787"] {
+            let (status, _, _) = get_with_headers(
+                app.clone(),
+                "/api/status",
+                &[("authorization", &bearer), ("host", good_host)],
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "host {good_host}");
+        }
+        // Request không có Origin/Host (test/CLI) vẫn được chấp nhận.
+        let (status, _, _) =
+            get_with_headers(app.clone(), "/api/status", &[("authorization", &bearer)]).await;
+        assert_eq!(status, StatusCode::OK);
+
+        // CLOUD_MODE=true: không áp loopback Origin/Host.
+        let mut cloud_state = state_with_env(&phase2_env(&dir, ""));
+        cloud_state.cloud_mode = true;
+        let cloud_app = router(cloud_state.clone());
+        let cloud_bearer = format!("Bearer {}", cloud_state.token);
+        let (status, _, _) = get_with_headers(
+            cloud_app,
+            "/api/status",
+            &[("authorization", &cloud_bearer), ("origin", "https://evil.example")],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mutation_routes_are_rate_limited_with_429() {
+        let dir = phase2_dir("ratelimit");
+        let state = state_with_env(&phase2_env(&dir, ""));
+        let bearer = format!("Bearer {}", state.token);
+        let app = router(state.clone());
+        for i in 0..DEFAULT_MUTATION_RATE_LIMIT_MAX {
+            let resp = app
+                .clone()
+                .oneshot(
+                    HttpRequest::builder()
+                        .method("POST")
+                        .uri("/api/halt")
+                        .header(header::AUTHORIZATION, &bearer)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "request #{i} phải được phép");
+        }
+        let limited = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/halt")
+                    .header(header::AUTHORIZATION, &bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(limited.headers().get(header::RETRY_AFTER).is_some());
+        let limited_body: Value = serde_json::from_slice(
+            &to_bytes(limited.into_body(), 1024 * 1024).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(limited_body["error"], "rate_limited");
+
+        // GET đọc trạng thái không bị rate-limit.
+        let status_resp = app
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/api/status")
+                    .header(header::AUTHORIZATION, &bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status_resp.status(), StatusCode::OK);
+
+        assert!(is_rate_limited_mutation_route(
+            &axum::http::Method::POST,
+            "/api/config/runtime"
+        ));
+        assert!(is_rate_limited_mutation_route(
+            &axum::http::Method::DELETE,
+            "/api/halt"
+        ));
+        assert!(is_rate_limited_mutation_route(
+            &axum::http::Method::POST,
+            "/api/swap"
+        ));
+        assert!(!is_rate_limited_mutation_route(
+            &axum::http::Method::GET,
+            "/api/config/runtime"
+        ));
+        assert!(!is_rate_limited_mutation_route(
+            &axum::http::Method::POST,
+            "/api/v4/backtest"
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

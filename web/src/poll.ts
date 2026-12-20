@@ -158,14 +158,17 @@ interface PollState<T> {
 /**
  * Poll một đường dẫn. `path = null` ⇒ không gọi (khối tự hiện hướng dẫn).
  * `publicAccess: true` dùng cho `/health` (route MIỄN token).
+ * `sessionAuth: true` cho phiên cookie HttpOnly (trình duyệt ngoài đổi `?auth_code=...`) — không có
+ * Bearer token trong RAM nhưng request vẫn gửi `credentials: 'include'`.
  */
 export function usePoll<T>(
   path: string | null,
   periodMs: number,
   token: string,
-  options: { readonly publicAccess?: boolean } = {}
+  options: { readonly publicAccess?: boolean; readonly sessionAuth?: boolean } = {}
 ): Poll<T> {
-  const hasAuth = options.publicAccess === true || token !== '';
+  const sessionAuth = options.sessionAuth === true;
+  const hasAuth = options.publicAccess === true || token !== '' || sessionAuth;
   const enabled = path !== null && hasAuth;
   const [state, setState] = useState<PollState<T>>({ data: null, atMs: null, error: null, loading: false });
   const refreshRef = useRef<() => void>(() => undefined);
@@ -197,13 +200,18 @@ export function usePoll<T>(
     refreshRef.current = (): void => {
       void run(new AbortController().signal);
     };
-    const unregister = registerJob(`${path}\u0000${periodMs}\u0000${token}`, periodMs, run, true);
+    const unregister = registerJob(
+      `${path}\u0000${periodMs}\u0000${token}\u0000${sessionAuth ? 'cookie' : 'bearer'}`,
+      periodMs,
+      run,
+      true
+    );
     return () => {
       alive = false;
       refreshRef.current = () => undefined;
       unregister();
     };
-  }, [path, periodMs, token, enabled]);
+  }, [path, periodMs, token, enabled, sessionAuth]);
 
   return {
     data: state.data,

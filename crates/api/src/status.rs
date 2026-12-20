@@ -723,8 +723,13 @@ pub fn read_status_with_overrides(
     // ── THÂN `/api/status` (đúng danh sách §166) ────────────────────────────────────────────────
     // `pendingTx`/`pendingTxCount`/`alerts.total`/`alerts.codes`: `Option` đi THẲNG vào payload ⇒ thiếu
     // nguồn là `null` (kèm note ở `disk.notes`), KHÔNG có nhánh nào biến "chưa đọc được" thành `0`/`{}`.
+    let security = state.security_json();
     let mut payload = json!({
         "generatedAtMs": now_ms,
+        "security": security,
+        "plaintextSecretsDetected": security["plaintextSecretsDetected"],
+        "serviceRoleInDesktop": security["serviceRoleInDesktop"],
+        "supabaseAnonKeyConfigured": security["supabaseAnonKeyConfigured"],
         "uptimeMs": state.uptime_ms(),
         "mode": state.config.mode.as_str(),
         "strategyVersion": strategy_version,

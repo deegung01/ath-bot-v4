@@ -5,8 +5,19 @@
  * `argx/src/dashboard/types.ts` — chỉ ĐỌC để đối chiếu, KHÔNG import chéo dự án):
  *  - giá trị CHƯA ĐO ĐƯỢC = `null`, kèm `reason`/`note`/`notes` nói vì sao ⇒ UI in `—` + lý do;
  *  - KHÔNG có nhánh im lặng: mọi `null` phải giải thích được;
- *  - token KHÔNG bao giờ nằm trong URL; mọi route (trừ `/health`) đòi `Authorization: Bearer <token>`.
+ *  - token KHÔNG bao giờ nằm trong URL; mọi route (trừ `/health`) đòi `Authorization: Bearer <token>`
+ *    hoặc cookie phiên `HttpOnly` cấp bởi `POST /api/auth/exchange` (Phase 2.2).
  */
+
+declare global {
+  interface Window {
+    /**
+     * Token Dashboard do launcher WebView2 inject thẳng vào RAM renderer (`initialization_script`).
+     * KHÔNG ghi localStorage, KHÔNG đưa vào URL/history, KHÔNG log.
+     */
+    __ATH_AUTH_TOKEN__?: string;
+  }
+}
 
 /** `/health` — MIỄN token (chỉ nói tiến trình API còn sống + có chạy trên máy này không). */
 export interface HealthPayload {
@@ -711,6 +722,26 @@ export interface FleetPayload {
   readonly instances: readonly FleetInstance[];
 }
 
+/** Cảnh báo bảo mật an toàn (chỉ tên khoá, KHÔNG bao giờ chứa giá trị secret). */
+export interface SecurityWarning {
+  readonly code: string;
+  readonly key: string;
+  readonly severity: string;
+  readonly message: string;
+}
+
+/** `/api/config/summary` → `security` (Phase 2.1: DPAPI + service_role trong desktop). */
+export interface SecurityStatusPayload {
+  readonly plaintextSecretsDetected: boolean;
+  readonly plaintextSecretKeys: readonly string[];
+  readonly serviceRoleInDesktop: boolean;
+  readonly supabaseAnonKeyConfigured: boolean;
+  readonly envFileConfigured: boolean;
+  readonly encryptionAvailable: boolean;
+  readonly cloudMode: boolean;
+  readonly warnings: readonly SecurityWarning[];
+}
+
 export interface ConfigSummaryPayload {
   readonly network: string;
   readonly mode: string;
@@ -735,6 +766,27 @@ export interface ConfigSummaryPayload {
   readonly kellyFraction?: number;
   readonly solanaJitoEnabled?: boolean;
   readonly jitoEnabled?: boolean;
+  /** Phase 2.1 — cờ bảo mật desktop (top-level + object `security`). */
+  readonly plaintextSecretsDetected?: boolean;
+  readonly serviceRoleInDesktop?: boolean;
+  readonly supabaseAnonKeyConfigured?: boolean;
+  readonly security?: SecurityStatusPayload;
+}
+
+/** `POST /api/auth/exchange` — đổi one-time `auth_code` lấy cookie phiên HttpOnly. */
+export interface AuthExchangePayload {
+  readonly ok?: boolean;
+  readonly expiresAtMs?: number;
+  readonly expiresInSec?: number;
+}
+
+/** `POST /api/security/encrypt-secrets` — kết quả mã hóa secret plaintext bằng DPAPI. */
+export interface EncryptSecretsPayload {
+  readonly ok?: boolean;
+  readonly encryptedKeys?: readonly string[];
+  readonly remainingPlaintextKeys?: readonly string[];
+  readonly plaintextSecretsDetected?: boolean;
+  readonly security?: SecurityStatusPayload;
 }
 
 export interface RuntimeConfigPatch {

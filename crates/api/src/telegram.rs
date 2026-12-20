@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::{extract::State, http::HeaderMap, response::Response};
-use engine::v3_engine::{V3Config, V3State};
+use engine::legacy_v3::{LegacyRuntimeConfig, V3State};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::RwLock;
@@ -346,7 +346,7 @@ async fn build_v3_reply(state: &AppState) -> String {
     .await
     .unwrap_or_else(|_| (V3State::default(), "Default"));
 
-    let cfg = V3Config::from_env(&state.env);
+    let cfg = LegacyRuntimeConfig::from_env(&state.env);
     let pos_label = if v3_state.active {
         format!(
             "OPEN @ `${:.2}` (Peak `${:.2}`, Hard SL `${:.2}`)",
@@ -687,9 +687,12 @@ mod tests {
             solana_client: None,
             solana_note: None,
             arbitrum_nonce_lane: Arc::new(std::sync::Mutex::new(None)),
-            wfo_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             wfo_job: Arc::new(RwLock::new(None)),
             worker_wakeup: Arc::new(tokio::sync::Notify::new()),
+            env_path: None,
+            security: Arc::new(std::sync::RwLock::new(crate::security::SecurityStatus::default())),
+            auth: Arc::new(std::sync::Mutex::new(crate::auth::AuthState::default())),
+            mutation_rate: Arc::new(std::sync::Mutex::new(crate::app::MutationRateLimiter::default())),
         };
 
         let help = handle_command("/help", &state).await;
@@ -764,9 +767,12 @@ mod tests {
             solana_client: None,
             solana_note: None,
             arbitrum_nonce_lane: Arc::new(std::sync::Mutex::new(None)),
-            wfo_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             wfo_job: Arc::new(RwLock::new(None)),
             worker_wakeup: Arc::new(tokio::sync::Notify::new()),
+            env_path: None,
+            security: Arc::new(std::sync::RwLock::new(crate::security::SecurityStatus::default())),
+            auth: Arc::new(std::sync::Mutex::new(crate::auth::AuthState::default())),
+            mutation_rate: Arc::new(std::sync::Mutex::new(crate::app::MutationRateLimiter::default())),
         };
 
         let v3 = handle_command("/v3", &state).await;
@@ -911,9 +917,12 @@ mod tests {
             solana_client: None,
             solana_note: None,
             arbitrum_nonce_lane: Arc::new(std::sync::Mutex::new(None)),
-            wfo_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             wfo_job: Arc::new(RwLock::new(None)),
             worker_wakeup: Arc::new(tokio::sync::Notify::new()),
+            env_path: None,
+            security: Arc::new(std::sync::RwLock::new(crate::security::SecurityStatus::default())),
+            auth: Arc::new(std::sync::Mutex::new(crate::auth::AuthState::default())),
+            mutation_rate: Arc::new(std::sync::Mutex::new(crate::app::MutationRateLimiter::default())),
         };
         let tg_status = init_telegram_bot(&state);
         state.telegram_status = tg_status;

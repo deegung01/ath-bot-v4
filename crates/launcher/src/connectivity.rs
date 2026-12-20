@@ -52,6 +52,8 @@ pub struct TestConnectivityInput {
     #[serde(default)]
     pub supabase_url: String,
     #[serde(default)]
+    pub supabase_anon_key: String,
+    #[serde(default)]
     pub supabase_service_role_key: String,
 }
 
@@ -373,12 +375,19 @@ pub fn winhttp_request(
     Ok((status_code as u16, out))
 }
 
+/// Phân giải secret để thăm dò kết nối: giá trị masked lấy từ `.env`, nếu là `dpapi:` thì giải mã
+/// trong RAM (lỗi giải mã ⇒ rỗng, fail-closed, không lộ ciphertext ra request/log).
 fn resolve_secret(raw: &str, env: &EnvFile, key: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed == MASKED_KEY {
+    let value = if trimmed == MASKED_KEY {
         env.get(key).unwrap_or("").trim().to_string()
     } else {
         trimmed.to_string()
+    };
+    if engine::secret_store::is_dpapi(&value) {
+        engine::secret_store::unprotect_secret(&value).unwrap_or_default()
+    } else {
+        value
     }
 }
 
@@ -659,7 +668,7 @@ fn probe_supabase(supabase_url: &str, service_key: &str) -> ConnectivityItem {
             status: "fail".to_string(),
             ok: false,
             latency_ms: None,
-            detail: "Thiếu SUPABASE_SERVICE_ROLE_KEY".to_string(),
+            detail: "Thiếu SUPABASE_ANON_KEY (hoặc SUPABASE_SERVICE_ROLE_KEY)".to_string(),
         };
     }
     if key.chars().any(|c| c == '\r' || c == '\n' || c.is_control()) {
@@ -669,7 +678,7 @@ fn probe_supabase(supabase_url: &str, service_key: &str) -> ConnectivityItem {
             status: "fail".to_string(),
             ok: false,
             latency_ms: None,
-            detail: "SUPABASE_SERVICE_ROLE_KEY chứa ký tự không hợp lệ".to_string(),
+            detail: "Supabase key chứa ký tự không hợp lệ".to_string(),
         };
     }
 
@@ -700,7 +709,7 @@ fn probe_supabase(supabase_url: &str, service_key: &str) -> ConnectivityItem {
                     status: "fail".to_string(),
                     ok: false,
                     latency_ms: Some(latency_ms),
-                    detail: format!("Service Role Key bị từ chối (HTTP {})", status),
+                    detail: format!("Supabase key bị từ chối (HTTP {})", status),
                 }
             } else {
                 ConnectivityItem {
@@ -729,7 +738,24 @@ pub fn run_connectivity_tests(env_path: &Path, input: &TestConnectivityInput) ->
         .unwrap_or_else(|_| EnvFile::parse(env_path.to_path_buf(), ""));
 
     let tg_token = resolve_secret(&input.tg_token, &env, "TELEGRAM_BOT_TOKEN");
-    let sb_key = resolve_secret(&input.supabase_service_role_key, &env, "SUPABASE_SERVICE_ROLE_KEY");
+    let sb_anon = {
+        let resolved = resolve_secret(&input.supabase_anon_key, &env, "SUPABASE_ANON_KEY");
+        if resolved.trim().is_empty() {
+            env.get("SUPABASE_ANON_KEY").unwrap_or("").trim().to_string()
+        } else {
+            resolved
+        }
+    };
+    let sb_legacy = resolve_secret(
+        &input.supabase_service_role_key,
+        &env,
+        "SUPABASE_SERVICE_ROLE_KEY",
+    );
+    let sb_key = if !sb_anon.trim().is_empty() {
+        sb_anon
+    } else {
+        sb_legacy
+    };
     let is_solana_net = input.network.to_lowercase().contains("sol");
 
     let mut rpc_targets: Vec<(&'static str, String, bool)> = Vec::new();
@@ -868,8 +894,57 @@ mod tests {
     use super::*;
     use std::fs;
     use std::io::{Read, Write};
-    use std::net::TcpListener;
+    use std::net::{Shutdown, TcpListener, TcpStream};
     use std::thread;
+
+    /// Đọc trọn 1 HTTP request (headers + body theo Content-Length) để server mock không đóng
+    /// socket khi còn byte chưa đọc (Windows sẽ gửi RST ⇒ WinHTTP 12030).
+    fn read_http_request(stream: &mut TcpStream) -> String {
+        let mut data = Vec::new();
+        let mut buf = [0u8; 1024];
+        let header_end = loop {
+            let n = stream.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                break None;
+            }
+            data.extend_from_slice(&buf[..n]);
+            if let Some(pos) = data.windows(4).position(|window| window == b"\r\n\r\n") {
+                break Some(pos + 4);
+            }
+            if data.len() > 64 * 1024 {
+                break None;
+            }
+        };
+        if let Some(header_end) = header_end {
+            let headers = String::from_utf8_lossy(&data[..header_end]);
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    if name.trim().eq_ignore_ascii_case("content-length") {
+                        value.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            while data.len() < header_end + content_length {
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                data.extend_from_slice(&buf[..n]);
+            }
+        }
+        String::from_utf8_lossy(&data).into_owned()
+    }
+
+    /// Ghi response rồi đóng nửa ghi đúng cách (FIN) thay vì drop ngay gây RST trên Windows.
+    fn write_http_response(stream: &mut TcpStream, response: &str) {
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+        let _ = stream.shutdown(Shutdown::Write);
+    }
 
     #[test]
     fn test_parse_http_url_and_sanitization() {
@@ -903,9 +978,7 @@ mod tests {
         let server = thread::spawn(move || {
             for _ in 0..3 {
                 let (mut stream, _) = listener.accept().unwrap();
-                let mut buf = [0u8; 2048];
-                let n = stream.read(&mut buf).unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]);
+                let req = read_http_request(&mut stream);
 
                 let (status_line, body) = if req.contains("POST /rpc") {
                     (
@@ -930,7 +1003,7 @@ mod tests {
                     body.len(),
                     body
                 );
-                let _ = stream.write_all(resp.as_bytes());
+                write_http_response(&mut stream, &resp);
             }
         });
 
@@ -966,12 +1039,16 @@ mod tests {
         let env_path = dir.join(".env");
         fs::write(
             &env_path,
-            "TELEGRAM_BOT_TOKEN=secret_from_env\r\nSUPABASE_SERVICE_ROLE_KEY=sb_from_env\r\n",
+            "TELEGRAM_BOT_TOKEN=secret_from_env\r\nSUPABASE_ANON_KEY=anon_from_env\r\nSUPABASE_SERVICE_ROLE_KEY=sb_from_env\r\n",
         )
         .unwrap();
 
         let env = EnvFile::load(&env_path).unwrap();
         assert_eq!(resolve_secret(MASKED_KEY, &env, "TELEGRAM_BOT_TOKEN"), "secret_from_env");
+        assert_eq!(
+            resolve_secret(MASKED_KEY, &env, "SUPABASE_ANON_KEY"),
+            "anon_from_env"
+        );
         assert_eq!(
             resolve_secret(MASKED_KEY, &env, "SUPABASE_SERVICE_ROLE_KEY"),
             "sb_from_env"
@@ -984,6 +1061,16 @@ mod tests {
         assert!(!report.all_ok);
         assert_eq!(report.fail_count, 0);
         assert!(report.skip_count >= 2);
+
+        // Secret đã mã hóa DPAPI được giải mã trong RAM khi probe (không lộ ciphertext ra ngoài).
+        let protected = engine::secret_store::protect_secret("secret_dpapi").unwrap();
+        fs::write(&env_path, format!("TELEGRAM_BOT_TOKEN={protected}\r\n")).unwrap();
+        let env_dpapi = EnvFile::load(&env_path).unwrap();
+        assert_eq!(resolve_secret(MASKED_KEY, &env_dpapi, "TELEGRAM_BOT_TOKEN"), "secret_dpapi");
+        // Ciphertext hỏng ⇒ rỗng (fail-closed), không trả nguyên chuỗi dpapi.
+        fs::write(&env_path, "TELEGRAM_BOT_TOKEN=dpapi:%%%bad%%%\r\n").unwrap();
+        let env_bad = EnvFile::load(&env_path).unwrap();
+        assert_eq!(resolve_secret(MASKED_KEY, &env_bad, "TELEGRAM_BOT_TOKEN"), "");
 
         let _ = fs::remove_dir_all(&dir);
     }
