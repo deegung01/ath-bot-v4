@@ -11,6 +11,7 @@
 
 import { memo, useEffect, useState, type ReactNode } from 'react';
 
+import { describeFailurePlain } from '../api';
 import { InternalChart } from '../chart/InternalChart';
 import {
   buildTvWidgetConfig,
@@ -118,7 +119,11 @@ export const TradingViewWrapper = memo(function TradingViewWrapper({
           : `biểu đồ NỘI BỘ — ${TV_FALLBACK_NOTE} · lý do: ${tvState.reason ?? 'widget không báo lỗi'}`;
 
   const metadataGrid = c === null ? (
-    candles.loading ? (
+    candles.error !== null ? (
+      <p className="msg err m-0" role="alert">
+        Không đọc được dữ liệu biểu đồ (/api/candles): {describeFailurePlain(candles.error)}
+      </p>
+    ) : candles.loading ? (
       <Skeleton rows={3} label="đang tải nến (/api/candles — nến ĐÃ ĐÓNG của bot)…" />
     ) : (
       <p className="small m-0">chưa có bản đọc /api/candles (nến ĐÃ ĐÓNG của bot: OKX là chuẩn, Kraken đối chiếu).</p>
@@ -230,6 +235,13 @@ export const TradingViewWrapper = memo(function TradingViewWrapper({
           <InternalChart candles={c} pair={pair} v4Signal={v4Signal} v3Signal={v3Signal} tf={tf} compact={compact} />
         </div>
       </div>
+
+      {compact && candles.error !== null ? (
+        <p className="msg err m-0" role="alert">
+          Không tải được dữ liệu biểu đồ mới
+          {c !== null ? ' — biểu đồ đang hiển thị bản đọc cũ' : ''}: {describeFailurePlain(candles.error)}
+        </p>
+      ) : null}
 
       {!compact ? (
         <>

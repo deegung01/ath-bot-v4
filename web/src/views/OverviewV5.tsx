@@ -1,11 +1,16 @@
 import { useState, type ReactNode } from 'react';
 
+import { describeFailurePlain } from '../api';
 import { isSupportedPair, type SupportedTradingPair } from '../components/MarketScannerBar';
+import { Btn } from '../components/ui';
+import { modeLabel as formatModeLabel } from '../mode';
 import { PAIR_CATALOG, pairsForNetwork } from '../pairMeta';
+import { rotationExplanation, rotationModelFrom, rotationSummaryLine } from '../rotation';
 import { TradingViewWrapper } from '../components/TradingViewWrapper';
-import type { Poll } from '../poll';
+import type { ApiFailure, Poll } from '../poll';
 import type {
   CandlesPayload,
+  ConfigSummaryPayload,
   DashboardStatus,
   LedgerPayload,
   MarketScannerPayload,
@@ -22,11 +27,14 @@ export interface OverviewV5Props {
   readonly v4Portfolio: Poll<V4PortfolioPayload>;
   readonly v4Signal: Poll<V4SignalPayload>;
   readonly scanner: Poll<MarketScannerPayload>;
+  readonly configSummary?: Poll<ConfigSummaryPayload>;
   readonly chartPair: SupportedTradingPair;
   readonly activePair: string;
   readonly strategyVersion?: string | null;
   readonly tf: string;
   readonly nowMs: number;
+  /** Gọi lại các nguồn dữ liệu của Tổng quan (nút "Thử lại" khi API lỗi). */
+  readonly onRefresh: () => void;
   readonly onSelectPair: (pair: SupportedTradingPair) => void;
   readonly onTfChange: (tf: string) => void;
   readonly onSetTradingPair?: (pair: SupportedTradingPair) => Promise<void>;
@@ -38,7 +46,8 @@ const PAIR_META: Record<string, { name: string; color: string }> = Object.fromEn
 
 function fmtUsd(v: number | null | undefined, digits = 2): string {
   if (typeof v !== 'number' || !Number.isFinite(v)) return '—';
-  return `$${v.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })}`;
+  const abs = Math.abs(v).toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
+  return `${v < 0 ? '-' : ''}$${abs}`;
 }
 
 function fmtPrice(v: number | null | undefined): string {
@@ -49,20 +58,39 @@ function fmtPrice(v: number | null | undefined): string {
 
 function fmtPct(v: number | null | undefined): string {
   if (typeof v !== 'number' || !Number.isFinite(v)) return '—';
+  if (Math.abs(v) < 0.005) return '0.00%';
   return `${v >= 0 ? '+' : ''}${v.toFixed(2)}%`;
+}
+
+/** Giá khớp trong sổ lệnh là chuỗi số thập phân — chuẩn hoá về USD có dấu phẩy, tránh lặp dấu $. */
+function fmtFillPrice(raw: string | null | undefined): string {
+  if (raw === null || raw === undefined) return 'Đã khớp';
+  const cleaned = raw.trim().replace(/^\$/, '');
+  if (cleaned === '') return 'Đã khớp';
+  const n = Number(cleaned);
+  if (!Number.isFinite(n)) return `$${cleaned}`;
+  return fmtUsd(n, n >= 1 ? 2 : 4);
+}
+
+function friendlyApiError(f: ApiFailure): string {
+  if (f.status === 401) return 'phiên kết nối đã hết hạn — hãy kết nối lại';
+  return describeFailurePlain(f);
 }
 
 export function OverviewV5({
   status,
   ledger,
+  orders,
   candles,
   v4Portfolio,
   v4Signal,
   scanner,
+  configSummary,
   chartPair,
   activePair,
   strategyVersion = null,
   tf,
+  onRefresh,
   onSelectPair,
   onTfChange,
   onSetTradingPair
@@ -77,9 +105,12 @@ export function OverviewV5({
     setPairMsg(null);
     try {
       await onSetTradingPair(pair);
-      setPairMsg({ ok: true, text: `Đã chuyển bot sang giao dịch ${pair.replace('-', ' / ')}` });
+      setPairMsg({
+        ok: true,
+        text: `Đã đặt ${pair.replace('-', ' / ')} làm cặp xem chính — bot vẫn xoay vòng rổ đa mã`
+      });
     } catch (e) {
-      setPairMsg({ ok: false, text: `Không đổi được cặp: ${e instanceof Error ? e.message : String(e)}` });
+      setPairMsg({ ok: false, text: `Không đổi được cặp chính: ${e instanceof Error ? e.message : String(e)}` });
     } finally {
       setPairBusy(null);
     }
@@ -88,11 +119,12 @@ export function OverviewV5({
   const port = v4Portfolio.data;
   const totalEquity = port?.equityUsd ?? status.data?.equityUsd ?? null;
   const cashUsd = port?.cashUsd ?? totalEquity;
-  const deployedUsd = port?.deployedUsd ?? 0;
+  const deployedUsd = port?.deployedUsd ?? null;
   const totalPnlUsd = port?.totalPnlUsd ?? null;
   const totalPnlPct = port?.totalPnlPct ?? null;
   const drawdownPct = port?.drawdownPct ?? null;
-  const pnlPos = typeof totalPnlUsd === 'number' && totalPnlUsd >= 0;
+  const pnlPos = typeof totalPnlUsd === 'number' && totalPnlUsd > 0;
+  const pnlFlat = typeof totalPnlUsd === 'number' && Math.abs(totalPnlUsd) < 0.005;
 
   const activePositions = (port?.pairs ?? []).filter((p) => (p.sizeUsd ?? 0) > 0.01);
   const denom = typeof totalEquity === 'number' && totalEquity > 0 ? totalEquity : 1;
@@ -103,30 +135,113 @@ export function OverviewV5({
 
   const scannerPairs = scanner.data?.pairs ?? [];
   const network = String(port?.network ?? status.data?.network ?? '').toLowerCase();
+  // Mô hình thực tế: bot xoay vòng rổ đa mã; "cặp chính" chỉ là cặp mặc định hiển thị.
+  const rotationModel = rotationModelFrom(port, network);
+  const rotationSummary = rotationSummaryLine(rotationModel);
+  const rotationHint = rotationExplanation(rotationModel);
+  const executablePairs = new Set(rotationModel.execPairs.map((p) => p.toUpperCase()));
   const fallbackPairs: readonly SupportedTradingPair[] = pairsForNetwork(network)
     .map((m) => m.pair)
     .filter((p): p is SupportedTradingPair => isSupportedPair(p));
   const scannerWatchlist = scannerPairs
     .map((p) => p.pair)
     .filter((p): p is SupportedTradingPair => isSupportedPair(p));
+  const rotationWatchlist = rotationModel.execPairs
+    .map((p) => p.toUpperCase())
+    .filter((p): p is SupportedTradingPair => isSupportedPair(p));
   const activePairSupported: SupportedTradingPair | null = isSupportedPair(activePair) ? activePair : null;
+  const mergedWatchlist = [...new Set<SupportedTradingPair>([...rotationWatchlist, ...scannerWatchlist])];
   const watchlistBase: SupportedTradingPair[] =
-    scannerWatchlist.length > 0 ? scannerWatchlist : [...fallbackPairs];
+    mergedWatchlist.length > 0 ? mergedWatchlist : [...fallbackPairs];
   const watchlistPairs: SupportedTradingPair[] =
     activePairSupported !== null && !watchlistBase.includes(activePairSupported)
       ? [activePairSupported, ...watchlistBase]
       : watchlistBase;
+  /** Chưa có cả /api/status lẫn /api/v4/portfolio ⇒ không dựng số liệu 0 giả hay cặp fallback. */
+  const noData = port === null && status.data === null;
 
   const selectedPort = (port?.pairs ?? []).find((p) => p.pair === chartPair);
   const recentTrades = (ledger.data?.rows ?? []).slice(0, 8);
+  const ledgerFailed = ledger.error !== null;
+  const ledgerUnavailable = ledgerFailed && ledger.data === null;
+  const positionsUnavailable = v4Portfolio.error !== null && v4Portfolio.data === null;
+  const signalFailed = v4Signal.error !== null;
   const signalAction = v4Signal.data?.action ?? 'HOLD';
-  const modeLabel = (status.data?.mode ?? 'PAPER').toUpperCase() === 'LIVE' ? 'Tiền thật' : 'Thử nghiệm';
+  const modeTitle = formatModeLabel(port?.mode ?? status.data?.mode);
+  const modeLabel = modeTitle ?? '—';
   const signalLabel =
-    signalAction === 'BUY' ? 'Vào lệnh mua' : signalAction === 'EXIT' ? 'Thoát bảo vệ' : 'Đang theo dõi';
-  const signalTone = signalAction === 'BUY' ? ' is-up' : signalAction === 'EXIT' ? ' is-down' : '';
+    signalFailed
+      ? v4Signal.data === null
+        ? 'Không đọc được tín hiệu'
+        : 'Không đọc được tín hiệu mới (số cũ)'
+      : signalAction === 'BUY'
+        ? 'Vào lệnh mua'
+        : signalAction === 'EXIT'
+          ? 'Thoát bảo vệ'
+          : 'Đang theo dõi';
+  const signalTone = signalFailed
+    ? ' is-down'
+    : signalAction === 'BUY'
+      ? ' is-up'
+      : signalAction === 'EXIT'
+        ? ' is-down'
+        : '';
+
+  // Lỗi API KHÔNG bị nuốt: gom MỌI nguồn của Overview + mốc cập nhật cuối + nút Thử lại.
+  const failingPolls = [
+    { label: 'trạng thái bot', poll: status },
+    { label: 'danh mục V4', poll: v4Portfolio },
+    { label: 'bảng giá thị trường', poll: scanner },
+    { label: 'lịch sử giao dịch', poll: ledger },
+    { label: 'dữ liệu biểu đồ', poll: candles },
+    { label: 'tín hiệu V4', poll: v4Signal },
+    { label: 'sổ lệnh', poll: orders },
+    ...(configSummary === undefined ? [] : [{ label: 'cấu hình bot', poll: configSummary }])
+  ].filter((item) => item.poll.error !== null);
+  const failingLabels = failingPolls.map((item) => item.label);
+  const firstFailure = failingPolls[0]?.poll.error ?? null;
+  const lastUpdatedMs = Math.max(
+    status.atMs ?? 0,
+    v4Portfolio.atMs ?? 0,
+    scanner.atMs ?? 0,
+    ledger.atMs ?? 0,
+    candles.atMs ?? 0,
+    v4Signal.atMs ?? 0,
+    orders.atMs ?? 0,
+    configSummary?.atMs ?? 0
+  );
+  const lastUpdatedText = lastUpdatedMs > 0 ? new Date(lastUpdatedMs).toLocaleTimeString('vi-VN') : null;
 
   return (
     <div className="ov-page">
+      {failingPolls.length > 0 ? (
+        <section className="card ov-error" role="alert" aria-label="Lỗi tải dữ liệu">
+          <div className="ov-error-body">
+            <strong className="ov-error-title">Không tải được dữ liệu mới từ máy chủ</strong>
+            <p className="ov-error-text">
+              Nguồn lỗi: {failingLabels.join(', ')}.
+              {firstFailure !== null ? ` Chi tiết: ${friendlyApiError(firstFailure)}.` : ''}{' '}
+              {lastUpdatedText !== null
+                ? `Số đang hiển thị là lần cập nhật cuối lúc ${lastUpdatedText}.`
+                : 'Chưa có dữ liệu mới — hãy kiểm tra kết nối rồi bấm Thử lại.'}
+            </p>
+          </div>
+          <Btn small kind="normal" onClick={onRefresh} title="Tải lại dữ liệu Tổng quan">
+            Thử lại
+          </Btn>
+        </section>
+      ) : null}
+
+      {noData ? (
+        <section className="card ov-empty" aria-label="Chưa có dữ liệu">
+          <h2 className="ov-title">Chưa có dữ liệu để hiển thị</h2>
+          <p className="ov-desc">
+            Chưa kết nối được máy chủ hoặc mã kết nối không còn hiệu lực. Hãy kiểm tra mã kết nối ở trên rồi bấm
+            “Thử lại”.
+          </p>
+        </section>
+      ) : (
+      <>
       {/* 1. Tổng tài sản — một khối phẳng, đường kẻ mảnh thay vì 4 hộp */}
       <section className="card ov-assets" aria-label="Tổng tài sản">
         <div className="ov-assets-grid">
@@ -139,10 +254,10 @@ export function OverviewV5({
             <div className="ov-label">Lãi / Lỗ ròng</div>
             <div
               className={`ov-value tabular-nums${
-                totalPnlUsd === null ? '' : pnlPos ? ' is-up' : ' is-down'
+                totalPnlUsd === null || pnlFlat ? '' : pnlPos ? ' is-up' : ' is-down'
               }`}
             >
-              {totalPnlUsd === null ? '—' : `${pnlPos ? '+' : ''}${fmtUsd(totalPnlUsd)}`}
+              {totalPnlUsd === null ? '—' : `${pnlPos && !pnlFlat ? '+' : ''}${fmtUsd(totalPnlUsd)}`}
               {totalPnlPct !== null ? (
                 <span className="ov-value-sub">({fmtPct(totalPnlPct)})</span>
               ) : null}
@@ -160,11 +275,9 @@ export function OverviewV5({
           <div className="ov-asset-cell">
             <div className="ov-label">Mức sụt giảm · {modeLabel}</div>
             <div
-              className={`ov-value tabular-nums${
-                (drawdownPct ?? 0) > 8 ? ' is-warn' : ' is-up'
-              }`}
+              className={`ov-value tabular-nums${(drawdownPct ?? 0) > 8 ? ' is-warn' : ''}`}
             >
-              {drawdownPct === null ? '0.00%' : `${drawdownPct.toFixed(2)}%`}
+              {drawdownPct === null ? '—' : `${drawdownPct.toFixed(2)}%`}
             </div>
           </div>
         </div>
@@ -204,14 +317,15 @@ export function OverviewV5({
         </div>
       </section>
 
-      {/* 2. Cặp giao dịch — danh sách dòng phẳng, bấm xem biểu đồ, nút đặt cặp bot */}
-      <section className="card ov-pairs" aria-label="Cặp giao dịch">
+      {/* 2. Rổ xoay vòng đa mã — danh sách cặp để xem biểu đồ, nút đặt "cặp chính (hiển thị)" */}
+      <section className="card ov-pairs" aria-label="Rổ xoay vòng đa mã và cặp hiển thị">
         <div className="ov-pairs-head">
-          <div>
-            <h2 className="ov-title">Cặp giao dịch</h2>
-            <p className="ov-desc">
-              Bot đang giao dịch <strong>{activePair.replace('-', ' / ')}</strong> · Bấm một dòng để xem biểu đồ.
+          <div className="min-w-0">
+            <h2 className="ov-title">Rổ xoay vòng đa mã</h2>
+            <p className="ov-desc ov-rotation-line">
+              <strong>{rotationSummary}</strong>
             </p>
+            <p className="ov-desc">{rotationHint}</p>
           </div>
           {pairMsg !== null ? (
             <span
@@ -231,6 +345,10 @@ export function OverviewV5({
             const isHolding = (portItem?.sizeUsd ?? 0) > 0.01;
             const isSelected = chartPair === pair;
             const isActiveTrade = activePair === pair;
+            const isExecutable =
+              !rotationModel.execKnown || rotationModel.universe.length === 0
+                ? true
+                : executablePairs.has(pair.toUpperCase());
             const sym = pair.split('-')[0];
             const price = scanItem?.priceUsd ?? portItem?.markPrice ?? null;
             const change24h = scanItem?.change24hPct ?? null;
@@ -268,6 +386,14 @@ export function OverviewV5({
                       {sym}
                       <span className="ov-pair-quote">/USDT</span>
                       {isHolding ? <span className="ov-held">Đang giữ</span> : null}
+                      {!isExecutable ? (
+                        <span
+                          className="ov-watch-only"
+                          title="Mã này chỉ hiển thị để theo dõi trên màn Tổng quan — rổ xoay vòng hiện tại không giao dịch mã này"
+                        >
+                          Chỉ theo dõi
+                        </span>
+                      ) : null}
                     </div>
                     <div className="ov-pair-name">{PAIR_META[pair]?.name ?? pair}</div>
                   </div>
@@ -284,7 +410,12 @@ export function OverviewV5({
 
                 <div className="ov-pair-action" onClick={(e) => e.stopPropagation()}>
                   {isActiveTrade ? (
-                    <span className="ov-pair-active">Đang giao dịch</span>
+                    <span
+                      className="ov-pair-active"
+                      title="Cặp đang hiển thị chính — bot vẫn xoay vòng cả rổ"
+                    >
+                      Đang xem chính
+                    </span>
                   ) : (
                     <button
                       type="button"
@@ -294,9 +425,10 @@ export function OverviewV5({
                         e.stopPropagation();
                         void handleSetPair(pair);
                       }}
-                      aria-label={`Đặt ${pair} làm cặp giao dịch`}
+                      aria-label={`Xem chính ${pair}`}
+                      title={`Đặt ${pair} làm cặp xem chính — bot vẫn xoay vòng rổ đa mã`}
                     >
-                      {pairBusy === pair ? 'Đang đặt…' : `Đặt ${sym}`}
+                      {pairBusy === pair ? 'Đang đặt…' : 'Xem chính'}
                     </button>
                   )}
                 </div>
@@ -316,6 +448,9 @@ export function OverviewV5({
               </h2>
               <p className="ov-desc">
                 {`Biểu đồ nến thời gian thực${strategyVersion !== null && strategyVersion !== '' ? ` · Chiến lược ${strategyVersion}` : ''}`}
+              </p>
+              <p className="ov-note">
+                Giá trong danh sách là giá thị trường 24h; biểu đồ dùng giá đóng cửa khung {tf} nên có thể chênh lệch đôi chút.
               </p>
             </div>
             <div className="segmented" role="group" aria-label="Khung thời gian biểu đồ">
@@ -359,7 +494,7 @@ export function OverviewV5({
               </div>
             </div>
             <div className="ov-stat">
-              <div className="ov-stat-label">Chốt lời đuổi (Trail)</div>
+              <div className="ov-stat-label">Chốt lời đuổi</div>
               <div className="ov-stat-value is-up tabular-nums">
                 {fmtPrice(selectedPort?.chandelierStopPrice ?? v4Signal.data?.levels?.chandelierStopPrice)}
               </div>
@@ -391,7 +526,11 @@ export function OverviewV5({
           </div>
 
           {rightTab === 'positions' ? (
-            activePositions.length === 0 ? (
+            positionsUnavailable ? (
+              <div className="ov-empty is-error" role="alert">
+                Không tải được danh mục V4 — chưa thể xác nhận vị thế đang mở. Hãy bấm “Thử lại” ở đầu trang.
+              </div>
+            ) : activePositions.length === 0 ? (
               <div className="ov-empty">
                 Chưa có vị thế đang mở — bot đang giữ 100% tiền mặt chờ tín hiệu đẹp.
               </div>
@@ -420,24 +559,53 @@ export function OverviewV5({
                 })}
               </div>
             )
+          ) : ledgerUnavailable ? (
+            <div className="ov-empty is-error" role="alert">
+              Không tải được lịch sử giao dịch — chưa thể xác nhận có giao dịch hay không. Hãy bấm “Thử lại” ở đầu
+              trang.
+            </div>
           ) : recentTrades.length === 0 ? (
-            <div className="ov-empty">Chưa có giao dịch nào trong khoảng thời gian này.</div>
+            <>
+              {ledgerFailed ? (
+                <div className="ov-empty is-error" role="alert">
+                  Không tải được lịch sử mới — đang hiển thị bản cũ (chưa có giao dịch trong lần đọc trước).
+                </div>
+              ) : (
+                <div className="ov-empty">Chưa có giao dịch nào trong khoảng thời gian này.</div>
+              )}
+            </>
           ) : (
             <div className="ov-list">
+              {ledgerFailed ? (
+                <div className="ov-empty is-error" role="status">
+                  Nguồn lịch sử đang lỗi — danh sách dưới đây là bản đọc cũ.
+                </div>
+              ) : null}
               {recentTrades.map((t, idx) => {
                 const pnl = t.realizedPnlUsd ?? null;
                 const pos = typeof pnl === 'number' && pnl >= 0;
-                const rawSide =
+                const rawSide = (
                   (t as unknown as { side?: string; action?: string }).side ??
                   (t as unknown as { action?: string }).action ??
-                  '';
-                const isBuy = rawSide.toUpperCase() === 'BUY';
+                  ''
+                )
+                  .trim()
+                  .toUpperCase();
+                const isBuy = rawSide === 'BUY';
+                const sideLabel =
+                  rawSide === 'BUY'
+                    ? 'MUA'
+                    : rawSide === 'SELL' || rawSide === 'EXIT'
+                      ? 'BÁN'
+                      : rawSide === ''
+                        ? '—'
+                        : rawSide;
                 const ts = t.atMs ?? null;
                 return (
                   <div key={idx} className="ov-list-row">
                     <div className="ov-list-main">
                       <div className="ov-list-title">
-                        <span className={`ov-tag${isBuy ? ' is-buy' : ' is-sell'}`}>{isBuy ? 'MUA' : 'BÁN'}</span>
+                        <span className={`ov-tag${isBuy ? ' is-buy' : ' is-sell'}`}>{sideLabel}</span>
                         {(t.symbol ?? activePair).replace('-', ' / ')}
                       </div>
                       <div className="ov-list-sub">{ts ? new Date(ts).toLocaleString('vi-VN') : '—'}</div>
@@ -450,7 +618,7 @@ export function OverviewV5({
                       <div className="ov-list-title">
                         {pnl === null ? '—' : `${pos ? '+' : ''}${fmtUsd(pnl)}`}
                       </div>
-                      <div className="ov-list-sub">{t.fillPrice ? `$${t.fillPrice}` : 'Đã khớp'}</div>
+                      <div className="ov-list-sub">{fmtFillPrice(t.fillPrice)}</div>
                     </div>
                   </div>
                 );
@@ -459,6 +627,8 @@ export function OverviewV5({
           )}
         </section>
       </div>
+      </>
+      )}
     </div>
   );
 }

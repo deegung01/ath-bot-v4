@@ -648,16 +648,22 @@ pub async fn config_runtime_handler(
     }
     if let Some(ref sp_raw) = patch.strategy_profile {
         let up = sp_raw.trim().to_ascii_uppercase();
-        if matches!(
-            up.as_str(),
-            "HYBRID" | "TREND_ONLY" | "RANGE_MR" | "GRID" | "SPOT_GRID" | "V2" | "V3"
-        ) {
-            return crate::v4_live::strategy_retired_response();
+        match up.as_str() {
+            "HYBRID" | "TREND_ONLY" | "RANGE_MR" | "GRID" | "SPOT_GRID" | "V2" | "V3" => {
+                return crate::v4_live::strategy_retired_response();
+            }
+            "" | "ROTATION_1D" | "DONCHIAN_4H" => {
+                // Runtime V4 live luôn là rotation 1D; chấp nhận/chuẩn hoá tên canonical.
+                next.strategy_profile = crate::app::CANONICAL_V4_STRATEGY_PROFILE.to_string();
+                next.strategy_profile_label = crate::app::CANONICAL_V4_STRATEGY_PROFILE.to_string();
+            }
+            _ => {
+                return bad_request(
+                    "invalid_runtime_config",
+                    "strategyProfile chỉ hỗ trợ ROTATION_1D hoặc DONCHIAN_4H",
+                );
+            }
         }
-        return bad_request(
-            "invalid_runtime_config",
-            "strategyProfile đã bị xóa — dùng ROTATION_1D hoặc DONCHIAN_4H",
-        );
     }
     if let Some(ref cm_raw) = patch.capital_mode {
         let up = cm_raw.trim().to_ascii_uppercase();
@@ -866,11 +872,59 @@ mod tests {
         }
         assert_eq!(body["strategyVersion"], "V4");
         assert_eq!(body["tradingPair"], "ETH-USDT");
-        assert_eq!(body["strategyProfile"], "HYBRID");
+        assert_eq!(body["strategyProfile"], crate::app::CANONICAL_V4_STRATEGY_PROFILE);
         assert_eq!(body["orderSizePct"], json!(95.0));
         assert_eq!(body["effectiveOrderSizePct"], json!(60.0));
         assert_eq!(body["supabaseEnabled"], json!(true));
         assert_eq!(body["telegramEnabled"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn config_runtime_accepts_canonical_strategy_profile() {
+        use axum::body::{to_bytes, Body};
+        use axum::http::{header, Request as HttpRequest, StatusCode};
+        use tower::ServiceExt;
+
+        let dir = std::env::temp_dir().join(format!("ath-cfg-profile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        let env_text = format!(
+            "MODE=PAPER\r\nDASHBOARD_HOST=127.0.0.1\r\nDASHBOARD_PORT=8787\r\nDASHBOARD_AUTH_TOKEN=token-test-abc123\r\nDATA_DIR={}\r\nHALT_FILE={}\r\n",
+            dir.join("data").display(),
+            dir.join("data").join("HALT").display()
+        );
+        let state = state_with_env(&env_text);
+        let token = state.token.clone();
+        let app = crate::app::router(state);
+
+        for canonical in ["ROTATION_1D", "DONCHIAN_4H"] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    HttpRequest::builder()
+                        .method("POST")
+                        .uri("/api/config/runtime")
+                        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({ "strategyProfile": canonical }).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{canonical}");
+            let body: Value =
+                serde_json::from_slice(&to_bytes(resp.into_body(), 1024 * 1024).await.unwrap())
+                    .unwrap();
+            assert_eq!(body["ok"], json!(true));
+            assert_eq!(
+                body["strategyProfile"],
+                crate::app::CANONICAL_V4_STRATEGY_PROFILE,
+                "{canonical}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -976,7 +1030,7 @@ mod tests {
         assert_eq!(body["strategyVersion"], "V4");
         assert_eq!(body["network"], "solana");
         assert_eq!(body["tradingPair"], "SOL-USDT");
-        assert_eq!(body["strategyProfile"], "HYBRID");
+        assert_eq!(body["strategyProfile"], crate::app::CANONICAL_V4_STRATEGY_PROFILE);
         assert_eq!(body["capitalMode"], "MANUAL");
         assert_eq!(body["orderSizePct"], json!(50.0));
         assert_eq!(body["effectiveOrderSizePct"], json!(50.0));
@@ -1003,14 +1057,14 @@ mod tests {
             serde_json::from_slice(&to_bytes(get_resp.into_body(), 1024 * 1024).await.unwrap())
                 .unwrap();
         assert_eq!(get_body["tradingPair"], "SOL-USDT");
-        assert_eq!(get_body["strategyProfile"], "HYBRID");
+        assert_eq!(get_body["strategyProfile"], crate::app::CANONICAL_V4_STRATEGY_PROFILE);
 
         // Reload from SQLite overrides .env defaults
         let reloaded = crate::app::V3RuntimeOverrides::load_with_sqlite(&state.env, &state.db_path());
         assert_eq!(reloaded.network, "solana");
         assert_eq!(reloaded.trading_pair, "SOL-USDT");
-        assert_eq!(reloaded.strategy_profile, "HYBRID");
-        assert_eq!(reloaded.strategy_profile_label, "HYBRID");
+        assert_eq!(reloaded.strategy_profile, crate::app::CANONICAL_V4_STRATEGY_PROFILE);
+        assert_eq!(reloaded.strategy_profile_label, crate::app::CANONICAL_V4_STRATEGY_PROFILE);
         assert!((reloaded.target_vol_pct - 22.0).abs() < 1e-9);
         assert!(reloaded.solana_jito_enabled);
 

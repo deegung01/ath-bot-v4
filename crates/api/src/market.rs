@@ -328,9 +328,7 @@ fn market_params(state: &AppState) -> MarketParams {
         ));
     }
     MarketParams {
-        cap_bps: state
-            .env_f64("MAX_FEED_QUOTE_DEVIATION_BPS")
-            .unwrap_or(100.0),
+        cap_bps: state.max_feed_deviation_bps(100.0),
         max_quote_age_ms: state.env_i64("MAX_QUOTE_AGE_MS").unwrap_or(5_000),
         slippage_bps: state.env_i64("DEFAULT_SLIPPAGE_BPS").unwrap_or(50),
         max_slippage_bps: state.env_i64("MAX_SLIPPAGE_BPS").unwrap_or(100),
@@ -392,9 +390,7 @@ pub async fn candles_handler(
     };
     let (norm_pair, _, _) = feeds::normalize_trading_pair(&raw_pair);
     let net_str = rt.network_enum().as_str().to_string();
-    let cap_bps = state
-        .env_f64("MAX_FEED_QUOTE_DEVIATION_BPS")
-        .unwrap_or(100.0);
+    let cap_bps = state.max_feed_deviation_bps(100.0);
 
     // Cache theo khoá `network:pair/tf/bars` — không lẫn cache giữa Arbitrum/Solana hay ETH/BTC/SOL.
     let key = format!("{net_str}:{norm_pair}/{tf}/{bars}");

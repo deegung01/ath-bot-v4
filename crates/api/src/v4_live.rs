@@ -144,9 +144,7 @@ fn build_v4_signal_payload(
     rt: &crate::app::V3RuntimeOverrides,
     now_ms: i64,
 ) -> Result<Value, String> {
-    let cap_bps = state
-        .env_f64("MAX_FEED_QUOTE_DEVIATION_BPS")
-        .unwrap_or(100.0);
+    let cap_bps = state.max_feed_deviation_bps(100.0);
     let db_path = state.db_path();
     let net_str = network.as_str();
     let est_gas_usd = if network.is_solana() { 0.01 } else { 0.05 };
@@ -350,6 +348,20 @@ pub(crate) fn build_v4_portfolio_payload(
         None,
     )?;
 
+    // Minh bạch mô hình: rổ signal mà worker rotation đang theo dõi, các cặp execution khả dụng
+    // trên mạng hiện tại (theo allowlist + `v4_symbol_map`) và preset mặc định của engine.
+    let rotation_universe = crate::v4_worker::rotation_universe_signals(state);
+    let allowed_pairs = crate::app::allowed_pairs_for_network(active_net);
+    let mut rotation_execution_pairs: Vec<&'static str> = Vec::new();
+    for signal in &rotation_universe {
+        if let Ok(pair) = engine::v4_symbol_map::resolve_exec_pair(signal, active_net, allowed_pairs) {
+            if !rotation_execution_pairs.iter().any(|p| *p == pair) {
+                rotation_execution_pairs.push(pair);
+            }
+        }
+    }
+    let rotation_preset = default_portfolio_preset().id;
+
     Ok(json!({
         "network": active_net,
         "mode": state.config.mode.as_str(),
@@ -362,6 +374,9 @@ pub(crate) fn build_v4_portfolio_payload(
         "totalPnlPct": summary.total_pnl_pct,
         "pairs": summary.pairs_json,
         "rotationPlan": summary.rotation_plan,
+        "rotationUniverse": rotation_universe,
+        "rotationExecutionPairs": rotation_execution_pairs,
+        "rotationPreset": rotation_preset,
     }))
 }
 
@@ -956,6 +971,11 @@ fn build_rotation_backtest_response(
         "strategyPreset": plan.strategy_preset,
         "timeframe": if is_donchian { "4H" } else { "1D" },
         "bars": plan.bars,
+        // Khoảng dữ liệu thực tế đã căn (matrix) và khoảng của đường cong vốn (sau warm-up) — ms UTC.
+        "dataStartMs": matrix.days_ms.first().copied(),
+        "dataEndMs": matrix.days_ms.last().copied(),
+        "firstEquityTs": result.equity_curve.first().map(|p| p.ts_ms),
+        "lastEquityTs": result.equity_curve.last().map(|p| p.ts_ms),
         "candlesLoaded": candles_loaded,
         "warmupRequired": warmup_required,
         "warmupReady": warmup_ready,
@@ -1478,6 +1498,42 @@ mod tests {
     use crate::app::{router, test_support::state_with_env, ActiveWfoJob};
     use std::sync::atomic::AtomicUsize;
 
+    /// Thư mục tạm riêng của từng test/case, tự dọn kể cả khi assertion fail (Drop).
+    struct TempDirGuard {
+        path: std::path::PathBuf,
+    }
+
+    impl TempDirGuard {
+        fn new(tag: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("ath-v4-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn portfolio_state(dir: &TempDirGuard, network: &str, rotation_symbols: Option<&str>) -> AppState {
+        let rotation_line = rotation_symbols
+            .map(|symbols| format!("V4_ROTATION_SYMBOLS={symbols}\r\n"))
+            .unwrap_or_default();
+        let env_text = format!(
+            "MODE=PAPER\r\nDASHBOARD_HOST=127.0.0.1\r\nDASHBOARD_PORT=8787\r\nDASHBOARD_AUTH_TOKEN=tok-v4-portfolio\r\nNETWORK={network}\r\nDATA_DIR={}\r\nHALT_FILE={}\r\n{rotation_line}OKX_API_BASE=http://127.0.0.1:9\r\nKRAKEN_API_BASE=http://127.0.0.1:9\r\n",
+            dir.path().display(),
+            dir.path().join("HALT").display()
+        );
+        state_with_env(&env_text)
+    }
+
     async fn authed_req(
         app: axum::Router,
         method: &str,
@@ -1793,7 +1849,8 @@ mod tests {
         let env_text = "MODE=PAPER\r\nDASHBOARD_HOST=127.0.0.1\r\nDASHBOARD_PORT=8787\r\nDASHBOARD_AUTH_TOKEN=tok-minor\r\nNETWORK=solana\r\nCHAIN_ID=solana-mainnet\r\nOKX_API_BASE=http://127.0.0.1:9\r\nKRAKEN_API_BASE=http://127.0.0.1:9\r\n";
         let state = state_with_env(env_text);
         let rt = state.runtime_v3.read().await.clone();
-        assert!((rt.target_vol_pct - 18.0).abs() < 1e-9);
+        assert!((rt.target_vol_pct - crate::v4_worker::DEFAULT_TARGET_VOL_PCT).abs() < 1e-9);
+        assert!((rt.target_vol_pct - 28.0).abs() < 1e-9);
 
         let (st, status_json) = authed_req(
             router(state),
@@ -1862,6 +1919,100 @@ mod tests {
         let text = body.to_string().to_ascii_uppercase();
         assert!(!text.contains("GLD"), "preset chứa GLD");
         assert!(!text.contains("SLV"), "preset chứa SLV");
+    }
+
+    #[tokio::test]
+    async fn portfolio_payload_exposes_rotation_universe_exec_pairs_and_preset() {
+        // Mỗi state một thư mục tạm riêng (Drop dọn dù assert fail).
+        let arb_dir = TempDirGuard::new("portfolio-arb");
+        let sol_dir = TempDirGuard::new("portfolio-sol");
+
+        // Arbitrum: allowlist chỉ có BTC-USDT + ETH-USDT (Tech/Other bị bỏ an toàn).
+        let arb = portfolio_state(&arb_dir, "arbitrum", Some("BTC-USDT,ETH-USDT,SOL-USDT,NVDA"));
+        let rt_arb = arb.runtime_v3.read().await.clone();
+        let arb_payload = build_v4_portfolio_payload(&arb, &rt_arb).expect("portfolio payload arbitrum");
+        assert_eq!(
+            arb_payload["rotationUniverse"],
+            json!(["BTC-USDT", "ETH-USDT", "SOL-USDT", "NVDA"])
+        );
+        assert_eq!(
+            arb_payload["rotationExecutionPairs"],
+            json!(["BTC-USDT", "ETH-USDT"]),
+            "Arbitrum chỉ thực thi BTC-USDT + ETH-USDT"
+        );
+        assert_eq!(arb_payload["rotationPreset"], "CRYPTO_TECH_CORE");
+        assert_eq!(arb_payload["rotationPreset"], default_portfolio_preset().id);
+
+        // Solana: USDT/xStocks theo allowlist (CBBTC-USDT, SOL-USDT, NVDAX-USDT; ETH-USDT không có trong allowlist).
+        let sol = portfolio_state(&sol_dir, "solana", Some("BTC-USDT,ETH-USDT,SOL-USDT,NVDA"));
+        let rt_sol = sol.runtime_v3.read().await.clone();
+        let sol_payload = build_v4_portfolio_payload(&sol, &rt_sol).expect("portfolio payload solana");
+        assert_eq!(
+            sol_payload["rotationUniverse"],
+            json!(["BTC-USDT", "ETH-USDT", "SOL-USDT", "NVDA"])
+        );
+        assert_eq!(
+            sol_payload["rotationExecutionPairs"],
+            json!(["CBBTC-USDT", "SOL-USDT", "NVDAX-USDT"])
+        );
+        assert_eq!(sol_payload["rotationPreset"], "CRYPTO_TECH_CORE");
+    }
+
+    #[tokio::test]
+    async fn portfolio_payload_default_universe_dedupes_aliases_and_handles_empty_exec_pairs() {
+        // Không khai báo V4_ROTATION_SYMBOLS ⇒ universe mặc định = preset CRYPTO_TECH_CORE (11 mã).
+        let default_dir = TempDirGuard::new("portfolio-default");
+        let default_state = portfolio_state(&default_dir, "arbitrum", None);
+        let rt = default_state.runtime_v3.read().await.clone();
+        let payload = build_v4_portfolio_payload(&default_state, &rt).expect("default portfolio payload");
+        let expected_universe: Vec<String> = default_portfolio_preset()
+            .pairs
+            .iter()
+            .map(|p| {
+                engine::v4_symbol_map::normalize_signal_symbol(p)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| p.trim().to_ascii_uppercase())
+            })
+            .collect();
+        assert_eq!(payload["rotationUniverse"], json!(expected_universe));
+        assert_eq!(
+            payload["rotationUniverse"].as_array().unwrap().len(),
+            default_portfolio_preset().pairs.len(),
+            "universe mặc định bám preset engine, không hardcode trong API"
+        );
+        assert_eq!(payload["rotationExecutionPairs"], json!(["BTC-USDT", "ETH-USDT"]));
+        assert_eq!(payload["rotationPreset"], default_portfolio_preset().id);
+
+        // Alias + trùng lặp (network prefix, chữ thường, xStock alias, dấu /) ⇒ chuẩn hoá + dedupe.
+        let alias_dir = TempDirGuard::new("portfolio-alias");
+        let alias_state = portfolio_state(
+            &alias_dir,
+            "arbitrum",
+            Some("BTC-USDT, btc-usdt, solana:NVDAX-USDT, NVDA, ETH/USDT"),
+        );
+        let rt_alias = alias_state.runtime_v3.read().await.clone();
+        let alias_payload = build_v4_portfolio_payload(&alias_state, &rt_alias).expect("alias portfolio payload");
+        assert_eq!(
+            alias_payload["rotationUniverse"],
+            json!(["BTC-USDT", "NVDA", "ETH-USDT"])
+        );
+        assert_eq!(
+            alias_payload["rotationExecutionPairs"],
+            json!(["BTC-USDT", "ETH-USDT"]),
+            "NVDA không có cặp thực thi trên Arbitrum"
+        );
+
+        // Universe toàn mã không có cặp thực thi trên Arbitrum ⇒ rotationExecutionPairs là [] (KHÔNG fallback).
+        let empty_dir = TempDirGuard::new("portfolio-empty-exec");
+        let empty_state = portfolio_state(&empty_dir, "arbitrum", Some("SOL-USDT,NVDA,GOOGL"));
+        let rt_empty = empty_state.runtime_v3.read().await.clone();
+        let empty_payload =
+            build_v4_portfolio_payload(&empty_state, &rt_empty).expect("empty exec pairs portfolio payload");
+        assert_eq!(empty_payload["rotationUniverse"], json!(["SOL-USDT", "NVDA", "GOOGL"]));
+        let exec = empty_payload["rotationExecutionPairs"]
+            .as_array()
+            .expect("rotationExecutionPairs phải là mảng (kể cả rỗng)");
+        assert!(exec.is_empty(), "không được fallback sang cặp mặc định khi API trả mảng rỗng");
     }
 
     #[test]
@@ -2248,6 +2399,17 @@ mod tests {
         assert_eq!(body["allocationMode"], "rotation");
         assert_eq!(body["strategyPreset"], "ROTATION_1D");
         assert_eq!(body["degraded"], false);
+        assert_eq!(body["dataStartMs"].as_i64(), Some(start));
+        assert_eq!(body["dataEndMs"].as_i64(), Some(start + (days - 1) * crate::feeds::DAY_MS));
+        assert_eq!(
+            body["firstEquityTs"].as_i64(),
+            result.equity_curve.first().map(|p| p.ts_ms)
+        );
+        assert_eq!(
+            body["lastEquityTs"].as_i64(),
+            result.equity_curve.last().map(|p| p.ts_ms)
+        );
+        assert!(body["firstEquityTs"].as_i64().unwrap() > body["dataStartMs"].as_i64().unwrap());
         let m = &body["metrics"];
         assert_eq!(m["initialUsd"], 1_000.0);
         assert!(m["finalUsd"].as_f64().is_some());
@@ -2308,7 +2470,92 @@ mod tests {
         assert_eq!(short_body["warmupReady"], false);
         assert_eq!(short_body["degraded"], true);
         assert_eq!(short_body["equityCurve"].as_array().unwrap().len(), 0);
+        assert_eq!(short_body["dataStartMs"].as_i64(), Some(start));
+        assert_eq!(short_body["dataEndMs"].as_i64(), Some(start + crate::feeds::DAY_MS));
+        assert!(short_body["firstEquityTs"].is_null());
+        assert!(short_body["lastEquityTs"].is_null());
         assert!(short_body["notes"].as_array().unwrap().iter().any(|n| n.as_str().unwrap().contains("warmup")));
+    }
+
+    #[test]
+    fn build_rotation_backtest_response_donchian_4h_has_day_aligned_timestamps() {
+        let start = 1_704_067_200_000_i64; // 2024-01-01 00:00 UTC
+        let bar_ms = 4 * 3_600_000_i64;
+        let bars = 300i64; // 50 ngày 4H — đủ hơn DONCHIAN_WARMUP_BARS (100 nến)
+        let specs: [(&str, f64, f64); 2] = [("BTC-USDT", 100.0, 0.0012), ("ETH-USDT", 50.0, 0.0009)];
+        let mut series = Vec::new();
+        for (idx, (symbol, p0, drift)) in specs.iter().enumerate() {
+            let mut candles = Vec::with_capacity(bars as usize);
+            for b in 0..bars {
+                let osc = 0.03 * ((b as f64) * 0.11 + idx as f64).sin();
+                let px = p0 * (1.0 + drift).powf(b as f64) * (1.0 + osc);
+                let ts = start + b * bar_ms;
+                candles.push(CandleBar {
+                    ts_ms: ts,
+                    open: px,
+                    high: px * 1.005,
+                    low: px * 0.995,
+                    close: px,
+                    volume: 1_000.0,
+                });
+            }
+            series.push(RotationSeries {
+                symbol: (*symbol).to_string(),
+                candles,
+            });
+        }
+        let mut rot_cfg = RotationBacktestConfig::default();
+        rot_cfg.initial_capital_usd = 1_000.0;
+        let plan = RotationRequestPlan {
+            pairs: specs.iter().map(|(s, ..)| (*s).to_string()).collect(),
+            preset_id: Some("CRYPTO_4H_TREND_ONLY".to_string()),
+            allocation_mode: "equal_weight".to_string(),
+            strategy_preset: "DONCHIAN_4H".to_string(),
+            bars: bars as usize,
+            cfg: rot_cfg,
+        };
+        let cfg = Donchian4HConfig::default();
+        let result = run_donchian_4h_backtest(&series, &cfg);
+        let daily_series = resample_4h_to_daily_series(&series);
+        let matrix = align_daily_series(&daily_series);
+        let symbols: Vec<String> = series.iter().map(|s| s.symbol.clone()).collect();
+        let body = build_rotation_backtest_response(
+            &result,
+            &matrix,
+            &plan,
+            &symbols,
+            bars as usize,
+            false,
+            BTreeSet::from(["okx".to_string()]),
+            Vec::new(),
+        );
+
+        assert_eq!(body["mode"], "rotation");
+        assert_eq!(body["timeframe"], "4H");
+        assert_eq!(body["strategyPreset"], "DONCHIAN_4H");
+        assert_eq!(body["preset"], "CRYPTO_4H_TREND_ONLY");
+        assert_eq!(body["allocationMode"], "equal_weight");
+        assert_eq!(body["warmupRequired"], DONCHIAN_WARMUP_BARS);
+        assert_eq!(body["warmupReady"], true);
+
+        // 4 mốc thời gian phải đúng đơn vị ngày UTC (matrix resample theo ngày) và mốc đường vốn khớp engine.
+        let data_start = body["dataStartMs"].as_i64().expect("dataStartMs phải có");
+        let data_end = body["dataEndMs"].as_i64().expect("dataEndMs phải có");
+        let first_eq = body["firstEquityTs"].as_i64().expect("firstEquityTs phải có");
+        let last_eq = body["lastEquityTs"].as_i64().expect("lastEquityTs phải có");
+        assert_eq!(data_start, *matrix.days_ms.first().unwrap());
+        assert_eq!(data_end, *matrix.days_ms.last().unwrap());
+        assert_eq!(data_start, start);
+        assert_eq!(data_end, start + 49 * crate::feeds::DAY_MS);
+        assert_eq!(first_eq, result.equity_curve.first().unwrap().ts_ms);
+        assert_eq!(last_eq, result.equity_curve.last().unwrap().ts_ms);
+        for ts in [data_start, data_end, first_eq, last_eq] {
+            assert_eq!(ts % crate::feeds::DAY_MS, 0, "mốc Donchian phải căn ngày UTC: {ts}");
+        }
+        assert!(first_eq >= data_start);
+        assert!(last_eq <= data_end);
+        assert!(first_eq > data_start, "đường vốn bắt đầu sau warm-up");
+        assert!(!body["equityCurve"].as_array().unwrap().is_empty());
     }
 
     /// Mock feed 1D: OKX `1Dutc` (newest → oldest, phân trang `after`) + Yahoo chart (ngày làm việc).

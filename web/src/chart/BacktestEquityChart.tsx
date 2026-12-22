@@ -50,6 +50,29 @@ function toSeconds(rawTs: number): number {
   return rawTs > 1e12 ? Math.floor(rawTs / 1000) : Math.floor(rawTs);
 }
 
+function fmtUsdValue(v: number): string {
+  const abs = Math.abs(v).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  return `${v < 0 ? '-' : ''}$${abs}`;
+}
+
+/** Trục thời gian: năm đầy đủ `YYYY`, tháng tiếng Việt `Thg 7`, ngày `18/12`. */
+function yearTickFormatter(time: unknown, tickMarkType: number): string | null {
+  const dt = typeof time === 'number'
+    ? new Date(time * 1000)
+    : time !== null && typeof time === 'object'
+      ? (() => {
+          const rec = time as { readonly year?: number; readonly month?: number; readonly day?: number };
+          if (typeof rec.year !== 'number') return null;
+          return new Date(Date.UTC(rec.year, (rec.month ?? 1) - 1, rec.day ?? 1));
+        })()
+      : null;
+  if (dt === null || Number.isNaN(dt.getTime())) return null;
+  if (tickMarkType === 0) return `Năm ${dt.getUTCFullYear()}`;
+  if (tickMarkType === 1) return `Thg ${dt.getUTCMonth() + 1}`;
+  if (tickMarkType === 2) return `${dt.getUTCDate()}/${dt.getUTCMonth() + 1}`;
+  return `${dt.getUTCHours()}h`;
+}
+
 function normalizePoints(points: readonly (V4BacktestPoint | V3BacktestPoint)[]): readonly NormalizedPoint[] {
   const mapped: { time: number; v4EquityUsd: number; buyHoldEquityUsd: number; drawdownPct: number | null }[] = [];
   for (const p of points) {
@@ -90,7 +113,8 @@ export function BacktestEquityChart({
   label,
   buyHoldLabel: buyHoldLabelProp,
   pointLabel = '1H',
-  showDrawdown = true
+  showDrawdown = true,
+  rangeStartMs = null
 }: {
   readonly points: readonly (V4BacktestPoint | V3BacktestPoint)[];
   readonly pair?: string;
@@ -100,6 +124,8 @@ export function BacktestEquityChart({
   /** Khung thời gian của mỗi điểm (vd `1H`, `1D`) — chỉ để ghi chú dưới biểu đồ. */
   readonly pointLabel?: string;
   readonly showDrawdown?: boolean;
+  /** Mốc bắt đầu dữ liệu (ms) — thêm mốc ngày 01/01 của năm đầu lên trục để năm đó luôn có nhãn. */
+  readonly rangeStartMs?: number | null;
 }): ReactNode {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const ddHostRef = useRef<HTMLDivElement | null>(null);
@@ -119,6 +145,31 @@ export function BacktestEquityChart({
   buyHoldLabelRef.current = buyHoldLabel;
   const sorted = useMemo(() => normalizePoints(points), [points]);
   const isEmpty = error !== null || sorted.length === 0;
+
+  /**
+   * Mốc năm đầu tiên (vd 2022) thường bị thiếu vì đường vốn bắt đầu SAU warm-up (giữa năm), trong khi
+   * dữ liệu vẫn phủ ngày 01/01. Chèn 2 điểm trắng (31/12 năm trước + 01/01 năm đầu) để trục thời gian
+   * có tick năm đó mà không bịa giá trị vốn.
+   */
+  const axisWhitespace = useMemo((): readonly { readonly time: number }[] => {
+    if (sorted.length === 0) return [];
+    const first = sorted[0]?.time;
+    const last = sorted[sorted.length - 1]?.time;
+    if (first === undefined || last === undefined) return [];
+    const firstYear = new Date(first * 1000).getUTCFullYear();
+    const lastYear = new Date(last * 1000).getUTCFullYear();
+    const rangeStart =
+      rangeStartMs !== null && Number.isFinite(rangeStartMs)
+        ? toSeconds(rangeStartMs)
+        : Date.UTC(firstYear, 0, 1) / 1000;
+    const out: { time: number }[] = [];
+    for (let year = firstYear; year <= lastYear; year += 1) {
+      const yearStart = Date.UTC(year, 0, 1) / 1000;
+      if (yearStart >= first || yearStart < rangeStart) continue;
+      out.push({ time: yearStart - 86_400 * 21 }, { time: yearStart });
+    }
+    return out;
+  }, [sorted, rangeStartMs]);
 
   useEffect(() => {
     let alive = true;
@@ -142,7 +193,7 @@ export function BacktestEquityChart({
       layout: { background: { color: tok.bg }, textColor: tok.muted, attributionLogo: false },
       grid: { vertLines: { color: tok.grid }, horzLines: { color: tok.grid } },
       rightPriceScale: { borderColor: tok.grid },
-      timeScale: { borderColor: tok.grid, timeVisible: true, secondsVisible: false },
+      timeScale: { borderColor: tok.grid, timeVisible: true, secondsVisible: false, tickMarkFormatter: yearTickFormatter },
       crosshair: { horzLine: { color: tok.text }, vertLine: { color: tok.text } },
       width: host.clientWidth === 0 ? 320 : host.clientWidth,
       height: EQUITY_HEIGHT
@@ -178,8 +229,8 @@ export function BacktestEquityChart({
       const t = typeof param.time === 'number'
         ? new Date(param.time * 1000).toISOString().slice(0, 16).replace('T', ' ')
         : '—';
-      const v4Txt = v4Val !== undefined ? `$${v4Val.toFixed(2)}` : '—';
-      const bhTxt = bhVal !== undefined ? `$${bhVal.toFixed(2)}` : '—';
+      const v4Txt = v4Val !== undefined ? fmtUsdValue(v4Val) : '—';
+      const bhTxt = bhVal !== undefined ? fmtUsdValue(bhVal) : '—';
       setHover(`${t} UTC · V4 ${v4Txt} · ${buyHoldLabelRef.current} ${bhTxt}`);
     });
 
@@ -214,7 +265,7 @@ export function BacktestEquityChart({
       layout: { background: { color: tok.bg }, textColor: tok.muted, attributionLogo: false },
       grid: { vertLines: { color: tok.grid }, horzLines: { color: tok.grid } },
       rightPriceScale: { borderColor: tok.grid },
-      timeScale: { borderColor: tok.grid, timeVisible: true, secondsVisible: false },
+      timeScale: { borderColor: tok.grid, timeVisible: true, secondsVisible: false, tickMarkFormatter: yearTickFormatter },
       crosshair: { horzLine: { color: tok.text }, vertLine: { color: tok.text } },
       width: host.clientWidth === 0 ? 320 : host.clientWidth,
       height: DD_HEIGHT
@@ -231,14 +282,24 @@ export function BacktestEquityChart({
             lineWidth: 2,
             priceLineVisible: false,
             lastValueVisible: true,
-            title: 'DD %'
+            title: 'Mức sụt giảm (%)',
+            priceFormat: {
+              type: 'custom',
+              minMove: 0.01,
+              formatter: (price: number) => `${Number(price).toFixed(2)}%`
+            }
           }
         : {
             color: tok.dd,
             lineWidth: 2,
             priceLineVisible: false,
             lastValueVisible: true,
-            title: 'DD %'
+            title: 'Mức sụt giảm (%)',
+            priceFormat: {
+              type: 'custom',
+              minMove: 0.01,
+              formatter: (price: number) => `${Number(price).toFixed(2)}%`
+            }
           }
     );
 
@@ -283,8 +344,8 @@ export function BacktestEquityChart({
       if (hostRef.current !== null && hostRef.current.clientWidth > 0) {
         chart.applyOptions({ width: hostRef.current.clientWidth, height: EQUITY_HEIGHT });
       }
-      v4Series.setData(sorted.map((p) => ({ time: p.time, value: p.v4EquityUsd })));
-      bhSeries.setData(sorted.map((p) => ({ time: p.time, value: p.buyHoldEquityUsd })));
+      v4Series.setData([...axisWhitespace, ...sorted.map((p) => ({ time: p.time, value: p.v4EquityUsd }))]);
+      bhSeries.setData([...axisWhitespace, ...sorted.map((p) => ({ time: p.time, value: p.buyHoldEquityUsd }))]);
       chart.timeScale().fitContent();
     }
     const ddChart = ddChartRef.current;
@@ -293,15 +354,15 @@ export function BacktestEquityChart({
       if (ddHostRef.current !== null && ddHostRef.current.clientWidth > 0) {
         ddChart.applyOptions({ width: ddHostRef.current.clientWidth, height: DD_HEIGHT });
       }
-      ddSeries.setData(sorted.map((p) => ({ time: p.time, value: p.drawdownPct })));
+      ddSeries.setData([...axisWhitespace, ...sorted.map((p) => ({ time: p.time, value: p.drawdownPct }))]);
       ddChart.timeScale().fitContent();
     }
-  }, [sorted, lib, showDrawdown, isEmpty]);
+  }, [sorted, axisWhitespace, lib, showDrawdown, isEmpty]);
 
   if (error !== null) {
     return (
-      <p className="msg err">
-        Không vẽ được biểu đồ đường cong vốn: {error} — thư viện Lightweight Charts nạp từ /vendor (không CDN).
+      <p className="msg err" title={error}>
+        Không vẽ được biểu đồ đường cong vốn — hãy tải lại trang hoặc thử lại sau.
       </p>
     );
   }
@@ -310,7 +371,7 @@ export function BacktestEquityChart({
     return (
       <div className="empty">
         <p className="empty-title">Chưa có dữ liệu đường cong vốn</p>
-        <p className="s m-0">API /api/v4/backtest chưa trả điểm nến nào để vẽ.</p>
+        <p className="s m-0">Chưa có điểm dữ liệu để vẽ biểu đồ.</p>
       </div>
     );
   }
@@ -332,10 +393,10 @@ export function BacktestEquityChart({
           ref={hostRef}
           className="lwc"
           role="img"
-          aria-label={`Biểu đồ so sánh đường cong vốn V4 Equity và ${buyHoldLabel}`}
+          aria-label={`Biểu đồ so sánh vốn mô phỏng V4 và ${buyHoldLabel}`}
         />
         <p className="small font-mono tabular-nums m-0" role="status" aria-live="polite">
-          {hover ?? `Di chuột vào biểu đồ để xem từng mốc · ${sorted.length} điểm dữ liệu ${pointLabel} · Lightweight Charts local (/vendor)`}
+          {hover ?? `Di chuột vào biểu đồ để xem từng mốc · ${sorted.length} điểm dữ liệu ${pointLabel}`}
         </p>
       </div>
 
@@ -351,10 +412,10 @@ export function BacktestEquityChart({
             ref={ddHostRef}
             className="lwc"
             role="img"
-            aria-label="Biểu đồ Mức sụt giảm (%) từ đỉnh HWM"
+            aria-label="Biểu đồ mức sụt giảm (%) so với đỉnh trước đó"
           />
           <p className="small font-mono tabular-nums m-0" role="status" aria-live="polite">
-            {ddHover ?? 'Sụt giảm đỉnh-đáy theo thời gian (0% = đạt đỉnh HWM mới)'}
+            {ddHover ?? 'Mức sụt giảm so với đỉnh trước đó theo thời gian (0% = đang ở đỉnh mới)'}
           </p>
         </div>
       ) : null}

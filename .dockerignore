@@ -1,0 +1,17 @@
+# Docker build context — bỏ build artifacts, dependencies và dữ liệu cục bộ (không copy vào image)
+.git
+target
+**/target
+node_modules
+**/node_modules
+dist
+**/dist
+release
+.env
+**/.env
+*.db
+*.db-wal
+*.db-shm
+.agents
+.zcode
+bot_ban_moi

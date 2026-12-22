@@ -104,20 +104,41 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             )
         })?
     };
-    let config: RuntimeConfig = config::load_from_env_text(&text)?;
     let env_path_for_state = if cloud_mode && !env_path.exists() {
         None
     } else {
         Some(env_path.clone())
     };
-    let raw_env_map = config::parse_env(&text);
-    // Phase 2.1: giải mã secret `dpapi:...` trong RAM + chụp cảnh báo plaintext/service_role.
-    let (decrypted_env_map, security_status) = crate::security::prepare_env(
-        &raw_env_map,
+    // Thư mục chứa `.env` = mốc giải đường dẫn tương đối trong `.env` (`DATA_DIR=./data` ⇒ `<base>/data`).
+    let base_dir = if cloud_mode && !env_path.exists() {
+        cwd.clone()
+    } else {
+        parent_or_dot(&env_path)
+    };
+    // Xác định network hiệu lực từ runtime override SQLite TRƯỚC khi áp fallback Solana (hot-switch
+    // sang Solana chỉ ghi SQLite, không sửa `.env NETWORK=...`).
+    let raw_env_for_override = config::parse_env(&text);
+    let data_dir_early = match raw_env_for_override
+        .get("DATA_DIR")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) if Path::new(raw).is_absolute() => PathBuf::from(raw),
+        Some(raw) => base_dir.join(raw),
+        None => base_dir.join("data"),
+    };
+    let pre_runtime_overrides = crate::app::V3RuntimeOverrides::load_with_sqlite(
+        &raw_env_for_override,
+        &data_dir_early.join("argx.db"),
+    );
+    let effective_network = pre_runtime_overrides.network_enum();
+    let (config, env_map, security_status) = prepare_runtime_env(
+        &text,
         cloud_mode,
         env_path_for_state.is_some(),
+        Some(effective_network),
     )
-    .map_err(|error| format!("env_secret_prepare_failed: {error}"))?;
+    .map_err(|error| error.to_string())?;
     if !security_status.plaintext_secret_keys.is_empty() {
         tracing::warn!(
             code = engine::secret_store::PLAINTEXT_SECRET_DETECTED,
@@ -131,7 +152,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             "SUPABASE_SERVICE_ROLE_KEY đang cấu hình trong chế độ desktop — rủi ro cao; dùng SUPABASE_ANON_KEY + RLS"
         );
     }
-    let env = Arc::new(decrypted_env_map);
+    let env = Arc::new(env_map);
     if config.mode == config::Mode::Live && !config::live_confirmed(&env) {
         // Spec rotation §5.3: LIVE chỉ có hiệu lực khi có biến xác nhận rõ ràng. Thiếu `LIVE_CONFIRM`
         // ⇒ worker KHÔNG dựng ngữ cảnh ký/phát (mọi lệnh bị `LIVE_GUARD_BLOCKED`) — nói rõ chứ không im.
@@ -140,17 +161,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    // Thư mục chứa `.env` = mốc giải đường dẫn tương đối trong `.env` (`DATA_DIR=./data` ⇒ `<base>/data`).
-    let base_dir = if cloud_mode && !env_path.exists() {
-        cwd.clone()
-    } else {
-        parent_or_dot(&env_path)
-    };
-
     if config.private_key_present {
         tracing::warn!(
             env_file = %env_path.display(),
-            "PRIVATE_KEY KHÁC RỖNG — P9 chỉ ĐỌC; không ký/không phát. Kiểm lại trước khi tính tới LIVE"
+            "PRIVATE_KEY/SOLANA_PRIVATE_KEY KHÁC RỖNG — API chỉ ĐỌC; không ký/không phát. Kiểm lại trước khi tính tới LIVE"
         );
     }
 
@@ -203,17 +217,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let initial_telegram_status = Arc::new(tokio::sync::RwLock::new(telegram::TelegramBotStatus::default()));
     let initial_license = license::resolve_initial_license(&env, cloud_mode);
-    let data_dir_early = match env
-        .get("DATA_DIR")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-    {
-        Some(raw) if Path::new(raw).is_absolute() => PathBuf::from(raw),
-        Some(raw) => base_dir.join(raw),
-        None => base_dir.join("data"),
-    };
-    let initial_runtime_v3 =
-        crate::app::V3RuntimeOverrides::load_with_sqlite(&env, &data_dir_early.join("argx.db"));
+    let initial_runtime_v3 = pre_runtime_overrides;
 
     let arb_al_path = crate::market::allowlist_path(&env, &base_dir);
     let arbitrum_allowlist = engine::chain::allowlist::load_arbitrum_allowlist_file(&arb_al_path)
@@ -223,7 +227,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let solana_allowlist = engine::chain::allowlist::load_solana_allowlist_file(&sol_al_path)
         .ok()
         .map(Arc::new);
-    let (solana_client, solana_note) = solana_client_init(&env).await;
+    let (solana_client, solana_note) =
+        solana_client_init_for_network(&env, Some(effective_network)).await;
     if let Some(ref sn) = solana_note {
         tracing::warn!(note = %sn, "Solana RPC chưa sẵn sàng — dashboard vẫn mở (fail-open)");
     }
@@ -260,6 +265,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         security: Arc::new(std::sync::RwLock::new(security_status)),
         auth: Arc::new(std::sync::Mutex::new(crate::auth::AuthState::default())),
         mutation_rate: Arc::new(std::sync::Mutex::new(crate::app::MutationRateLimiter::default())),
+        auth_exchange_rate: Arc::new(std::sync::Mutex::new(crate::app::MutationRateLimiter::default())),
     };
 
     let active_telegram_status = crate::telegram::init_telegram_bot(&state);
@@ -364,6 +370,83 @@ async fn chain_reader(
     }
 }
 
+fn env_non_empty(env: &std::collections::BTreeMap<String, String>, key: &str) -> bool {
+    env.get(key)
+        .map(|value| !value.trim().is_empty())
+        .unwrap_or(false)
+}
+
+/// Chuẩn bị cấu hình + env map đã giải mã cho runtime:
+/// - chụp cảnh báo plaintext trên env thô, giải mã `dpapi:` trong RAM (gồm token + RPC URL keys);
+/// - dựng `RuntimeConfig` từ text ĐÃ giải mã để `DASHBOARD_AUTH_TOKEN` trong `config` là plaintext
+///   (Bearer auth vẫn hoạt động khi `.env` lưu token dạng dpapi);
+/// - với network Solana, áp fallback `SOLANA_PRIVATE_KEY` ← `PRIVATE_KEY` và
+///   `SOLANA_RPC_PRIMARY`/`SOLANA_RPC_FALLBACK_1` ← `RPC_URL_*`.
+fn prepare_runtime_env(
+    text: &str,
+    cloud_mode: bool,
+    env_path_configured: bool,
+    effective_network: Option<config::Network>,
+) -> Result<
+    (
+        RuntimeConfig,
+        std::collections::BTreeMap<String, String>,
+        crate::security::SecurityStatus,
+    ),
+    String,
+> {
+    let raw_env_map = config::parse_env(text);
+    let (mut decrypted_env_map, security_status) =
+        crate::security::prepare_env(&raw_env_map, cloud_mode, env_path_configured)
+            .map_err(|error| format!("env_secret_prepare_failed: {error}"))?;
+    let decrypted_text = engine::secret_store::decrypt_env_text(text)
+        .map_err(|error| format!("env_secret_decrypt_failed: {error}"))?;
+    let mut config: RuntimeConfig =
+        config::load_from_env_text(&decrypted_text).map_err(|error| error.to_string())?;
+    let effective = effective_network.unwrap_or(config.network);
+    if let Some(network) = effective_network {
+        config.network = network;
+    }
+    if matches!(effective, config::Network::Solana) {
+        apply_solana_env_fallbacks(&mut decrypted_env_map);
+        if env_non_empty(&decrypted_env_map, "SOLANA_PRIVATE_KEY") {
+            config.private_key_present = true;
+        }
+    }
+    Ok((config, decrypted_env_map, security_status))
+}
+
+fn env_trimmed(env: &std::collections::BTreeMap<String, String>, key: &str) -> Option<String> {
+    env.get(key)
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+/// Đồng bộ cấu hình Solana giữa launcher và backend:
+/// - `SOLANA_PRIVATE_KEY` (chuẩn) fallback `PRIVATE_KEY` (legacy);
+/// - `SOLANA_RPC_PRIMARY` fallback `RPC_URL_PRIMARY`;
+/// - `SOLANA_RPC_FALLBACK_1` fallback `SOLANA_RPC_FALLBACK` rồi `RPC_URL_FALLBACK`.
+fn apply_solana_env_fallbacks(env: &mut std::collections::BTreeMap<String, String>) {
+    if !env_non_empty(env, "SOLANA_PRIVATE_KEY") {
+        if let Some(key) = env_trimmed(env, "PRIVATE_KEY") {
+            env.insert("SOLANA_PRIVATE_KEY".to_string(), key);
+        }
+    }
+    if !env_non_empty(env, "SOLANA_RPC_PRIMARY") {
+        if let Some(rpc) = env_trimmed(env, "RPC_URL_PRIMARY") {
+            env.insert("SOLANA_RPC_PRIMARY".to_string(), rpc);
+        }
+    }
+    if !env_non_empty(env, "SOLANA_RPC_FALLBACK_1") {
+        let fallback =
+            env_trimmed(env, "SOLANA_RPC_FALLBACK").or_else(|| env_trimmed(env, "RPC_URL_FALLBACK"));
+        if let Some(rpc) = fallback {
+            env.insert("SOLANA_RPC_FALLBACK_1".to_string(), rpc);
+        }
+    }
+}
+
 pub fn solana_allowlist_path(
     env: &std::collections::BTreeMap<String, String>,
     base: &Path,
@@ -408,8 +491,25 @@ pub fn solana_allowlist_path(
     }
 }
 
+#[cfg(test)]
 async fn solana_client_init(
     env: &std::collections::BTreeMap<String, String>,
+) -> (
+    Option<
+        Arc<
+            engine::chain::solana::SolanaChainClient<
+                engine::chain::solana::HttpSolanaTransport,
+            >,
+        >,
+    >,
+    Option<String>,
+) {
+    solana_client_init_for_network(env, None).await
+}
+
+async fn solana_client_init_for_network(
+    env: &std::collections::BTreeMap<String, String>,
+    effective_network: Option<config::Network>,
 ) -> (
     Option<
         Arc<
@@ -423,9 +523,12 @@ async fn solana_client_init(
     let mut effective_env = env.clone();
     for key in [
         "SOLANA_RPC_PRIMARY",
+        "SOLANA_RPC_FALLBACK",
         "SOLANA_RPC_FALLBACK_1",
         "SOLANA_RPC_FALLBACK_2",
         "SOLANA_RPC_URL",
+        "RPC_URL_PRIMARY",
+        "RPC_URL_FALLBACK",
     ] {
         let missing = effective_env
             .get(key)
@@ -439,6 +542,15 @@ async fn solana_client_init(
                 }
             }
         }
+    }
+    let env_network = effective_network.unwrap_or_else(|| {
+        config::Network::parse(
+            effective_env.get("NETWORK").map(String::as_str),
+            effective_env.get("CHAIN_ID").map(String::as_str),
+        )
+    });
+    if matches!(env_network, config::Network::Solana) {
+        apply_solana_env_fallbacks(&mut effective_env);
     }
 
     let endpoints = engine::chain::solana::resolve_solana_rpc_endpoints(&effective_env);
@@ -562,15 +674,21 @@ fn parent_or_dot(path: &Path) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// Chọn file cấu hình. Thứ tự (P9-7 giữ nguyên bố cục dev + thêm bố cục gói phát hành):
+/// Chọn file cấu hình. Thứ tự:
 /// 1. `ARGX_ENV_FILE` (gate/launcher chỉ định) — thắng tất cả, kể cả khi không tồn tại (lỗi phải nói đúng
 ///    cái người gọi đã chỉ);
-/// 2. `<cwd>/argx/.env` — bố cục DEV, KHÔNG đổi hành vi cũ;
-/// 3. `<thư mục .exe>/.env` — bố cục GÓI PHÁT HÀNH (`.env` cạnh `.exe`);
-/// 4. không có cái nào ⇒ trả về (2) để thông điệp lỗi nói đúng thứ đang thiếu ở bố cục dev.
+/// 2. `<thư mục .exe>/.env` — bố cục GÓI PHÁT HÀNH (`.env` cạnh `.exe`): ưu tiên trước mọi `.env` theo cwd
+///    khi tồn tại để bản release không bị lẫn với repo dev;
+/// 3. `<cwd>/ath_bot/.env` — bố cục DEV (giữ nguyên hành vi cũ);
+/// 4. `<cwd>/argx/.env` — bố cục DEV (giữ nguyên hành vi cũ);
+/// 5. không có cái nào ⇒ trả về (4) để thông điệp lỗi nói đúng thứ đang thiếu ở bố cục dev.
 fn pick_env_path(explicit: Option<&str>, exe_dir: &Path, cwd: &Path) -> PathBuf {
     if let Some(raw) = explicit.map(str::trim).filter(|value| !value.is_empty()) {
         return PathBuf::from(raw);
+    }
+    let release = exe_dir.join(RELEASE_ENV_FILE);
+    if release.is_file() {
+        return release;
     }
     let ath_dev = cwd.join("ath_bot/.env");
     if ath_dev.is_file() {
@@ -579,10 +697,6 @@ fn pick_env_path(explicit: Option<&str>, exe_dir: &Path, cwd: &Path) -> PathBuf 
     let dev = cwd.join(DEV_ENV_PATH);
     if dev.is_file() {
         return dev;
-    }
-    let release = exe_dir.join(RELEASE_ENV_FILE);
-    if release.is_file() {
-        return release;
     }
     dev
 }
@@ -658,9 +772,9 @@ mod tests_p9_7 {
         );
     }
 
-    /// RĂNG: BỐ CỤC DEV không đổi hành vi — `argx/.env` theo cwd + `<repo>/dashboard/dist` vẫn thắng, kể cả
-    /// khi có thêm một `.env` cạnh `.exe` (tình huống có thật: ngồi trong repo mà bản phát hành nằm ở
-    /// `target/release/`). Xét "cạnh .exe" trước "argx/.env" ⇒ ĐỎ.
+    /// RĂNG: BỐ CỤC DEV không đổi hành vi — khi KHÔNG có `.env` cạnh `.exe`, `argx/.env` theo cwd +
+    /// `<repo>/dashboard/dist` vẫn thắng (bản release có `.env` cạnh exe sẽ được test riêng ưu tiên
+    /// trước cwd). Xét "cạnh .exe" khi không tồn tại ⇒ không được ảnh hưởng dev.
     #[test]
     fn bo_cuc_dev_giu_nguyen_hanh_vi() {
         let repo = scratch("dev");
@@ -670,14 +784,36 @@ mod tests_p9_7 {
         std::fs::create_dir_all(&exe).unwrap();
         std::fs::write(repo.join("argx").join(".env"), "MODE=PAPER\r\n").unwrap();
         std::fs::write(repo.join("dashboard").join("dist").join("index.html"), "x").unwrap();
-        // `.env` "lạc" cạnh `.exe`: KHÔNG được thắng `argx/.env` của repo.
-        std::fs::write(exe.join(".env"), "MODE=LIVE\r\n").unwrap();
 
         let env_path = pick_env_path(None, &exe, &repo);
         assert_eq!(env_path, repo.join("argx").join(".env"));
         assert_eq!(
             pick_dist_dir(None, &exe, &env_path, &repo),
             repo.join("dashboard").join("dist")
+        );
+    }
+
+    /// RĂNG: khi chạy release, `<exe_dir>/.env` phải THẮNG `<cwd>/ath_bot/.env` và `<cwd>/argx/.env`.
+    #[test]
+    fn release_env_canh_exe_thang_cwd_ath_bot_va_argx() {
+        let root = scratch("release-priority");
+        let exe = root.join("release").join("ATH-Bot");
+        let cwd = root.join("work");
+        std::fs::create_dir_all(&exe).unwrap();
+        std::fs::create_dir_all(cwd.join("ath_bot")).unwrap();
+        std::fs::create_dir_all(cwd.join("argx")).unwrap();
+        std::fs::write(exe.join(".env"), "MODE=PAPER\r\n").unwrap();
+        std::fs::write(cwd.join("ath_bot").join(".env"), "MODE=LIVE\r\n").unwrap();
+        std::fs::write(cwd.join("argx").join(".env"), "MODE=DRY_RUN\r\n").unwrap();
+        assert_eq!(
+            pick_env_path(None, &exe, &cwd),
+            exe.join(".env"),
+            "release phải ưu tiên .env cạnh exe"
+        );
+        // Explicit env var vẫn thắng release layout.
+        assert_eq!(
+            pick_env_path(Some("override.env"), &exe, &cwd),
+            PathBuf::from("override.env")
         );
     }
 
@@ -913,5 +1049,223 @@ mod tests_p9_7 {
         let (c2, n2) = solana_client_init(&empty_env).await;
         assert!(c2.is_none());
         assert!(n2.unwrap().contains("solana_unavailable"));
+    }
+
+    #[tokio::test]
+    async fn hot_switched_solana_network_in_sqlite_applies_solana_fallbacks_after_restart() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || loop {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                continue;
+            }
+            let req = String::from_utf8_lossy(&buf[..n]);
+            if req.contains("/__stop") {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+                break;
+            }
+            let ok_body =
+                serde_json::json!({"jsonrpc":"2.0","id":1,"result":310000003u64}).to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok_body}",
+                ok_body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+
+        let dir = scratch("hot-switch-solana");
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        let db_path = dir.join("data").join("argx.db");
+        let mut sol_env = std::collections::BTreeMap::new();
+        sol_env.insert("NETWORK".to_string(), "Solana".to_string());
+        sol_env.insert("V3_TRADING_PAIR".to_string(), "SOL-USDT".to_string());
+        let sol_overrides = crate::app::V3RuntimeOverrides::from_env_map(&sol_env);
+        sol_overrides.persist_to_sqlite(&db_path, 1_000).unwrap();
+
+        // `.env` vẫn ghi NETWORK=Arbitrum One (hot-switch chỉ ghi SQLite), dùng RPC_URL_PRIMARY legacy.
+        let rpc_url = format!("http://{addr}/?api-key=HOT_SECRET");
+        let env_text = format!(
+            "MODE=PAPER\r\nNETWORK=Arbitrum One\r\nDASHBOARD_HOST=127.0.0.1\r\nDASHBOARD_PORT=8787\r\nDASHBOARD_AUTH_TOKEN=token-hot\r\nDATA_DIR={}\r\nPRIVATE_KEY=legacy-arb-key\r\nRPC_URL_PRIMARY={rpc_url}\r\n",
+            dir.join("data").display()
+        );
+        let raw_env = config::parse_env(&env_text);
+        let restarted = crate::app::V3RuntimeOverrides::load_with_sqlite(&raw_env, &db_path);
+        let effective = restarted.network_enum();
+        assert_eq!(effective, config::Network::Solana);
+
+        let (config, env, _security) =
+            prepare_runtime_env(&env_text, false, true, Some(effective)).unwrap();
+        assert_eq!(config.network, config::Network::Solana);
+        assert_eq!(
+            env.get("SOLANA_PRIVATE_KEY").map(String::as_str),
+            Some("legacy-arb-key")
+        );
+        assert_eq!(
+            env.get("SOLANA_RPC_PRIMARY").map(String::as_str),
+            Some(rpc_url.as_str())
+        );
+        assert!(config.private_key_present);
+
+        // solana_client_init_for_network dùng effective network (không cần .env NETWORK=Solana).
+        let (client_from_effective, note_from_effective) =
+            solana_client_init_for_network(&raw_env, Some(effective)).await;
+        assert!(
+            client_from_effective.is_some(),
+            "effective network Solana phải fallback RPC_URL_PRIMARY để init client: {note_from_effective:?}"
+        );
+        let (client_from_prepared, note_prepared) =
+            solana_client_init_for_network(&env, Some(effective)).await;
+        assert!(client_from_prepared.is_some(), "{note_prepared:?}");
+
+        if let Ok(mut s) = std::net::TcpStream::connect(addr) {
+            let _ = s.write_all(
+                b"GET /__stop HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            );
+        }
+        let _ = handle.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn solana_client_init_uses_legacy_rpc_url_primary_fallback_for_solana_network() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            loop {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.contains("/__stop") {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    );
+                    break;
+                }
+                let ok_body =
+                    serde_json::json!({"jsonrpc":"2.0","id":1,"result":310000002u64}).to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok_body}",
+                    ok_body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        // Legacy Solana config: chỉ có RPC_URL_PRIMARY, không có SOLANA_RPC_PRIMARY.
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("NETWORK".to_string(), "Solana".to_string());
+        env.insert("CHAIN_ID".to_string(), "solana-mainnet".to_string());
+        env.insert(
+            "RPC_URL_PRIMARY".to_string(),
+            format!("http://{addr}/?api-key=LEGACY_SOL_SECRET"),
+        );
+        let (client, note) = solana_client_init(&env).await;
+        assert!(client.is_some(), "fallback RPC_URL_PRIMARY phải khởi tạo được Solana client");
+        assert!(note.is_none(), "healthy getSlot must produce no error note: {note:?}");
+
+        if let Ok(mut s) = std::net::TcpStream::connect(addr) {
+            let _ = s.write_all(
+                b"GET /__stop HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            );
+        }
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn apply_solana_env_fallbacks_prefers_canonical_keys_and_fills_legacy() {
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("PRIVATE_KEY".to_string(), "legacy-evm-key".to_string());
+        env.insert(
+            "RPC_URL_PRIMARY".to_string(),
+            "https://legacy.solana.example".to_string(),
+        );
+        env.insert(
+            "RPC_URL_FALLBACK".to_string(),
+            "https://legacy.solana-fb.example".to_string(),
+        );
+        apply_solana_env_fallbacks(&mut env);
+        assert_eq!(env.get("SOLANA_PRIVATE_KEY").map(String::as_str), Some("legacy-evm-key"));
+        assert_eq!(
+            env.get("SOLANA_RPC_PRIMARY").map(String::as_str),
+            Some("https://legacy.solana.example")
+        );
+        assert_eq!(
+            env.get("SOLANA_RPC_FALLBACK_1").map(String::as_str),
+            Some("https://legacy.solana-fb.example")
+        );
+
+        // Canonical keys already present must win over legacy fallbacks.
+        let mut canonical = std::collections::BTreeMap::new();
+        canonical.insert("PRIVATE_KEY".to_string(), "legacy-evm-key".to_string());
+        canonical.insert("SOLANA_PRIVATE_KEY".to_string(), "canonical-sol-key".to_string());
+        canonical.insert("RPC_URL_PRIMARY".to_string(), "https://legacy.solana.example".to_string());
+        canonical.insert("SOLANA_RPC_PRIMARY".to_string(), "https://solana.example".to_string());
+        canonical.insert(
+            "SOLANA_RPC_FALLBACK".to_string(),
+            "https://solana-fb.example".to_string(),
+        );
+        canonical.insert(
+            "RPC_URL_FALLBACK".to_string(),
+            "https://legacy.solana-fb.example".to_string(),
+        );
+        apply_solana_env_fallbacks(&mut canonical);
+        assert_eq!(canonical.get("SOLANA_PRIVATE_KEY").map(String::as_str), Some("canonical-sol-key"));
+        assert_eq!(
+            canonical.get("SOLANA_RPC_PRIMARY").map(String::as_str),
+            Some("https://solana.example")
+        );
+        assert_eq!(
+            canonical.get("SOLANA_RPC_FALLBACK_1").map(String::as_str),
+            Some("https://solana-fb.example")
+        );
+        // SOLANA_RPC_FALLBACK_1 canonical đã có phải thắng cả RPC_URL_FALLBACK legacy.
+        canonical.insert(
+            "SOLANA_RPC_FALLBACK_1".to_string(),
+            "https://canonical-fb1.example".to_string(),
+        );
+        apply_solana_env_fallbacks(&mut canonical);
+        assert_eq!(
+            canonical.get("SOLANA_RPC_FALLBACK_1").map(String::as_str),
+            Some("https://canonical-fb1.example")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn prepare_runtime_env_decrypts_token_and_rpc_and_sets_token_for_auth() {
+        let token = "0123456789abcdef0123456789abcdef";
+        let rpc = "https://api.mainnet-beta.solana.com";
+        let encrypted_token = engine::secret_store::protect_secret(token).unwrap();
+        let encrypted_rpc = engine::secret_store::protect_secret(rpc).unwrap();
+        let encrypted_key = engine::secret_store::protect_secret("legacy-sol-key").unwrap();
+        let text = format!(
+            "MODE=PAPER\r\nNETWORK=Solana\r\nCHAIN_ID=solana-mainnet\r\nDASHBOARD_HOST=127.0.0.1\r\nDASHBOARD_PORT=8787\r\nDASHBOARD_AUTH_TOKEN={encrypted_token}\r\nSOLANA_RPC_PRIMARY={encrypted_rpc}\r\nPRIVATE_KEY={encrypted_key}\r\n"
+        );
+        let (config, env, security) = prepare_runtime_env(&text, false, true, None).unwrap();
+        assert_eq!(config.dashboard.token(), token, "auth token trong RuntimeConfig phải được giải mã");
+        assert_eq!(env.get("DASHBOARD_AUTH_TOKEN").map(String::as_str), Some(token));
+        assert_eq!(env.get("SOLANA_RPC_PRIMARY").map(String::as_str), Some(rpc));
+        assert_eq!(env.get("SOLANA_PRIVATE_KEY").map(String::as_str), Some("legacy-sol-key"));
+        assert!(config.private_key_present);
+        assert!(security.plaintext_secret_keys.is_empty(), "{:?}", security.plaintext_secret_keys);
     }
 }

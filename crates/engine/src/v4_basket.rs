@@ -52,6 +52,10 @@ const NON_RECOMMENDED_COMMODITY_TICKERS: &[&str] = &["GLD", "SLV"];
 /// nhóm thử nghiệm `Other`, không bị đếm nhầm thành Crypto.
 const PRE_IPO_TICKERS: &[&str] = &["SPCX", "ANT"];
 
+/// Cổ phiếu/ETF token hoá trên Solana (SPYx, QQQx, COINx, MSTRx, CRCLx) — là tài sản cổ phiếu/ETF,
+/// KHÔNG phải Crypto; xếp `Other` để không bị đếm nhầm vào nhóm Crypto.
+const TOKENIZED_EQUITY_TICKERS: &[&str] = &["SPY", "QQQ", "COIN", "MSTR", "CRCL"];
+
 fn is_tech_base(base: &str) -> bool {
     if TECH_TICKERS.contains(&base) {
         return true;
@@ -71,6 +75,16 @@ fn is_commodity_base(base: &str) -> bool {
     }
     if let Some(stripped) = base.strip_suffix('X') {
         return !stripped.is_empty() && NON_RECOMMENDED_COMMODITY_TICKERS.contains(&stripped);
+    }
+    false
+}
+
+fn is_tokenized_equity_base(base: &str) -> bool {
+    if TOKENIZED_EQUITY_TICKERS.contains(&base) {
+        return true;
+    }
+    if let Some(stripped) = base.strip_suffix('X') {
+        return !stripped.is_empty() && TOKENIZED_EQUITY_TICKERS.contains(&stripped);
     }
     false
 }
@@ -101,6 +115,9 @@ pub fn classify_asset_sector(symbol_or_pair: &str) -> AssetSector {
         return AssetSector::Other;
     }
     if PRE_IPO_TICKERS.contains(&base) {
+        return AssetSector::Other;
+    }
+    if is_tokenized_equity_base(base) {
         return AssetSector::Other;
     }
     if matches!(quote, Some("USDT") | Some("USDC") | Some("USD")) {
@@ -384,6 +401,9 @@ mod tests {
         }
         for p in ["GLD", "SLV", "GLDX-USDT", "SLV-USDC", "SPCX", "SPCX-USDT", "ANT-USDT", "", "UNKNOWN"] {
             assert_eq!(classify_asset_sector(p), AssetSector::Other, "{p}");
+        }
+        for p in ["SPYX-USDT", "QQQX-USDT", "COINX-USDT", "MSTRX-USDT", "CRCLX-USDT"] {
+            assert_eq!(classify_asset_sector(p), AssetSector::Other, "{p} là cổ phiếu/ETF token hoá, không phải Crypto");
         }
     }
 

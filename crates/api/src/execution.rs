@@ -273,7 +273,7 @@ impl DexSafetyInput {
 }
 
 /// Cổng thanh khoản cho lệnh MUA trên Solana DEX — **fail-closed**: thiếu dữ liệu (`None`), số không hợp
-/// lệ, hoặc dưới ngưỡng ⇒ từ chối `LOW_POOL_LIQUIDITY` (bỏ lệnh, giữ tiền USDC).
+/// lệ, hoặc dưới ngưỡng ⇒ từ chối `LOW_POOL_LIQUIDITY` (bỏ lệnh, giữ tiền USDT).
 pub fn check_pool_liquidity(
     pool_liquidity_usd: Option<f64>,
     min_usd: f64,
@@ -287,15 +287,15 @@ pub fn check_pool_liquidity(
         Some(usd) if usd.is_finite() && usd >= min => Ok(()),
         Some(usd) if usd.is_finite() => Err((
             "LOW_POOL_LIQUIDITY",
-            format!("pool liquidity ${usd:.0} < ngưỡng ${min:.0} — bỏ lệnh mua, giữ USDC"),
+            format!("pool liquidity ${usd:.0} < ngưỡng ${min:.0} — bỏ lệnh mua, giữ USDT"),
         )),
         Some(_) => Err((
             "LOW_POOL_LIQUIDITY",
-            "thanh khoản pool không hợp lệ (NaN/∞) — bỏ lệnh mua, giữ USDC".to_string(),
+            "thanh khoản pool không hợp lệ (NaN/∞) — bỏ lệnh mua, giữ USDT".to_string(),
         )),
         None => Err((
             "LOW_POOL_LIQUIDITY",
-            "THIẾU dữ liệu thanh khoản pool (không đọc được DexScreener) — bỏ lệnh mua, giữ USDC".to_string(),
+            "THIẾU dữ liệu thanh khoản pool (không đọc được DexScreener) — bỏ lệnh mua, giữ USDT".to_string(),
         )),
     }
 }
@@ -509,6 +509,26 @@ impl ExecutionAdapter {
     ) -> OrderExecOutcome {
         let net_str = req.network.as_str();
         let (canonical_pair, _, _) = crate::feeds::normalize_trading_pair(&req.pair);
+        if !req.notional_usd.is_finite()
+            || !req.base_qty.is_finite()
+            || !req.mid_price.is_finite()
+            || !req.max_slippage_bps.is_finite()
+            || !req.max_gas_usd.is_finite()
+            || !req.deployable_usd.is_finite()
+        {
+            return rejected_outcome(
+                "BAD_AMOUNT",
+                format!(
+                    "non-finite request field (notional={}, base_qty={}, mid={}, slippage={}, gas={}, deployable={})",
+                    req.notional_usd,
+                    req.base_qty,
+                    req.mid_price,
+                    req.max_slippage_bps,
+                    req.max_gas_usd,
+                    req.deployable_usd
+                ),
+            );
+        }
 
         // 1. Single active order lock per (network, pair)
         match db::get_active_order(conn, net_str, canonical_pair) {
@@ -538,6 +558,21 @@ impl ExecutionAdapter {
             );
         }
 
+        // Feed không đồng thuận/không xác minh được ⇒ fail-closed NGAY cho lệnh thường, không bịa
+        // deviation giả. PROTECTIVE_EXIT (thoát khẩn cấp) vẫn được ưu tiên thoát với trần nới x3.
+        if !req.feed_agreed && req.intent_type != IntentType::ProtectiveExit {
+            let detail = if req.feed_deviation_bps.is_finite() && req.feed_deviation_bps >= 0.0 {
+                format!(
+                    "feed chưa đồng thuận hoặc không xác minh được (agreed=false, deviation={:.1} bps)",
+                    req.feed_deviation_bps
+                )
+            } else {
+                "feed chưa đồng thuận hoặc không xác minh được (agreed=false, deviation không rõ)"
+                    .to_string()
+            };
+            return rejected_outcome("FEED_QUOTE_DEVIATION", detail);
+        }
+
         // 3. Preliminary gates (using reference price / feed checks before quoting on-chain)
         let est_gas_usd = if req.network.is_solana() { 0.01 } else { 0.05 };
         let notional_ref = if req.side == ExecSide::Buy {
@@ -545,17 +580,19 @@ impl ExecutionAdapter {
         } else {
             (req.base_qty * req.mid_price).max(0.0)
         };
-        let feed_dev = if !req.feed_agreed && req.feed_deviation_bps <= req.max_feed_deviation_bps {
-            req.max_feed_deviation_bps + 1.0
-        } else {
+        let prelim_feed_dev = if req.feed_agreed {
             req.feed_deviation_bps
+        } else if req.feed_deviation_bps.is_finite() && req.feed_deviation_bps >= 0.0 {
+            req.feed_deviation_bps
+        } else {
+            0.0
         };
-        let prelim_input = build_gate_input(
+        let prelim_input = match build_gate_input(
             req,
             notional_ref,
             est_gas_usd,
             0.0,
-            feed_dev,
+            prelim_feed_dev,
             Simulation {
                 attempted: false,
                 ok: false,
@@ -566,7 +603,10 @@ impl ExecutionAdapter {
             true,
             None,
             None,
-        );
+        ) {
+            Ok(input) => input,
+            Err(err) => return rejected_outcome("BAD_AMOUNT", err),
+        };
         let prelim = run_gates(req.intent_type, &prelim_input, GatePhase::Preliminary);
         if !prelim.ok {
             let first = &prelim.failed[0];
@@ -627,7 +667,7 @@ fn build_gate_input(
     inventory_enough: bool,
     quote_override: Option<QuoteInput>,
     amount_in_raw_override: Option<u128>,
-) -> GateInput {
+) -> Result<GateInput, String> {
     let breaker_active = breaker_blocks(&req.breaker, req.intent_type);
     let side = match req.side {
         ExecSide::Buy => Side::Buy,
@@ -641,17 +681,29 @@ fn build_gate_input(
         "SOL-USDT" => 1e9,
         _ => 1e18,
     };
-    let amount_in_raw = amount_in_raw_override.unwrap_or_else(|| {
-        if req.side == ExecSide::Buy {
-            (notional_usd * 1e6).round().max(0.0) as u128
-        } else {
-            (req.base_qty * base_scale).round().max(0.0) as u128
+    let amount_in_raw = match amount_in_raw_override {
+        Some(v) => v,
+        None => {
+            let raw = if req.side == ExecSide::Buy {
+                notional_usd * 1e6
+            } else {
+                req.base_qty * base_scale
+            };
+            checked_amount_to_u128(raw, "amount_in_raw")?
         }
-    });
+    };
     let amount_out_raw = if req.side == ExecSide::Buy && req.mid_price > 0.0 {
-        ((notional_usd / req.mid_price) * base_scale).round().max(1.0) as u128
+        checked_amount_to_u128(
+            (notional_usd / req.mid_price) * base_scale,
+            "amount_out_raw_buy",
+        )?
+        .max(1)
     } else {
-        (req.base_qty * req.mid_price * 1e6).round().max(1.0) as u128
+        checked_amount_to_u128(
+            req.base_qty * req.mid_price * 1e6,
+            "amount_out_raw_exit",
+        )?
+        .max(1)
     };
     let gas_cost_bps = if notional_usd > 0.0 {
         (gas_usd / notional_usd) * 10_000.0
@@ -669,7 +721,12 @@ fn build_gate_input(
         price_impact_bps,
         feed_quote_deviation_bps: feed_quote_dev_bps,
     });
-    GateInput {
+    let max_feed_deviation_bps = if req.max_feed_deviation_bps.is_finite() {
+        req.max_feed_deviation_bps.clamp(10.0, 5_000.0)
+    } else {
+        10.0
+    };
+    Ok(GateInput {
         intent_type: req.intent_type,
         side,
         amount_in_raw,
@@ -698,7 +755,7 @@ fn build_gate_input(
         },
         regime_allowed: true,
         capital: CapitalState {
-            deployable_usd: req.deployable_usd.max(notional_usd),
+            deployable_usd: req.deployable_usd,
             notional_usd,
             min_order_usd: req.min_order_usd,
             min_viable_usd: req.min_viable_usd,
@@ -716,7 +773,7 @@ fn build_gate_input(
             max_quote_age_ms: 15_000,
             // Lệnh MUA trên Solana: trần 50 bps mặc định (spec §5.2); lệnh khác giữ trần cũ 150 bps.
             max_price_impact_bps: req.dex.buy_impact_cap_bps(req.network, req.side),
-            max_feed_deviation_bps: req.max_feed_deviation_bps.max(10.0),
+            max_feed_deviation_bps,
             max_gas_bps_of_notional: if req.max_gas_usd > 0.0 && notional_usd > 0.0 {
                 ((req.max_gas_usd / notional_usd) * 10_000.0).max(50.0)
             } else {
@@ -724,9 +781,9 @@ fn build_gate_input(
             },
             min_net_profit_bps: 15.0,
             max_price_impact_bps_protective: 450.0,
-            max_feed_deviation_bps_protective: (req.max_feed_deviation_bps.max(10.0)) * 3.0,
+            max_feed_deviation_bps_protective: max_feed_deviation_bps * 3.0,
         },
-    }
+    })
 }
 
 /// Reference pool liquidity depth (USD) used for realistic `MODE=PAPER` price-impact simulation.
@@ -797,7 +854,7 @@ fn execute_paper(
 
     let est_paper_impact_bps = 5.0 + (filled_notional_usd.max(0.0) / ref_depth_usd) * 500.0;
 
-    let final_input = build_gate_input(
+    let final_input = match build_gate_input(
         req,
         filled_notional_usd,
         gas_usd,
@@ -813,7 +870,10 @@ fn execute_paper(
         true,
         None,
         None,
-    );
+    ) {
+        Ok(input) => input,
+        Err(err) => return rejected_outcome("BAD_AMOUNT", err),
+    };
     let final_gates = run_gates(req.intent_type, &final_input, GatePhase::Final);
     if !final_gates.ok {
         let first = &final_gates.failed[0];
@@ -882,7 +942,7 @@ fn execute_dry_run(
     canonical_pair: &str,
     gas_usd: f64,
 ) -> OrderExecOutcome {
-    let final_input = build_gate_input(
+    let final_input = match build_gate_input(
         req,
         if req.side == ExecSide::Buy {
             req.notional_usd
@@ -902,7 +962,10 @@ fn execute_dry_run(
         true,
         None,
         None,
-    );
+    ) {
+        Ok(input) => input,
+        Err(err) => return rejected_outcome("BAD_AMOUNT", err),
+    };
     let final_gates = run_gates(req.intent_type, &final_input, GatePhase::Final);
     if !final_gates.ok {
         let first = &final_gates.failed[0];
@@ -994,15 +1057,9 @@ fn find_arbitrum_pair_tokens(
     let usd = al
         .find_tradable_token_by_key("USDT0")
         .or_else(|| al.find_tradable_token_by_key("USDT"))
-        .or_else(|| al.find_tradable_token_by_key("USDC"))
-        .or_else(|| {
-            al.tokens
-                .iter()
-                .find(|t| t.tradable && matches!(t.pricing, engine::chain::types::Pricing::Usd))
-        })
         .cloned()
         .ok_or_else(|| {
-            "TOKEN_NOT_ALLOWED: missing tradable USD token in Arbitrum allowlist".to_string()
+            "TOKEN_NOT_ALLOWED: missing tradable USDT0/USDT in Arbitrum allowlist".to_string()
         })?;
     let base = al
         .find_tradable_token_by_key(base_key)
@@ -1018,9 +1075,51 @@ fn u256_units(raw: U256, decimals: u8) -> f64 {
     val / 10f64.powi(i32::from(decimals))
 }
 
+fn checked_amount_to_u128(value: f64, label: &str) -> Result<u128, String> {
+    if !value.is_finite() || value < 0.0 || value >= u128::MAX as f64 {
+        return Err(format!(
+            "BAD_AMOUNT: {label} must be finite, non-negative and <= u128::MAX (got {value})"
+        ));
+    }
+    Ok(value.round() as u128)
+}
+
+fn checked_amount_to_u64(value: f64, label: &str) -> Result<u64, String> {
+    if !value.is_finite() || value < 0.0 || value >= u64::MAX as f64 {
+        return Err(format!(
+            "BAD_AMOUNT: {label} must be finite, non-negative and <= u64::MAX (got {value})"
+        ));
+    }
+    Ok(value.floor() as u64)
+}
+
+fn checked_round_i64(value: f64, label: &str) -> Result<i64, String> {
+    if !value.is_finite() || value <= i64::MIN as f64 || value >= i64::MAX as f64 {
+        return Err(format!(
+            "BAD_AMOUNT: {label} must be finite and in i64 range (got {value})"
+        ));
+    }
+    Ok(value.round() as i64)
+}
+
+fn checked_raw_from_units(amount: f64, decimals: u8, label: &str) -> Result<U256, String> {
+    if !amount.is_finite() || amount < 0.0 {
+        return Err(format!(
+            "BAD_AMOUNT: {label} must be finite and non-negative (got {amount})"
+        ));
+    }
+    let scaled = (amount * 10f64.powi(i32::from(decimals))).floor();
+    if !scaled.is_finite() || scaled < 0.0 || scaled >= u128::MAX as f64 {
+        return Err(format!(
+            "BAD_AMOUNT: {label} overflows u128 at {decimals} decimals (got {amount})"
+        ));
+    }
+    Ok(U256::from(scaled as u128))
+}
+
+#[cfg(test)]
 fn raw_from_units(amount: f64, decimals: u8) -> U256 {
-    let scaled = (amount.max(0.0) * 10f64.powi(i32::from(decimals))).floor();
-    U256::from(scaled as u128)
+    checked_raw_from_units(amount, decimals, "test").unwrap()
 }
 
 fn execute_arbitrum_live(
@@ -1045,19 +1144,34 @@ fn execute_arbitrum_live(
         Err(e) => return rejected_outcome(&e.code, e.detail),
     };
 
+    let slippage_bps = match checked_round_i64(req.max_slippage_bps, "max_slippage_bps") {
+        Ok(v) => v,
+        Err(e) => return rejected_outcome("BAD_AMOUNT", e),
+    };
+
     let (token_in, token_out, amount_in, out_usd_per_unit) = match req.side {
-        ExecSide::Buy => (
-            usd.clone(),
-            base.clone(),
-            raw_from_units(req.notional_usd, usd.decimals),
-            req.mid_price,
-        ),
-        ExecSide::Exit => (
-            base.clone(),
-            usd.clone(),
-            raw_from_units(req.base_qty, base.decimals),
-            1.0,
-        ),
+        ExecSide::Buy => {
+            let amount_in = match checked_raw_from_units(
+                req.notional_usd,
+                usd.decimals,
+                "arbitrum buy amount_in",
+            ) {
+                Ok(v) => v,
+                Err(e) => return rejected_outcome("BAD_AMOUNT", e),
+            };
+            (usd.clone(), base.clone(), amount_in, req.mid_price)
+        }
+        ExecSide::Exit => {
+            let amount_in = match checked_raw_from_units(
+                req.base_qty,
+                base.decimals,
+                "arbitrum exit amount_in",
+            ) {
+                Ok(v) => v,
+                Err(e) => return rejected_outcome("BAD_AMOUNT", e),
+            };
+            (base.clone(), usd.clone(), amount_in, 1.0)
+        }
     };
     if amount_in == U256::ZERO {
         return rejected_outcome("BAD_AMOUNT", "amount_in rounded to zero".to_string());
@@ -1087,11 +1201,8 @@ fn execute_arbitrum_live(
         return rejected_outcome("DB_ERROR", format!("insert_order failed: {e}"));
     }
 
-    let approve_cap = match req.side {
-        ExecSide::Buy => raw_from_units((req.notional_usd * 2.0).max(50.0), token_in.decimals)
-            .max(amount_in),
-        ExecSide::Exit => amount_in.saturating_mul(U256::from(2u64)),
-    };
+    // Approve đúng bằng amount_in của lệnh (không nhân đôi, không sàn $50).
+    let approve_cap = amount_in;
     let swap_req = ArbitrumSwapRequest {
         wallet: arb.signer.address(),
         router,
@@ -1109,7 +1220,7 @@ fn execute_arbitrum_live(
             arb.fee_tiers.clone()
         },
         amount_in,
-        slippage_bps: req.max_slippage_bps.round() as i64,
+        slippage_bps,
         approve_cap,
         eth_usd: arb.eth_usd,
         out_token_usd_per_unit: out_usd_per_unit,
@@ -1208,7 +1319,7 @@ fn execute_arbitrum_live(
         price_impact_bps: impact_bps,
         feed_quote_deviation_bps: feed_quote_dev_bps,
     };
-    let final_input = build_gate_input(
+    let final_input = match build_gate_input(
         req,
         notional_actual,
         gas_usd,
@@ -1224,7 +1335,29 @@ fn execute_arbitrum_live(
         true,
         Some(arb_quote_input),
         Some(u128::try_from(prepared.amount_in).unwrap_or(u128::MAX)),
-    );
+    ) {
+        Ok(input) => input,
+        Err(err) => {
+            let patch = OrderPatch {
+                error_code: Some("BAD_AMOUNT".to_string()),
+                error_message: Some(err.clone()),
+                ..Default::default()
+            };
+            let _ = transition_order(conn, &order_id, OrderState::Cancelled, &patch, req.now_ms);
+            return OrderExecOutcome {
+                filled: false,
+                order_id: Some(order_id),
+                order_state: Some(OrderState::Cancelled),
+                tx_hash: None,
+                fill_price: 0.0,
+                filled_base_qty: 0.0,
+                filled_notional_usd: 0.0,
+                gas_usd,
+                gate_code: Some("BAD_AMOUNT".to_string()),
+                note: err,
+            };
+        }
+    };
     let final_gates = run_gates(req.intent_type, &final_input, GatePhase::Final);
     if !final_gates.ok {
         let first = &final_gates.failed[0];
@@ -1501,7 +1634,7 @@ fn execute_solana_live<T: SolanaTransport>(
     }
 
     // Spec §5.2 — cổng thanh khoản cho lệnh MUA: THIẾU dữ liệu hoặc pool quá mỏng ⇒ từ chối TRƯỚC khi lập
-    // order/quote/sign (bỏ lệnh, giữ tiền USDC). Fail-closed: `None` cũng bị từ chối.
+    // order/quote/sign (bỏ lệnh, giữ tiền USDT). Fail-closed: `None` cũng bị từ chối.
     if req.side == ExecSide::Buy {
         if let Err((code, detail)) =
             check_pool_liquidity(req.dex.pool_liquidity_usd, req.dex.min_pool_liquidity_usd)
@@ -1510,7 +1643,7 @@ fn execute_solana_live<T: SolanaTransport>(
                 pair = canonical_pair,
                 code,
                 note = %detail,
-                "Solana BUY rejected by pool-liquidity guard — holding USDC"
+                "Solana BUY rejected by pool-liquidity guard — holding USDT"
             );
             return rejected_outcome(code, detail);
         }
@@ -1518,12 +1651,20 @@ fn execute_solana_live<T: SolanaTransport>(
 
     let (token_in, token_out, amount_in_u64) = match req.side {
         ExecSide::Buy => {
-            let raw = (req.notional_usd.max(0.0) * 10f64.powi(i32::from(usd.decimals))).floor();
-            (usd.clone(), base_tok.clone(), raw as u64)
+            let raw = req.notional_usd * 10f64.powi(i32::from(usd.decimals));
+            let amount = match checked_amount_to_u64(raw, "solana buy amount_in") {
+                Ok(v) => v,
+                Err(e) => return rejected_outcome("BAD_AMOUNT", e),
+            };
+            (usd.clone(), base_tok.clone(), amount)
         }
         ExecSide::Exit => {
-            let raw = (req.base_qty.max(0.0) * 10f64.powi(i32::from(base_tok.decimals))).floor();
-            (base_tok.clone(), usd.clone(), raw as u64)
+            let raw = req.base_qty * 10f64.powi(i32::from(base_tok.decimals));
+            let amount = match checked_amount_to_u64(raw, "solana exit amount_in") {
+                Ok(v) => v,
+                Err(e) => return rejected_outcome("BAD_AMOUNT", e),
+            };
+            (base_tok.clone(), usd.clone(), amount)
         }
     };
     if amount_in_u64 == 0 {
@@ -1531,7 +1672,14 @@ fn execute_solana_live<T: SolanaTransport>(
     }
 
     let wallet_pubkey = sol.keypair.pubkey_base58();
-    let slippage_bps = req.max_slippage_bps.round().clamp(1.0, 250.0) as u32;
+    let slippage_bps = if req.max_slippage_bps.is_finite() {
+        req.max_slippage_bps.round().clamp(1.0, 250.0) as u32
+    } else {
+        return rejected_outcome(
+            "BAD_AMOUNT",
+            format!("non-finite max_slippage_bps: {}", req.max_slippage_bps),
+        );
+    };
     let cu_price = sol
         .cu_price_micro_lamports
         .unwrap_or(SOLANA_DEFAULT_PRIORITY_FEE_MICRO_LAMPORTS);
@@ -1618,7 +1766,7 @@ fn execute_solana_live<T: SolanaTransport>(
             pair = canonical_pair,
             impact_bps,
             cap,
-            "Solana BUY rejected: PRICE_IMPACT_TOO_HIGH — holding USDC"
+            "Solana BUY rejected: PRICE_IMPACT_TOO_HIGH — holding USDT"
         );
         return OrderExecOutcome {
             filled: false,
@@ -1693,6 +1841,39 @@ fn execute_solana_live<T: SolanaTransport>(
     );
 
     // 3. Build swap tx + simulate
+    // Vị thế SOL-USDT legacy có thể đang giữ native SOL (WSOL ATA = 0): khi SELL và ATA không đủ,
+    // bật wrapAndUnwrapSol để Jupiter wrap native SOL trước khi bán. BUY/lệnh khác giữ false.
+    let wrap_and_unwrap_sol =
+        if req.side == ExecSide::Exit && token_in.key.eq_ignore_ascii_case("WSOL") {
+            match sol
+                .client
+                .get_spl_token_balance(&wallet_pubkey, &token_in.mint)
+            {
+                Ok(wsol_ata) => wsol_ata < amount_in_u64,
+                Err(e) => {
+                    let patch = OrderPatch {
+                        error_code: Some("SOL_BALANCE_READ_ERROR".to_string()),
+                        error_message: Some(e.clone()),
+                        ..Default::default()
+                    };
+                    let _ = transition_order(conn, &order_id, OrderState::Failed, &patch, req.now_ms);
+                    return OrderExecOutcome {
+                        filled: false,
+                        order_id: Some(order_id),
+                        order_state: Some(OrderState::Failed),
+                        tx_hash: None,
+                        fill_price: 0.0,
+                        filled_base_qty: 0.0,
+                        filled_notional_usd: 0.0,
+                        gas_usd: est_gas_usd,
+                        gate_code: Some("SOL_BALANCE_READ_ERROR".to_string()),
+                        note: e,
+                    };
+                }
+            }
+        } else {
+            false
+        };
     let tip_lamports = if sol.jito_enabled {
         sol.jito_tip_lamports.or(Some(10_000))
     } else {
@@ -1705,6 +1886,7 @@ fn execute_solana_live<T: SolanaTransport>(
         &wallet_pubkey,
         Some(cu_price),
         tip_lamports,
+        wrap_and_unwrap_sol,
     ) {
         Ok(s) => s,
         Err(e) => {
@@ -1757,7 +1939,14 @@ fn execute_solana_live<T: SolanaTransport>(
         .dex
         .pool_liquidity_usd
         .filter(|v| v.is_finite() && *v > 0.0)
-        .and_then(|v| u128::try_from(v.round() as i64).ok())
+        .and_then(|v| {
+            let rounded = v.round();
+            if rounded.is_finite() && rounded < i64::MAX as f64 {
+                u128::try_from(rounded as i64).ok()
+            } else {
+                None
+            }
+        })
         .unwrap_or(1);
     let sol_quote_input = QuoteInput {
         pool: Address::ZERO,
@@ -1769,7 +1958,7 @@ fn execute_solana_live<T: SolanaTransport>(
         price_impact_bps: impact_bps,
         feed_quote_deviation_bps: feed_quote_dev_bps,
     };
-    let final_input = build_gate_input(
+    let final_input = match build_gate_input(
         req,
         notional_actual,
         est_gas_usd,
@@ -1785,7 +1974,29 @@ fn execute_solana_live<T: SolanaTransport>(
         true,
         Some(sol_quote_input),
         Some(u128::from(amount_in_u64)),
-    );
+    ) {
+        Ok(input) => input,
+        Err(err) => {
+            let patch = OrderPatch {
+                error_code: Some("BAD_AMOUNT".to_string()),
+                error_message: Some(err.clone()),
+                ..Default::default()
+            };
+            let _ = transition_order(conn, &order_id, OrderState::Cancelled, &patch, req.now_ms);
+            return OrderExecOutcome {
+                filled: false,
+                order_id: Some(order_id),
+                order_state: Some(OrderState::Cancelled),
+                tx_hash: None,
+                fill_price: 0.0,
+                filled_base_qty: 0.0,
+                filled_notional_usd: 0.0,
+                gas_usd: est_gas_usd,
+                gate_code: Some("BAD_AMOUNT".to_string()),
+                note: err,
+            };
+        }
+    };
     let final_gates = run_gates(req.intent_type, &final_input, GatePhase::Final);
     if !final_gates.ok {
         let first = &final_gates.failed[0];
@@ -1968,51 +2179,60 @@ fn execute_solana_live<T: SolanaTransport>(
 
     match final_outcome {
         SolanaTxOutcome::Confirmed { .. } => {
-            let after_res = sol
+            // Không bao giờ fallback về `quote.out_amount`: nếu không đọc được số dư SPL sau swap
+            // hoặc delta thực nhận == 0 (cả BUY lẫn EXIT, kể cả WSOL trong SPL ATA), chuyển order
+            // sang UNKNOWN + BALANCE_MISMATCH và trả `filled: false` để worker không ghi vị thế ảo.
+            let read_after = sol
                 .client
                 .get_spl_token_balance(&wallet_pubkey, &token_out.mint);
-            let out_units = match after_res {
+            let out_units = match read_after {
                 Ok(after_out) => {
                     let actual_out = after_out.saturating_sub(before_out);
                     if actual_out > 0 {
-                        actual_out
-                    } else if req.side == ExecSide::Exit
-                        && token_out.mint != engine::chain::solana::SOL_MINT
-                    {
-                        let msg = format!(
-                            "Solana EXIT confirmed on-chain ({sig}) but {} SPL balance did not increase (before={before_out}, after={after_out})",
-                            token_out.key
-                        );
-                        let patch = OrderPatch {
-                            tx_hash: Some(sig.clone()),
-                            error_code: Some("BALANCE_MISMATCH".to_string()),
-                            error_message: Some(msg.clone()),
-                            ..Default::default()
-                        };
-                        let _ = transition_order(
-                            conn,
-                            &order_id,
-                            OrderState::Unknown,
-                            &patch,
-                            req.now_ms,
-                        );
-                        return OrderExecOutcome {
-                            filled: false,
-                            order_id: Some(order_id),
-                            order_state: Some(OrderState::Unknown),
-                            tx_hash: Some(sig),
-                            fill_price: 0.0,
-                            filled_base_qty: 0.0,
-                            filled_notional_usd: 0.0,
-                            gas_usd: est_gas_usd,
-                            gate_code: Some("BALANCE_MISMATCH".to_string()),
-                            note: msg,
-                        };
+                        Ok(actual_out)
                     } else {
-                        quote.out_amount
+                        Err(format!(
+                            "Solana {} confirmed on-chain ({sig}) but {} SPL balance did not increase (before={before_out}, after={after_out})",
+                            req.side.as_str(),
+                            token_out.key
+                        ))
                     }
                 }
-                Err(_) => quote.out_amount,
+                Err(err) => Err(format!(
+                    "Solana {} confirmed on-chain ({sig}) but reading {} SPL balance failed: {err}",
+                    req.side.as_str(),
+                    token_out.key
+                )),
+            };
+            let out_units = match out_units {
+                Ok(v) => v,
+                Err(msg) => {
+                    let patch = OrderPatch {
+                        tx_hash: Some(sig.clone()),
+                        error_code: Some("BALANCE_MISMATCH".to_string()),
+                        error_message: Some(msg.clone()),
+                        ..Default::default()
+                    };
+                    let _ = transition_order(
+                        conn,
+                        &order_id,
+                        OrderState::Unknown,
+                        &patch,
+                        req.now_ms,
+                    );
+                    return OrderExecOutcome {
+                        filled: false,
+                        order_id: Some(order_id),
+                        order_state: Some(OrderState::Unknown),
+                        tx_hash: Some(sig),
+                        fill_price: 0.0,
+                        filled_base_qty: 0.0,
+                        filled_notional_usd: 0.0,
+                        gas_usd: est_gas_usd,
+                        gate_code: Some("BALANCE_MISMATCH".to_string()),
+                        note: msg,
+                    };
+                }
             };
             let conf_patch = OrderPatch {
                 amount_out: Some(out_units.to_string()),
@@ -2483,6 +2703,8 @@ mod tests {
         spl_balances: Mutex<BTreeMap<String, u64>>,
         sim_err: Mutex<Option<serde_json::Value>>,
         fail_spl_read: Mutex<bool>,
+        fail_spl_read_after_send: Mutex<bool>,
+        sends: Mutex<usize>,
         skip_credit_on_send: Mutex<bool>,
         last_quote_output_mint: Mutex<String>,
         last_quote_out_amount: Mutex<u64>,
@@ -2506,6 +2728,8 @@ mod tests {
                 spl_balances: Mutex::new(bals),
                 sim_err: Mutex::new(None),
                 fail_spl_read: Mutex::new(false),
+                fail_spl_read_after_send: Mutex::new(false),
+                sends: Mutex::new(0),
                 skip_credit_on_send: Mutex::new(false),
                 last_quote_output_mint: Mutex::new(wsol_mint.to_string()),
                 last_quote_out_amount: Mutex::new(500_000_000),
@@ -2576,7 +2800,11 @@ mod tests {
                 });
             }
             let method = body.get("method").and_then(|v| v.as_str()).unwrap_or("");
-            if method == "getTokenAccountsByOwner" && *self.fail_spl_read.lock().unwrap() {
+            if method == "getTokenAccountsByOwner"
+                && (*self.fail_spl_read.lock().unwrap()
+                    || (*self.fail_spl_read_after_send.lock().unwrap()
+                        && *self.sends.lock().unwrap() > 0))
+            {
                 return Err("mock SPL RPC read error".to_string());
             }
             let result = match method {
@@ -2598,6 +2826,7 @@ mod tests {
                     serde_json::json!({ "value": { "err": err, "unitsConsumed": 180000, "logs": [] } })
                 }
                 "sendTransaction" => {
+                    *self.sends.lock().unwrap() += 1;
                     if !*self.skip_credit_on_send.lock().unwrap() {
                         let out_mint = self.last_quote_output_mint.lock().unwrap().clone();
                         let out_amt = *self.last_quote_out_amount.lock().unwrap();
@@ -2869,7 +3098,7 @@ mod tests {
         assert!(out_ok.filled, "Solana LIVE mock BUY must reconcile: {}", out_ok.note);
         assert_eq!(out_ok.order_state, Some(OrderState::Reconciled));
 
-        // (d) Lệnh THOÁT không cần dữ liệu thanh khoản (ưu tiên thoát về USDC).
+        // (d) Lệnh THOÁT không cần dữ liệu thanh khoản (ưu tiên thoát về USDT).
         let mut exit = base_req(Network::Solana, Mode::Live, "sol-exit-no-liq");
         exit.side = ExecSide::Exit;
         exit.intent_type = IntentType::ProtectiveExit;
@@ -3147,6 +3376,50 @@ mod tests {
     }
 
     #[test]
+    fn degraded_feed_rejected_even_with_low_or_nan_max_feed_deviation_cap() {
+        let conn = db::open_in_memory().unwrap();
+        db::migrate(&conn).unwrap();
+        let mut ctx = ExecutionContext::<MockSolTransport>::default();
+
+        for (idx, cap) in [1.0, 5.0, 9.0, f64::NAN, f64::INFINITY].into_iter().enumerate() {
+            let mut req = base_req(
+                Network::Arbitrum,
+                Mode::Paper,
+                &format!("feed-degraded-{idx}"),
+            );
+            req.feed_agreed = false;
+            req.feed_deviation_bps = 0.0;
+            req.max_feed_deviation_bps = cap;
+            let out = ExecutionAdapter::execute_order(&conn, &req, &mut ctx);
+            assert!(!out.filled, "cap={cap}: degraded feed must never fill");
+            assert_eq!(
+                out.gate_code.as_deref(),
+                Some("FEED_QUOTE_DEVIATION"),
+                "cap={cap}: {:?}",
+                out
+            );
+            assert!(out.order_id.is_none(), "cap={cap}: reject before creating order");
+        }
+
+        // Deviation thật vượt trần đã sanitize (NaN ⇒ floor 10 bps) vẫn bị chặn.
+        let mut dev_req = base_req(Network::Arbitrum, Mode::Paper, "feed-real-dev-nan-cap");
+        dev_req.feed_agreed = true;
+        dev_req.feed_deviation_bps = 60.0;
+        dev_req.max_feed_deviation_bps = f64::NAN;
+        let out = ExecutionAdapter::execute_order(&conn, &dev_req, &mut ctx);
+        assert!(!out.filled);
+        assert_eq!(out.gate_code.as_deref(), Some("FEED_QUOTE_DEVIATION"));
+
+        // Baseline đồng thuận bình thường vẫn khớp.
+        let ok = ExecutionAdapter::execute_order(
+            &conn,
+            &base_req(Network::Arbitrum, Mode::Paper, "feed-ok"),
+            &mut ctx,
+        );
+        assert!(ok.filled, "{:?}", ok);
+    }
+
+    #[test]
     fn live_arbitrum_mock_success_and_revert_fsm() {
         let conn = db::open_in_memory().unwrap();
         db::migrate(&conn).unwrap();
@@ -3336,6 +3609,7 @@ mod tests {
 
         // 1) BTC-USDT LIVE BUY using shipped allowlist.arbitrum.json ("USDT0" + "WBTC")
         let reader = MockArbReader::new(wallet, usdt, weth, wbtc, router, al.quoter_v2);
+        reader.allowances.lock().unwrap().insert((usdt, router), U256::ZERO);
         let signer = MockSigner::new(wallet);
         let sender_buy = MockSender {
             reader: &reader,
@@ -3371,8 +3645,19 @@ mod tests {
         let buy_out = ExecutionAdapter::execute_order(&conn, &req_buy, &mut ctx_buy);
         assert!(buy_out.filled, "BTC-USDT LIVE BUY failed: {}", buy_out.note);
         assert!((buy_out.filled_base_qty - 0.001).abs() < 1e-8);
+        // Approve cap MUST equal exact amount_in (100 USDT0), not x2 / $50 floor.
+        {
+            let signed = signer.signed_txs.lock().unwrap();
+            let approve_tx = signed
+                .iter()
+                .find(|tx| tx.to == usdt)
+                .expect("USDT0 approve tx must be signed for BUY");
+            let approved_cap = U256::from_be_slice(&approve_tx.data[36..68]);
+            assert_eq!(approved_cap, raw_from_units(100.0, 6));
+            drop(signed);
+        }
 
-        // 2) ETH-USDT LIVE EXIT with zero initial allowance -> approve_cap must be 2 * amount_in (NOT 200 WETH)
+        // 2) ETH-USDT LIVE EXIT with zero initial allowance -> approve_cap equals exact amount_in
         let exit_qty = 0.04;
         let amount_in_weth = raw_from_units(exit_qty, 18);
         reader.balances.lock().unwrap().insert(weth, amount_in_weth);
@@ -3414,9 +3699,16 @@ mod tests {
         assert!(exit_out.filled, "ETH-USDT LIVE EXIT failed: {}", exit_out.note);
         let signed = signer.signed_txs.lock().unwrap();
         // Second-to-last signed tx was approve(router, approve_cap)
-        let approve_tx = signed.iter().find(|tx| tx.to == weth).expect("approve tx must be signed");
+        let approve_tx = signed
+            .iter()
+            .rev()
+            .find(|tx| tx.to == weth)
+            .expect("approve tx must be signed");
         let approved_cap = U256::from_be_slice(&approve_tx.data[36..68]);
-        assert_eq!(approved_cap, amount_in_weth.saturating_mul(U256::from(2u64)));
+        assert_eq!(
+            approved_cap, amount_in_weth,
+            "approve_cap phải đúng bằng amount_in, không nhân đôi"
+        );
     }
 
     #[test]
@@ -3880,5 +4172,260 @@ mod tests {
         // guard and fails later at the quote-response mint check (NOT TOKEN_NOT_ALLOWED).
         assert_ne!(out_ok.gate_code.as_deref(), Some("TOKEN_NOT_ALLOWED"), "{}", out_ok.note);
         assert_ne!(out_ok.gate_code.as_deref(), Some("UNSUPPORTED_PAIR"), "{}", out_ok.note);
+    }
+
+    #[test]
+    fn solana_confirmed_buy_zero_delta_or_post_read_error_is_unknown_without_quote_fallback() {
+        let conn = db::open_in_memory().unwrap();
+        db::migrate(&conn).unwrap();
+        let al = sol_allowlist();
+        let kp = test_solana_keypair();
+        let transport_arc = Arc::new(MockSolTransport::new(
+            "So11111111111111111111111111111111111111112",
+            "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+        ));
+        let shared_transport = SharedMockSol(Arc::clone(&transport_arc));
+        let client = SolanaChainClient::new(
+            vec![SolanaRpcEndpoint {
+                label: "mock".to_string(),
+                url: "https://mock-solana-rpc.local".to_string(),
+            }],
+            shared_transport.clone(),
+        )
+        .unwrap();
+        let mut ctx = ExecutionContext {
+            arb: None,
+            sol: Some(SolanaLiveContext {
+                client: &client,
+                transport: &shared_transport,
+                keypair: &kp,
+                allowlist: &al,
+                jupiter_base_url: "https://mock-jup.local".to_string(),
+                jito_enabled: false,
+                jito_url: None,
+                jito_tip_lamports: None,
+                cu_price_micro_lamports: Some(10_000),
+                sol_usd: 200.0,
+                receipt_poll_attempts: 1,
+                receipt_poll_interval: Duration::from_millis(0),
+            }),
+        };
+
+        // BUY SOL-USDT: quote OK, tx Confirmed nhưng WSOL ATA không tăng ⇒ KHÔNG fallback quote.out_amount.
+        *transport_arc.skip_credit_on_send.lock().unwrap() = true;
+        let out_zero = ExecutionAdapter::execute_order(
+            &conn,
+            &base_req(Network::Solana, Mode::Live, "sol-buy-zero-delta"),
+            &mut ctx,
+        );
+        assert!(!out_zero.filled, "actual_out == 0 không được coi là khớp");
+        assert_eq!(out_zero.order_state, Some(OrderState::Unknown));
+        assert_eq!(out_zero.gate_code.as_deref(), Some("BALANCE_MISMATCH"));
+        assert_eq!(out_zero.filled_base_qty, 0.0);
+        let ord = db::get_order(&conn, out_zero.order_id.as_deref().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(ord.status, "UNKNOWN");
+        assert_eq!(ord.error_code.as_deref(), Some("BALANCE_MISMATCH"));
+
+        // BUY SOL-USDT: tx Confirmed nhưng đọc SPL balance sau swap lỗi ⇒ UNKNOWN + BALANCE_MISMATCH.
+        conn.execute("DELETE FROM orders", []).unwrap();
+        *transport_arc.skip_credit_on_send.lock().unwrap() = false;
+        *transport_arc.fail_spl_read_after_send.lock().unwrap() = true;
+        *transport_arc.sends.lock().unwrap() = 0;
+        let out_err = ExecutionAdapter::execute_order(
+            &conn,
+            &base_req(Network::Solana, Mode::Live, "sol-buy-post-read-err"),
+            &mut ctx,
+        );
+        assert!(!out_err.filled);
+        assert_eq!(out_err.order_state, Some(OrderState::Unknown));
+        assert_eq!(out_err.gate_code.as_deref(), Some("BALANCE_MISMATCH"));
+        assert!(out_err.note.contains("reading WSOL"), "{}", out_err.note);
+        let ord_err = db::get_order(&conn, out_err.order_id.as_deref().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(ord_err.status, "UNKNOWN");
+        assert_eq!(ord_err.error_code.as_deref(), Some("BALANCE_MISMATCH"));
+
+        // EXIT SOL-USDT: đọc USDT balance sau swap lỗi cũng UNKNOWN + BALANCE_MISMATCH.
+        conn.execute("DELETE FROM orders", []).unwrap();
+        *transport_arc.fail_spl_read_after_send.lock().unwrap() = false;
+        *transport_arc.fail_spl_read_after_send.lock().unwrap() = true;
+        *transport_arc.sends.lock().unwrap() = 0;
+        let mut exit = base_req(Network::Solana, Mode::Live, "sol-exit-post-read-err");
+        exit.side = ExecSide::Exit;
+        exit.intent_type = IntentType::ProtectiveExit;
+        exit.base_qty = 0.5;
+        exit.notional_usd = 100.0;
+        let out_exit = ExecutionAdapter::execute_order(&conn, &exit, &mut ctx);
+        assert!(!out_exit.filled);
+        assert_eq!(out_exit.order_state, Some(OrderState::Unknown));
+        assert_eq!(out_exit.gate_code.as_deref(), Some("BALANCE_MISMATCH"));
+    }
+
+    #[test]
+    fn non_finite_and_overflow_amounts_are_rejected_before_float_to_int_casts() {
+        assert!(checked_amount_to_u64(f64::NAN, "t").is_err());
+        assert!(checked_amount_to_u64(f64::INFINITY, "t").is_err());
+        assert!(checked_amount_to_u64(u64::MAX as f64, "t").is_err());
+        assert!(checked_amount_to_u64(1e30, "t").is_err());
+        assert_eq!(checked_amount_to_u64(123.9, "t").unwrap(), 123);
+        assert!(checked_amount_to_u128(f64::NAN, "t").is_err());
+        assert!(checked_amount_to_u128(f64::INFINITY, "t").is_err());
+        assert!(checked_amount_to_u128(u128::MAX as f64, "t").is_err());
+        assert!(checked_raw_from_units(f64::NAN, 18, "t").is_err());
+        assert!(checked_raw_from_units(f64::INFINITY, 18, "t").is_err());
+        assert!(checked_raw_from_units(-1.0, 18, "t").is_err());
+        assert!(checked_raw_from_units(1e300, 18, "t").is_err());
+        assert_eq!(checked_raw_from_units(100.0, 6, "t").unwrap(), U256::from(100_000_000u128));
+
+        let conn = db::open_in_memory().unwrap();
+        db::migrate(&conn).unwrap();
+        let al = sol_allowlist();
+        let kp = test_solana_keypair();
+        let transport_arc = Arc::new(MockSolTransport::new(
+            "So11111111111111111111111111111111111111112",
+            "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+        ));
+        let shared_transport = SharedMockSol(Arc::clone(&transport_arc));
+        let client = SolanaChainClient::new(
+            vec![SolanaRpcEndpoint {
+                label: "mock".to_string(),
+                url: "https://mock-solana-rpc.local".to_string(),
+            }],
+            shared_transport.clone(),
+        )
+        .unwrap();
+        let mut ctx = ExecutionContext {
+            arb: None,
+            sol: Some(SolanaLiveContext {
+                client: &client,
+                transport: &shared_transport,
+                keypair: &kp,
+                allowlist: &al,
+                jupiter_base_url: "https://mock-jup.local".to_string(),
+                jito_enabled: false,
+                jito_url: None,
+                jito_tip_lamports: None,
+                cu_price_micro_lamports: Some(10_000),
+                sol_usd: 200.0,
+                receipt_poll_attempts: 1,
+                receipt_poll_interval: Duration::from_millis(0),
+            }),
+        };
+
+        // Solana LIVE overflow (vượt u64) bị từ chối BAD_AMOUNT, không tạo order.
+        let mut huge_sol = base_req(Network::Solana, Mode::Live, "sol-overflow");
+        huge_sol.notional_usd = 1e30;
+        let out_sol = ExecutionAdapter::execute_order(&conn, &huge_sol, &mut ctx);
+        assert!(!out_sol.filled);
+        assert_eq!(out_sol.gate_code.as_deref(), Some("BAD_AMOUNT"));
+        assert!(db::list_orders(&conn, None, 10).unwrap().is_empty());
+
+        // NaN field bị từ chối trước mọi cast.
+        let mut nan_req = base_req(Network::Solana, Mode::Live, "sol-nan");
+        nan_req.notional_usd = f64::NAN;
+        let out_nan = ExecutionAdapter::execute_order(&conn, &nan_req, &mut ctx);
+        assert!(!out_nan.filled);
+        assert_eq!(out_nan.gate_code.as_deref(), Some("BAD_AMOUNT"));
+
+        // Arbitrum LIVE overflow cũng bị từ chối BAD_AMOUNT trước khi cast u128.
+        let arb_al = arb_allowlist();
+        let wallet = address!("0x1111111111111111111111111111111111111111");
+        let usdt = arb_al.find_tradable_token_by_key("USDT0").unwrap().address;
+        let weth = arb_al.find_tradable_token_by_key("WETH").unwrap().address;
+        let wbtc = arb_al.find_tradable_token_by_key("WBTC").unwrap().address;
+        let router = arb_al.broadcast.single_target().unwrap();
+        let reader = MockArbReader::new(wallet, usdt, weth, wbtc, router, arb_al.quoter_v2);
+        let signer = MockSigner::new(wallet);
+        let sender = MockSender {
+            reader: &reader,
+            tx_hash: B256::repeat_byte(0x77),
+            succeed_on_chain: true,
+            fail_broadcast: false,
+            debit_token: usdt,
+            credit_token: weth,
+            debit_amt: raw_from_units(100.0, 6),
+            credit_amt: raw_from_units(0.04, 18),
+        };
+        let mut nonce_lane = NonceLane::new(wallet);
+        let mut ctx_arb = ExecutionContext::<MockSolTransport> {
+            arb: Some(ArbitrumLiveContext {
+                reader: &reader,
+                signer: &signer,
+                sender: &sender,
+                nonce_lane: &mut nonce_lane,
+                allowlist: &arb_al,
+                factory: crate::market::V3_FACTORY_ADDRESS,
+                fee_tiers: vec![500],
+                eth_usd: 2500.0,
+                max_fee_per_gas: 200_000_000,
+                max_priority_fee_per_gas: 10_000_000,
+                receipt_poll_attempts: 1,
+                receipt_poll_interval: Duration::from_millis(0),
+            }),
+            sol: None,
+        };
+        let mut huge_arb = base_req(Network::Arbitrum, Mode::Live, "arb-overflow");
+        huge_arb.notional_usd = 1e30;
+        huge_arb.base_qty = 1e30;
+        let out_arb = ExecutionAdapter::execute_order(&conn, &huge_arb, &mut ctx_arb);
+        assert!(!out_arb.filled);
+        assert_eq!(out_arb.gate_code.as_deref(), Some("BAD_AMOUNT"));
+        assert!(db::list_orders(&conn, None, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn arbitrum_live_only_supports_allowlisted_eth_btc_pairs_and_keeps_token_not_allowed() {
+        // Chỉ USDC (tradable) không có USDT0/USDT ⇒ TOKEN_NOT_ALLOWED, không fallback USDC.
+        let raw_usdc_only = r#"{
+            "chainId": 42161,
+            "routersV3": { "swapRouter02": "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45" },
+            "quoterV2": "0x61fFE014bA17989E743c5F6cB21bF9697530B21e",
+            "tokens": {
+                "USDC": { "address": "0xaf88d065e77c8cC2239327C5EDb3A432268e5831", "decimals": 6, "tradable": true, "pricing": "usd" },
+                "WETH": { "address": "0x82aF49447D8a07e3bd95BD0d56f35241523fBab1", "decimals": 18, "tradable": true, "pricing": "eth" },
+                "WBTC": { "address": "0x2f2a2543B76A4166549F7aaB2e75Bef0aefC5B0f", "decimals": 8, "tradable": true, "pricing": "btc" }
+            }
+        }"#;
+        let al_usdc = parse_arbitrum_allowlist_json(raw_usdc_only).unwrap();
+        let err = find_arbitrum_pair_tokens(&al_usdc, "ETH-USDT").unwrap_err();
+        assert!(err.starts_with("TOKEN_NOT_ALLOWED"), "{err}");
+
+        // Thiếu WBTC tradable ⇒ TOKEN_NOT_ALLOWED cho BTC-USDT.
+        let raw_no_wbtc = r#"{
+            "chainId": 42161,
+            "routersV3": { "swapRouter02": "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45" },
+            "quoterV2": "0x61fFE014bA17989E743c5F6cB21bF9697530B21e",
+            "tokens": {
+                "USDT0": { "address": "0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9", "decimals": 6, "tradable": true, "pricing": "usd" },
+                "WETH": { "address": "0x82aF49447D8a07e3bd95BD0d56f35241523fBab1", "decimals": 18, "tradable": true, "pricing": "eth" }
+            }
+        }"#;
+        let al_no_wbtc = parse_arbitrum_allowlist_json(raw_no_wbtc).unwrap();
+        assert!(find_arbitrum_pair_tokens(&al_no_wbtc, "ETH-USDT").is_ok());
+        let err = find_arbitrum_pair_tokens(&al_no_wbtc, "BTC-USDT").unwrap_err();
+        assert!(err.starts_with("TOKEN_NOT_ALLOWED"), "{err}");
+        for unsupported in ["SOL-USDT", "ARB-USDT", "LINK-USDT"] {
+            let err = find_arbitrum_pair_tokens(&al_no_wbtc, unsupported).unwrap_err();
+            assert!(err.starts_with("UNSUPPORTED_PAIR"), "{unsupported}: {err}");
+        }
+    }
+
+    #[test]
+    fn deployable_usd_gate_uses_exact_request_value_without_notional_floor() {
+        let conn = db::open_in_memory().unwrap();
+        db::migrate(&conn).unwrap();
+        let mut ctx = ExecutionContext::<MockSolTransport>::default();
+        let mut req = base_req(Network::Arbitrum, Mode::Paper, "paper-cap-floor");
+        req.notional_usd = 100.0;
+        req.deployable_usd = 5.0;
+        req.min_order_usd = 10.0;
+        req.min_viable_usd = 10.0;
+        let out = ExecutionAdapter::execute_order(&conn, &req, &mut ctx);
+        assert!(!out.filled, "deployable_usd 5 < min_viable 10 phải bị chặn");
+        assert_eq!(out.gate_code.as_deref(), Some("CAPITAL_TOO_LOW"));
+        assert!(db::list_orders(&conn, None, 10).unwrap().is_empty());
     }
 }

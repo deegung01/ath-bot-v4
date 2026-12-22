@@ -27,6 +27,8 @@ rusqlite.workspace = true
 # `rustls` (KHÔNG `rustls-tls`: reqwest 0.13 đổi tên feature) để không kéo OpenSSL; `json` để đọc body.
 # reqwest + rustls + aws-lc-rs đã có sẵn trong cây phụ thuộc (alloy dùng `reqwest-rustls-tls`).
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls"] }
+# CSPRNG OS entropy cho one-time code/session token (`auth.rs`).
+rand = "0.8"
 tracing.workspace = true
 tracing-subscriber.workspace = true
 

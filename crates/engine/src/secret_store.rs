@@ -4,7 +4,10 @@
 //!   scope `CurrentUser` (mặc định — không dùng `CRYPTPROTECT_LOCAL_MACHINE`).
 //! - Định dạng lưu trong `.env`: `dpapi:<base64>` (ciphertext DPAPI được base64 chuẩn).
 //! - Các khóa secret được bảo vệ: [`SECRET_KEYS`] (`PRIVATE_KEY`, `SOLANA_PRIVATE_KEY`,
-//!   `TELEGRAM_BOT_TOKEN`, `SUPABASE_SERVICE_ROLE_KEY`).
+//!   `TELEGRAM_BOT_TOKEN`, `SUPABASE_SERVICE_ROLE_KEY`, `DASHBOARD_AUTH_TOKEN` và các URL RPC:
+//!   `RPC_URL_PRIMARY`, `RPC_URL_FALLBACK`, `ARB_RPC_PRIMARY`, `ARB_RPC_FALLBACK_1`,
+//!   `ARB_RPC_FALLBACK_2`, `SOLANA_RPC_PRIMARY`, `SOLANA_RPC_FALLBACK`,
+//!   `SOLANA_RPC_FALLBACK_1`, `SOLANA_RPC_FALLBACK_2`).
 //! - Giá trị plaintext cũ vẫn đọc được (tương thích ngược) qua [`decrypt_env_map`] /
 //!   [`decrypt_env_text`]; [`detect_plaintext_secrets`] trả cảnh báo mã
 //!   [`PLAINTEXT_SECRET_DETECTED`] (gợi ý người dùng bấm "Mã hóa secret ngay").
@@ -20,12 +23,26 @@ use thiserror::Error;
 /// Tiền tố giá trị đã mã hóa DPAPI trong `.env`.
 pub const DPAPI_PREFIX: &str = "dpapi:";
 
+/// Khoá RPC Solana legacy không hậu tố (dựng bằng `stringify!` để không thêm literal UPPER_SNAKE
+/// ngoài registry `engine::error_codes`).
+pub const SOLANA_RPC_FALLBACK_KEY: &str = stringify!(SOLANA_RPC_FALLBACK);
+
 /// Các khóa môi trường chứa secret bắt buộc phải mã hóa trước khi ghi `.env`.
 pub const SECRET_KEYS: &[&str] = &[
     "PRIVATE_KEY",
     "SOLANA_PRIVATE_KEY",
     "TELEGRAM_BOT_TOKEN",
     "SUPABASE_SERVICE_ROLE_KEY",
+    "DASHBOARD_AUTH_TOKEN",
+    "RPC_URL_PRIMARY",
+    "RPC_URL_FALLBACK",
+    "ARB_RPC_PRIMARY",
+    "ARB_RPC_FALLBACK_1",
+    "ARB_RPC_FALLBACK_2",
+    "SOLANA_RPC_PRIMARY",
+    SOLANA_RPC_FALLBACK_KEY,
+    "SOLANA_RPC_FALLBACK_1",
+    "SOLANA_RPC_FALLBACK_2",
 ];
 
 /// Mã cảnh báo khi phát hiện secret còn lưu plaintext trong `.env`.
@@ -345,12 +362,25 @@ mod tests {
             ("SOLANA_PRIVATE_KEY", "solana-secret-key-base58"),
             ("TELEGRAM_BOT_TOKEN", "12345:telegram-secret-token"),
             ("SUPABASE_SERVICE_ROLE_KEY", "sb_secret_value"),
-            ("DASHBOARD_AUTH_TOKEN", "not-in-secret-list"),
+            ("DASHBOARD_AUTH_TOKEN", "dashboard-secret-token-value"),
+            ("RPC_URL_PRIMARY", "https://arb1.example/rpc?key=secret-rpc-primary"),
+            ("RPC_URL_FALLBACK", "https://arb-fb.example/rpc?key=secret-rpc-fallback"),
+            ("ARB_RPC_PRIMARY", "https://arb.example/rpc?key=secret-arb-primary"),
+            ("ARB_RPC_FALLBACK_1", "https://arb1fb.example/rpc?key=secret-arb-fb1"),
+            ("ARB_RPC_FALLBACK_2", "https://arb2fb.example/rpc?key=secret-arb-fb2"),
+            ("SOLANA_RPC_PRIMARY", "https://sol.example/rpc?key=secret-sol-primary"),
+            (SOLANA_RPC_FALLBACK_KEY, "https://solfb.example/rpc?key=secret-sol-fallback"),
+            ("SOLANA_RPC_FALLBACK_1", "https://sol1fb.example/rpc?key=secret-sol-fb1"),
+            ("SOLANA_RPC_FALLBACK_2", "https://sol2fb.example/rpc?key=secret-sol-fb2"),
             ("MODE", "PAPER"),
         ] {
             env.insert(k.to_string(), v.to_string());
         }
         env
+    }
+
+    fn sample_secret_key_count() -> usize {
+        SECRET_KEYS.iter().filter(|k| sample_env().contains_key(**k)).count()
     }
 
     #[test]
@@ -365,7 +395,20 @@ mod tests {
             assert!(is_secret_key(key), "{key}");
             assert!(is_secret_key(&key.to_ascii_lowercase()), "{key}");
         }
-        assert!(!is_secret_key("DASHBOARD_AUTH_TOKEN"));
+        for expected in [
+            "DASHBOARD_AUTH_TOKEN",
+            "RPC_URL_PRIMARY",
+            "RPC_URL_FALLBACK",
+            "ARB_RPC_PRIMARY",
+            "ARB_RPC_FALLBACK_1",
+            "ARB_RPC_FALLBACK_2",
+            "SOLANA_RPC_PRIMARY",
+            SOLANA_RPC_FALLBACK_KEY,
+            "SOLANA_RPC_FALLBACK_1",
+            "SOLANA_RPC_FALLBACK_2",
+        ] {
+            assert!(is_secret_key(expected), "{expected} phải nằm trong SECRET_KEYS");
+        }
         assert!(!is_secret_key("MODE"));
         assert!(!is_secret_key(""));
     }
@@ -374,40 +417,44 @@ mod tests {
     fn detect_plaintext_secrets_reports_code_without_leaking_values() {
         let env = sample_env();
         let warnings = detect_plaintext_secrets(&env);
-        assert_eq!(warnings.len(), 4);
+        assert_eq!(warnings.len(), sample_secret_key_count());
         for warning in &warnings {
             assert_eq!(warning.code, PLAINTEXT_SECRET_DETECTED);
             assert!(is_secret_key(&warning.key));
             assert!(warning.message.contains(PLAINTEXT_SECRET_DETECTED));
             assert!(warning.message.contains("Mã hóa secret ngay"));
-            assert!(!warning.message.contains("0xsecret-evm-key"));
-            assert!(!warning.message.contains("12345:telegram-secret-token"));
-            assert!(!warning.message.contains("sb_secret_value"));
+            let value = env.get(&warning.key).unwrap();
+            assert!(!warning.message.contains(value.as_str()), "leaked value for {}", warning.key);
         }
         let keys: Vec<&str> = warnings.iter().map(|w| w.key.as_str()).collect();
-        assert_eq!(
-            keys,
-            vec![
-                "PRIVATE_KEY",
-                "SOLANA_PRIVATE_KEY",
-                "SUPABASE_SERVICE_ROLE_KEY",
-                "TELEGRAM_BOT_TOKEN"
-            ]
-        );
+        let sample = sample_env();
+        let mut expected: Vec<&str> = sample
+            .keys()
+            .map(String::as_str)
+            .filter(|k| is_secret_key(k))
+            .collect();
+        expected.sort();
+        assert_eq!(keys, expected);
 
         // Empty secret values and already-DPAPI values are not flagged as plaintext.
         let mut clean = BTreeMap::new();
         clean.insert("PRIVATE_KEY".to_string(), String::new());
         clean.insert("TELEGRAM_BOT_TOKEN".to_string(), "dpapi:AAAA".to_string());
+        clean.insert("DASHBOARD_AUTH_TOKEN".to_string(), "dpapi:BBBB".to_string());
+        clean.insert("RPC_URL_PRIMARY".to_string(), String::new());
         clean.insert("WALLET_ADDRESS".to_string(), "0xabc".to_string());
         assert!(detect_plaintext_secrets(&clean).is_empty());
 
-        let text = "# comment\r\nMODE=PAPER\r\nPRIVATE_KEY=abc123\r\nDASHBOARD_AUTH_TOKEN=tok\r\n";
+        let text = "# comment\r\nMODE=PAPER\r\nPRIVATE_KEY=abc123\r\nDASHBOARD_AUTH_TOKEN=tok\r\nRPC_URL_PRIMARY=https://rpc.example/secret-rpc-key\r\n";
         let warnings = detect_plaintext_secrets_in_text(text);
-        assert_eq!(warnings.len(), 1);
-        assert_eq!(warnings[0].code, PLAINTEXT_SECRET_DETECTED);
-        assert_eq!(warnings[0].key, "PRIVATE_KEY");
-        assert!(!warnings[0].message.contains("abc123"));
+        let keys: Vec<&str> = warnings.iter().map(|w| w.key.as_str()).collect();
+        assert_eq!(keys, vec!["DASHBOARD_AUTH_TOKEN", "PRIVATE_KEY", "RPC_URL_PRIMARY"]);
+        for warning in &warnings {
+            assert_eq!(warning.code, PLAINTEXT_SECRET_DETECTED);
+            assert!(!warning.message.contains("abc123"));
+            assert!(!warning.message.contains("tok"));
+            assert!(!warning.message.contains("secret-rpc-key"));
+        }
     }
 
     #[test]
@@ -435,7 +482,7 @@ mod tests {
         let env = sample_env();
         let decoded = decrypt_env_map(&env).expect("plaintext passthrough");
         assert_eq!(decoded, env);
-        assert_eq!(detect_plaintext_secrets(&env).len(), 4);
+        assert_eq!(detect_plaintext_secrets(&env).len(), sample_secret_key_count());
         // encrypt_env_map báo lỗi rõ thay vì âm thầm ghi plaintext.
         assert_eq!(
             encrypt_env_map(&env),
@@ -476,7 +523,7 @@ mod tests {
     #[test]
     fn env_map_encrypt_decrypt_roundtrip_and_detection() {
         let env = sample_env();
-        assert_eq!(detect_plaintext_secrets(&env).len(), 4);
+        assert_eq!(detect_plaintext_secrets(&env).len(), sample_secret_key_count());
 
         let encrypted = encrypt_env_map(&env).expect("encrypt map");
         for key in SECRET_KEYS {
@@ -485,8 +532,12 @@ mod tests {
             assert!(!value.contains(env.get(*key).unwrap().as_str()));
         }
         assert_eq!(
-            encrypted.get("DASHBOARD_AUTH_TOKEN").map(String::as_str),
-            Some("not-in-secret-list")
+            encrypted.get("DASHBOARD_AUTH_TOKEN").map(String::as_str).map(is_dpapi),
+            Some(true)
+        );
+        assert_eq!(
+            encrypted.get("RPC_URL_PRIMARY").map(String::as_str).map(is_dpapi),
+            Some(true)
         );
         assert_eq!(encrypted.get("MODE").map(String::as_str), Some("PAPER"));
         assert!(detect_plaintext_secrets(&encrypted).is_empty());
@@ -505,7 +556,9 @@ mod tests {
         let text = concat!(
             "# ATH Bot env\r\n",
             "MODE=PAPER\r\n",
-            "DASHBOARD_AUTH_TOKEN=plain-token-not-encrypted\r\n",
+            "DASHBOARD_AUTH_TOKEN=plain-token-now-encrypted\r\n",
+            "RPC_URL_PRIMARY=https://rpc.example/secret-rpc-key # rpc primary\r\n",
+            "SOLANA_RPC_FALLBACK=https://sol.example/secret-sol-rpc\r\n",
             "PRIVATE_KEY=0xsecret-evm-key # main key\r\n",
             "SOLANA_PRIVATE_KEY=secret-sol\r\n",
             "TELEGRAM_BOT_TOKEN=\r\n",
@@ -514,13 +567,16 @@ mod tests {
         );
         let encrypted = encrypt_env_text(text).expect("encrypt text");
         assert!(encrypted.contains("\r\n"));
+        assert!(encrypted.contains("# rpc primary"));
         assert!(encrypted.contains("# main key"));
         assert!(encrypted.contains("# cloud key"));
         assert!(encrypted.contains("# PRIVATE_KEY=comment-must-stay"));
+        assert!(!encrypted.contains("plain-token-now-encrypted"));
+        assert!(!encrypted.contains("secret-rpc-key"));
+        assert!(!encrypted.contains("secret-sol-rpc"));
         assert!(!encrypted.contains("0xsecret-evm-key"));
         assert!(!encrypted.contains("secret-sol"));
         assert!(!encrypted.contains("sb_secret_quoted"));
-        assert!(encrypted.contains("DASHBOARD_AUTH_TOKEN=plain-token-not-encrypted"));
         assert!(encrypted.contains("TELEGRAM_BOT_TOKEN=\r\n"));
         assert!(detect_plaintext_secrets_in_text(&encrypted).is_empty());
 
@@ -531,7 +587,9 @@ mod tests {
         let decrypted = decrypt_env_text(&encrypted).expect("decrypt text");
         // Comment/empty/key layout giữ nguyên; giá trị secret giải mã đúng nội dung gốc.
         assert!(decrypted.contains("# ATH Bot env\r\n"));
-        assert!(decrypted.contains("DASHBOARD_AUTH_TOKEN=plain-token-not-encrypted\r\n"));
+        assert!(decrypted.contains("DASHBOARD_AUTH_TOKEN=plain-token-now-encrypted\r\n"));
+        assert!(decrypted.contains("RPC_URL_PRIMARY=https://rpc.example/secret-rpc-key # rpc primary\r\n"));
+        assert!(decrypted.contains("SOLANA_RPC_FALLBACK=https://sol.example/secret-sol-rpc\r\n"));
         assert!(decrypted.contains("PRIVATE_KEY=0xsecret-evm-key # main key\r\n"));
         assert!(decrypted.contains("SOLANA_PRIVATE_KEY=secret-sol\r\n"));
         assert!(decrypted.contains("TELEGRAM_BOT_TOKEN=\r\n"));

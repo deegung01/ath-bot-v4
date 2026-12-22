@@ -229,7 +229,7 @@ export function InternalChart({
         return;
       }
       const t = typeof param.time === 'number' ? new Date(param.time * 1000).toISOString().slice(0, 16).replace('T', ' ') : '—';
-      setHover(`${t} UTC · O $${fmtChartPrice(bar.open)} · H $${fmtChartPrice(bar.high)} · L $${fmtChartPrice(bar.low)} · C $${fmtChartPrice(bar.close)}`);
+      setHover(`${t} UTC · Mở $${fmtChartPrice(bar.open)} · Cao $${fmtChartPrice(bar.high)} · Thấp $${fmtChartPrice(bar.low)} · Đóng $${fmtChartPrice(bar.close)}`);
     });
     chartRef.current = chart;
     priceRef.current = price;
@@ -398,12 +398,12 @@ export function InternalChart({
         ) : null}
       </div>
       <div ref={hostRef} className="lwc" role="img" aria-label={`Biểu đồ nến nội bộ ${pairLabel}: nến ĐÃ ĐÓNG, nguồn OKX + Kraken`} />
-      <p className="small font-mono tabular-nums" role="status" aria-live="polite">
+      <p className="small font-mono tabular-nums chart-ohlc-line" role="status" aria-live="polite">
         {hover ??
           (bars.length > 0
             ? (() => {
                 const last = bars[bars.length - 1]!;
-                return `O $${fmtChartPrice(last.open)} · H $${fmtChartPrice(last.high)} · L $${fmtChartPrice(last.low)} · C $${fmtChartPrice(last.close)} · ${bars.length} nến`;
+                return `Mở $${fmtChartPrice(last.open)} · Cao $${fmtChartPrice(last.high)} · Thấp $${fmtChartPrice(last.low)} · Đóng $${fmtChartPrice(last.close)} · ${bars.length} nến`;
               })()
             : 'Đang tải dữ liệu nến…')}
       </p>

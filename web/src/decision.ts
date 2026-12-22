@@ -15,6 +15,7 @@
 
 import { num, str, usd, value, type Value } from './format';
 import { poolStatusLabel } from './labels';
+import { modeLabel } from './mode';
 import type { DashboardStatus, MarketPayload } from './types';
 
 /** Ý định hiển thị trên thẻ quyết định (đúng 3 trạng thái chủ dự án yêu cầu). */
@@ -62,7 +63,7 @@ function sideToIntent(side: string | null | undefined): Intent | null {
 
 function modeGate(s: DashboardStatus): Gate {
   const m = s.mode.toUpperCase();
-  const label = m === 'LIVE' ? 'Tiền thật' : m === 'PAPER' ? 'Thử nghiệm' : m === 'DRY' || m === 'DRY_RUN' ? 'Chạy thử' : m;
+  const label = modeLabel(m) ?? m;
   return {
     id: 'mode',
     label: 'Chế độ',

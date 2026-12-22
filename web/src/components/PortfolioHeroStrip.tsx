@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from 'react';
 import { describeFailure, resetPaperAccount, toFailure } from '../api';
 import { friendlyReason, regimeShort } from '../labels';
+import { isLiveMode, modeLabel as formatModeLabel } from '../mode';
 import type { Poll } from '../poll';
 import type {
   ConfigSummaryPayload,
@@ -68,7 +69,7 @@ export function PortfolioHeroStrip({
   const pf = v4Portfolio?.data ?? null;
   const rawV4 = v4Signal?.data ?? null;
   const v4 = rawV4 && rawV4.pair === activePair ? rawV4 : null;
-  const mode = (pf?.mode ?? st?.mode ?? 'PAPER').toUpperCase();
+  const mode = (pf?.mode ?? st?.mode ?? '').toUpperCase();
   const equityUsd = pf?.equityUsd ?? st?.equityUsd ?? st?.ledger?.finalEquityUsd ?? null;
   const initialEquity = st?.ledger?.initialEquityUsd ?? 1000;
   const peakEquityUsd = pf?.peakEquityUsd ?? v4?.sizing.peakEquityUsd ?? null;
@@ -107,7 +108,7 @@ export function PortfolioHeroStrip({
   const activeRegime = v4?.regime ?? pfPair?.regime ?? '—';
   const isCashShield = activeRegime === 'BEAR_SHIELD' || activeRegime === 'VOL_EXPANSION';
   const strategyVer = v4?.strategyVersion ?? configSummary?.strategyVersion ?? st?.strategyVersion ?? 'V4';
-  const targetVolPct = v4?.sizing.targetVolPct ?? configSummary?.targetVolPct ?? 18.0;
+  const targetVolPct = v4?.sizing.targetVolPct ?? configSummary?.targetVolPct ?? 28.0;
   const kellyFraction = v4?.sizing.kellyFraction ?? configSummary?.kellyFraction ?? 0.35;
   const maxGasUsd = configSummary?.maxGasUsd ?? v4?.maxGasUsd ?? 0.025;
   const rpcUp = readiness?.rpcOnline ?? st?.host.rpc.primaryUp ?? null;
@@ -129,13 +130,20 @@ export function PortfolioHeroStrip({
       setResetMsg(`Đã đặt lại vốn Paper (${activePair}) về $1,000.00`);
       onReset();
     } catch (e) {
-      setResetMsg(`Lỗi đặt lại vốn: ${describeFailure(toFailure(e))}`);
+      const failure = toFailure(e);
+      setResetMsg(
+        `Lỗi đặt lại vốn: ${
+          failure.status === 401
+            ? 'Mã kết nối không đúng hoặc đã hết hạn — hãy kết nối lại.'
+            : describeFailure(failure)
+        }`
+      );
     } finally {
       setResetting(false);
     }
   };
 
-  const modeLabel = mode === 'LIVE' ? 'Tiền thật' : mode === 'DRY_RUN' ? 'Chạy thử' : 'Thử nghiệm';
+  const modeTitle = formatModeLabel(mode) ?? '—';
   const readyLabel = readiness?.liveReady ? 'Sẵn sàng' : rpcUp === true ? 'Kết nối tốt' : rpcUp === false ? 'Mất kết nối' : 'Đang kiểm tra';
   const regimeLabel = activeRegime && activeRegime !== '—' ? regimeShort(activeRegime) : 'Đang theo dõi';
   const positionSub = isCashShield
@@ -152,7 +160,7 @@ export function PortfolioHeroStrip({
         <div className="hero-cell">
           <div className="hero-head">
             <span className="lbl m-0">Tài sản</span>
-            <Pill tone={mode === 'LIVE' ? 'warn' : 'default'}>{modeLabel}</Pill>
+            <Pill tone={isLiveMode(mode) ? 'warn' : 'default'}>{modeTitle}</Pill>
           </div>
           <div className="hero-main-row">
             <span className="hero-money tabular-nums">{fmtUsd(equityUsd)}</span>
@@ -239,7 +247,7 @@ export function PortfolioHeroStrip({
             {activePair} · {strategyVer}
           </div>
           <span className="hero-sub tabular-nums">
-            Rủi ro mục tiêu {targetVolPct.toFixed(0)}% · Kelly {kellyFraction.toFixed(2)} · Phí mạng tối đa ${maxGasUsd.toFixed(3)}
+            Dao động mục tiêu {targetVolPct.toFixed(0)}%/năm · Kelly {kellyFraction.toFixed(2)} · Phí mạng tối đa ${maxGasUsd.toFixed(3)}
           </span>
         </div>
       </div>

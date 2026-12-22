@@ -1,5 +1,8 @@
 //! envfile.rs — Safe, atomic parser and updater for `.env`.
 //! Preserves comments, order, line endings, and creates timestamped backups (.env.bak.<timestamp>).
+//! Secret keys (see `engine::secret_store::SECRET_KEYS`) are decrypted in memory on load so callers
+//! such as the launcher's WebView auth token and settings DTO receive usable values; `get_raw`
+//! returns the value exactly as stored (e.g. `dpapi:<base64>`) and rendering/saving keeps raw lines.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -10,7 +13,10 @@ use std::time::SystemTime;
 pub struct Line {
     pub raw: String,
     pub key: String,
+    /// Giá trị đã giải mã (nếu là secret `dpapi:` hợp lệ) để `get()` trả về dùng được trong RAM.
     pub value: String,
+    /// Giá trị nguyên trạng như đang lưu trong `.env` (dùng để kiểm tra/mã hóa lại, không lộ ciphertext).
+    pub raw_value: String,
 }
 
 #[derive(Clone, Debug)]
@@ -37,10 +43,12 @@ impl EnvFile {
         if !body.is_empty() {
             for raw in body.split('\n') {
                 let (key, val) = split_line(raw);
+                let value = decrypt_secret_value(&key, &val);
                 lines.push(Line {
                     raw: raw.to_string(),
                     key,
-                    value: val,
+                    value,
+                    raw_value: val,
                 });
             }
         }
@@ -78,14 +86,26 @@ impl EnvFile {
         None
     }
 
+    /// Giá trị nguyên trạng trong file (không giải mã `dpapi:`), dùng để kiểm tra/mã hóa khi ghi.
+    pub fn get_raw(&self, key: &str) -> Option<&str> {
+        for ln in &self.lines {
+            if ln.key == key {
+                return Some(&ln.raw_value);
+            }
+        }
+        None
+    }
+
     pub fn set(&mut self, key: &str, value: &str) {
         let key_trim = key.trim();
         let val_trim = value.trim();
+        let decoded = decrypt_secret_value(key_trim, val_trim);
 
         // Check if key already exists
         for ln in &mut self.lines {
             if ln.key == key_trim {
-                ln.value = val_trim.to_string();
+                ln.raw_value = val_trim.to_string();
+                ln.value = decoded;
                 let (_prefix, comment) = split_value_and_comment(&ln.raw);
                 if let Some(comm) = comment {
                     ln.raw = format!("{}={}{}", key_trim, val_trim, comm);
@@ -103,13 +123,15 @@ impl EnvFile {
                 raw: "# --- thêm bởi vỏ ATH Bot ---".to_string(),
                 key: String::new(),
                 value: String::new(),
+                raw_value: String::new(),
             });
         }
 
         self.lines.push(Line {
             raw: format!("{}={}", key_trim, val_trim),
             key: key_trim.to_string(),
-            value: val_trim.to_string(),
+            value: decoded,
+            raw_value: val_trim.to_string(),
         });
     }
 
@@ -192,6 +214,31 @@ impl EnvFile {
         }
 
         Ok(backup_path_opt)
+    }
+}
+
+/// Giải mã `dpapi:<base64>` của secret key trong RAM để `get()` trả giá trị dùng được.
+/// Plaintext/giá trị hỏng giữ nguyên (caller fail-closed, không bao giờ trả ciphertext giả).
+fn decrypt_secret_value(key: &str, raw: &str) -> String {
+    if !engine::secret_store::is_secret_key(key) {
+        return raw.to_string();
+    }
+    let trimmed = raw.trim();
+    let unquoted = if trimmed.len() >= 2 {
+        let bytes = trimmed.as_bytes();
+        let (first, last) = (bytes[0], bytes[bytes.len() - 1]);
+        if (first == b'"' && last == b'"') || (first == b'\'' && last == b'\'') {
+            trimmed[1..trimmed.len() - 1].trim()
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+    if engine::secret_store::is_dpapi(unquoted) {
+        engine::secret_store::unprotect_secret(unquoted).unwrap_or_else(|_| raw.to_string())
+    } else {
+        raw.to_string()
     }
 }
 
@@ -313,9 +360,13 @@ mod tests {
         let _ = fs::create_dir_all(&temp_dir);
         let env_file = temp_dir.join(".env");
         let plain = "0xplain-backup-secret-key";
+        let token = "plain-dashboard-token-1234567890";
+        let rpc = "https://arb1.example/SECRET_RPC_BACKUP_KEY";
         fs::write(
             &env_file,
-            format!("MODE=PAPER\r\nPRIVATE_KEY={plain}\r\nTELEGRAM_BOT_TOKEN=123:tg-secret\r\n"),
+            format!(
+                "MODE=PAPER\r\nDASHBOARD_AUTH_TOKEN={token}\r\nRPC_URL_PRIMARY={rpc}\r\nPRIVATE_KEY={plain}\r\nTELEGRAM_BOT_TOKEN=123:tg-secret\r\n"
+            ),
         )
         .unwrap();
 
@@ -324,13 +375,50 @@ mod tests {
         ef.set("PRIVATE_KEY", &protected);
         let backup = ef.save_atomic(true).unwrap().expect("phải có backup");
         let backup_text = fs::read_to_string(&backup).unwrap();
-        assert!(!backup_text.contains(plain), "backup không được chứa plaintext secret");
-        assert!(!backup_text.contains("123:tg-secret"));
+        for secret in [plain, token, rpc, "123:tg-secret"] {
+            assert!(!backup_text.contains(secret), "backup không được chứa plaintext: {secret}");
+        }
         assert!(backup_text.contains(engine::secret_store::DPAPI_PREFIX));
         assert!(
             engine::secret_store::detect_plaintext_secrets_in_text(&backup_text).is_empty(),
             "backup phải sạch plaintext"
         );
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_envfile_get_decrypts_secret_in_ram_while_get_raw_and_render_keep_dpapi() {
+        let temp_dir = std::env::temp_dir().join(format!("ath_test_get_{}", std::process::id()));
+        let _ = fs::create_dir_all(&temp_dir);
+        let env_file = temp_dir.join(".env");
+        let plain_token = "tok-plaintext-in-ram";
+        let protected = engine::secret_store::protect_secret(plain_token).unwrap();
+        let protected_rpc = engine::secret_store::protect_secret("https://rpc.example/KEY").unwrap();
+        fs::write(
+            &env_file,
+            format!(
+                "MODE=PAPER\r\nDASHBOARD_AUTH_TOKEN={protected}\r\nRPC_URL_PRIMARY={protected_rpc}\r\nPRIVATE_KEY=plain-key-value\r\n"
+            ),
+        )
+        .unwrap();
+
+        let ef = EnvFile::load(&env_file).unwrap();
+        assert_eq!(ef.get("DASHBOARD_AUTH_TOKEN"), Some(plain_token));
+        assert_eq!(ef.get("RPC_URL_PRIMARY"), Some("https://rpc.example/KEY"));
+        assert_eq!(ef.get("PRIVATE_KEY"), Some("plain-key-value"));
+        assert_eq!(ef.get_raw("DASHBOARD_AUTH_TOKEN"), Some(protected.as_str()));
+        assert_eq!(ef.get_raw("RPC_URL_PRIMARY"), Some(protected_rpc.as_str()));
+        let rendered = ef.render();
+        assert!(rendered.contains(&format!("DASHBOARD_AUTH_TOKEN={protected}")));
+        assert!(rendered.contains(&format!("RPC_URL_PRIMARY={protected_rpc}")));
+        assert!(!rendered.contains(plain_token));
+
+        // Giá trị dpapi hỏng: get() giữ nguyên raw (không trả rác/ciphertext đã cắt), caller fail-closed.
+        let broken = "dpapi:%%%bad%%%";
+        fs::write(&env_file, format!("PRIVATE_KEY={broken}\r\n")).unwrap();
+        let ef_bad = EnvFile::load(&env_file).unwrap();
+        assert_eq!(ef_bad.get("PRIVATE_KEY"), Some(broken));
         let _ = fs::remove_dir_all(&temp_dir);
     }
 }

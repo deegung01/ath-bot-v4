@@ -693,6 +693,7 @@ mod tests {
             security: Arc::new(std::sync::RwLock::new(crate::security::SecurityStatus::default())),
             auth: Arc::new(std::sync::Mutex::new(crate::auth::AuthState::default())),
             mutation_rate: Arc::new(std::sync::Mutex::new(crate::app::MutationRateLimiter::default())),
+            auth_exchange_rate: Arc::new(std::sync::Mutex::new(crate::app::MutationRateLimiter::default())),
         };
 
         let help = handle_command("/help", &state).await;
@@ -773,6 +774,7 @@ mod tests {
             security: Arc::new(std::sync::RwLock::new(crate::security::SecurityStatus::default())),
             auth: Arc::new(std::sync::Mutex::new(crate::auth::AuthState::default())),
             mutation_rate: Arc::new(std::sync::Mutex::new(crate::app::MutationRateLimiter::default())),
+            auth_exchange_rate: Arc::new(std::sync::Mutex::new(crate::app::MutationRateLimiter::default())),
         };
 
         let v3 = handle_command("/v3", &state).await;
@@ -923,6 +925,7 @@ mod tests {
             security: Arc::new(std::sync::RwLock::new(crate::security::SecurityStatus::default())),
             auth: Arc::new(std::sync::Mutex::new(crate::auth::AuthState::default())),
             mutation_rate: Arc::new(std::sync::Mutex::new(crate::app::MutationRateLimiter::default())),
+            auth_exchange_rate: Arc::new(std::sync::Mutex::new(crate::app::MutationRateLimiter::default())),
         };
         let tg_status = init_telegram_bot(&state);
         state.telegram_status = tg_status;

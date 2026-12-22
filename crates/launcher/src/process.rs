@@ -11,7 +11,7 @@ use std::io::{BufRead, BufReader, ErrorKind};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -83,7 +83,13 @@ impl ProcessManager {
         push_log(&self.logs, &self.log_seq, msg.to_string());
     }
 
-    pub fn start(&mut self, exe_path: &PathBuf, work_dir: &PathBuf, port: u16) -> Result<(), String> {
+    pub fn start(
+        &mut self,
+        exe_path: &PathBuf,
+        work_dir: &PathBuf,
+        env_path: &Path,
+        port: u16,
+    ) -> Result<(), String> {
         // Anti-double-launch: check if already running internally
         {
             let lock = self.status.lock().unwrap();
@@ -120,11 +126,8 @@ impl ProcessManager {
         self.job_handle = job;
 
         // Spawn child process with CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
-        let mut cmd = Command::new(exe_path);
-        cmd.current_dir(work_dir);
-        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
-        cmd.stdout(Stdio::piped());
-        cmd.stderr(Stdio::piped());
+        // Backend phải đọc đúng file .env mà launcher đang dùng (kể cả khi cwd khác bố cục dev).
+        let mut cmd = backend_command(exe_path, work_dir, env_path);
 
         let mut child = cmd.spawn().map_err(|e| {
             unsafe { CloseHandle(job) };
@@ -306,6 +309,38 @@ unsafe fn create_kill_on_close_job() -> Result<HANDLE, String> {
 fn is_port_in_use(port: u16) -> bool {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok()
+}
+
+/// Chuyển đường dẫn `.env` thành đường dẫn tuyệt đối (rel ⇒ ghép cwd hiện tại).
+pub(crate) fn absolute_env_file_path(env_path: &Path) -> Option<PathBuf> {
+    if env_path.as_os_str().is_empty() {
+        return None;
+    }
+    if env_path.is_absolute() {
+        Some(env_path.to_path_buf())
+    } else {
+        std::env::current_dir()
+            .ok()
+            .map(|cwd| cwd.join(env_path))
+    }
+}
+
+/// Gắn `ARGX_ENV_FILE` (đường dẫn tuyệt đối) cho tiến trình backend con.
+pub(crate) fn configure_backend_env_file(cmd: &mut Command, env_path: &Path) {
+    if let Some(abs) = absolute_env_file_path(env_path) {
+        cmd.env("ARGX_ENV_FILE", abs);
+    }
+}
+
+/// Lệnh khởi chạy backend với đúng `.env` của launcher hiện tại (không discover lại).
+fn backend_command(exe_path: &Path, work_dir: &Path, env_path: &Path) -> Command {
+    let mut cmd = Command::new(exe_path);
+    cmd.current_dir(work_dir);
+    cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+    configure_backend_env_file(&mut cmd, env_path);
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    cmd
 }
 
 const MAX_HEALTH_RESPONSE_BYTES: usize = 8192;
@@ -522,6 +557,59 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::{Ipv6Addr, TcpListener};
+
+    #[test]
+    fn test_configure_backend_env_file_passes_absolute_argx_env_file() {
+        let cwd = std::env::current_dir().unwrap();
+        let relative = PathBuf::from("argx").join(".env");
+        let expected = cwd.join(&relative);
+
+        assert_eq!(absolute_env_file_path(&relative), Some(expected.clone()));
+        assert!(absolute_env_file_path(&relative).unwrap().is_absolute());
+
+        let already_abs = cwd.join("release").join(".env");
+        assert_eq!(absolute_env_file_path(&already_abs), Some(already_abs.clone()));
+        assert_eq!(absolute_env_file_path(Path::new("")), None);
+
+        let mut cmd = Command::new("ath_bot.exe");
+        configure_backend_env_file(&mut cmd, &relative);
+        let found: Vec<(String, Option<PathBuf>)> = cmd
+            .get_envs()
+            .filter(|(key, _)| key.to_string_lossy() == "ARGX_ENV_FILE")
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.map(PathBuf::from),
+                )
+            })
+            .collect();
+        assert_eq!(
+            found,
+            vec![("ARGX_ENV_FILE".to_string(), Some(expected))],
+            "backend con phải nhận ARGX_ENV_FILE tuyệt đối"
+        );
+
+        let mut abs_cmd = Command::new("ath_bot.exe");
+        configure_backend_env_file(&mut abs_cmd, &already_abs);
+        let abs_found = abs_cmd
+            .get_envs()
+            .find(|(key, _)| key.to_string_lossy() == "ARGX_ENV_FILE")
+            .and_then(|(_, value)| value.map(PathBuf::from));
+        assert_eq!(abs_found, Some(already_abs.clone()));
+
+        // Đường production `ProcessManager::start` dùng `backend_command` với env_path của AppState
+        // (không gọi lại ProjectPaths::discover ⇒ không lệch .env khi có ARGX_ENV_FILE).
+        let cmd = backend_command(
+            Path::new("ath_bot.exe"),
+            Path::new("."),
+            &already_abs,
+        );
+        let production_found = cmd
+            .get_envs()
+            .find(|(key, _)| key.to_string_lossy() == "ARGX_ENV_FILE")
+            .and_then(|(_, value)| value.map(PathBuf::from));
+        assert_eq!(production_found, Some(already_abs));
+    }
 
     #[test]
     fn test_parse_readiness_line_ath_argx_ipv6_and_reject_non_loopback() {

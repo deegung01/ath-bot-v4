@@ -39,7 +39,18 @@ export interface DecisionCardProps {
 
 function fmtPrice(px: number | null | undefined): string {
   if (px === null || px === undefined || !Number.isFinite(px)) return '—';
-  return px >= 10 ? `$${px.toFixed(2)}` : `$${px.toFixed(4)}`;
+  return px >= 10
+    ? `$${px.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+    : `$${px.toFixed(4)}`;
+}
+
+/** Gas/fee rất nhỏ: giữ đủ chữ số để phí như $0.025 không bị làm tròn thành $0.03. */
+function fmtUsdFlex(v: number): string {
+  if (!Number.isFinite(v)) return '—';
+  const absVal = Math.abs(v);
+  const digits = absVal < 0.01 ? 4 : absVal < 1 ? 3 : 2;
+  const abs = absVal.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
+  return `${v < 0 ? '-' : ''}$${abs}`;
 }
 
 function v4FallbackKpis(v4: V4SignalPayload): readonly { readonly k: string; readonly v: Value }[] {
@@ -77,7 +88,7 @@ function v4FallbackKpis(v4: V4SignalPayload): readonly { readonly k: string; rea
     {
       k: 'Tỷ trọng vốn',
       v: sizePct !== null && Number.isFinite(sizePct)
-        ? fmtVal(`${sizePct.toFixed(1)}%`, 'none', null, `Rủi ro mục tiêu ${v4.sizing.targetVolPct}% · Kelly ${v4.sizing.kellyFraction}`)
+        ? fmtVal(`${sizePct.toFixed(1)}%`, 'none', null, `Dao động mục tiêu ${v4.sizing.targetVolPct}%/năm · Kelly ${v4.sizing.kellyFraction}`)
         : fmtVal('—', 'none', 'Chưa tính được tỷ trọng vốn')
     },
     { k: 'Cắt lỗ', v: hardSlVal },
@@ -126,7 +137,7 @@ function v3FallbackKpis(v3: V3SignalPayload): readonly { readonly k: string; rea
     },
     {
       k: 'Phí mạng ước tính',
-      v: fmtVal(`$${estGas.toFixed(3)}`, estGas <= v3.armor.maxGasUsd ? 'good' : 'bad', null, `Trần $${v3.armor.maxGasUsd}`)
+      v: fmtVal(fmtUsdFlex(estGas), estGas <= v3.armor.maxGasUsd ? 'good' : 'bad', null, `Trần ${fmtUsdFlex(v3.armor.maxGasUsd)}`)
     },
     { k: 'Trượt giá tối đa', v: fmtVal(`${(slip / 100).toFixed(2)}%`, 'none', null, 'Trần trượt giá tối đa') }
   ];
@@ -174,7 +185,7 @@ export function DecisionCard({ status, market, v4Signal, v3Signal, activePair, n
       ? v3.locked_until_h > nowHour
         ? `Cầu dao khoá (${v3.locked_until_h - nowHour}h)`
         : v3.active
-          ? `Đang giữ vị thế · Cắt lỗ $${v3.hard_sl_px.toFixed(2)}`
+          ? `Đang giữ vị thế · Cắt lỗ $${v3.hard_sl_px.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
           : v3.cooldown_until_h > nowHour
             ? `Nghỉ chờ (${v3.cooldown_until_h - nowHour}h)`
             : 'Phòng thủ (tiền mặt)'
@@ -230,7 +241,7 @@ export function DecisionCard({ status, market, v4Signal, v3Signal, activePair, n
   const fallbackReasonIsTechnical =
     /[._]/.test(rawFallbackReason) && /(api|env|usd|bps|pool|quoter|gas|swap|v4|v3|notional)/i.test(rawFallbackReason);
   const conciseReason = isDisconnected
-    ? 'Chưa kết nối API — nhập API Token để đọc quyết định realtime.'
+    ? 'Chưa kết nối API — hãy dán mã kết nối để đọc quyết định realtime.'
     : useV4Fallback
       ? friendlyReason(v4Data.reason, v4Data.regime)
       : useV3Fallback
@@ -266,8 +277,8 @@ export function DecisionCard({ status, market, v4Signal, v3Signal, activePair, n
           </h2>
           <span className="flex items-center gap-2 flex-wrap min-w-0">
             {isPreviewPair ? (
-              <Pill tone="default" title={`Đang xem trước ${v4Data.pair}; bot hiện chạy cặp ${activePair}`}>
-                Xem trước {v4Data.pair} · Đang chạy: {activePair}
+              <Pill tone="default" title={`Đang xem trước ${v4Data.pair}; cặp chính (hiển thị) hiện tại là ${activePair} — bot vẫn xoay vòng rổ đa mã`}>
+                Xem trước {v4Data.pair} · Cặp chính: {activePair}
               </Pill>
             ) : null}
             <Pill tone={statusPillTone} title={`Chiến lược ${strategyLabel}: ${statusPillLabel}`}>

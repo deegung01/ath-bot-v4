@@ -410,6 +410,42 @@
       max-width: 500px;
     }
 
+    .quick-steps {
+      list-style: none;
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 10px;
+      margin-top: 11px;
+      padding: 8px 10px;
+      background: var(--bg-canvas);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-ctl);
+    }
+    .quick-steps li {
+      display: flex;
+      align-items: flex-start;
+      gap: 7px;
+      font-size: 12px;
+      line-height: 1.4;
+      color: var(--text-secondary);
+      min-width: 0;
+    }
+    .quick-steps li strong { color: var(--text-primary); font-weight: 600; }
+    .quick-step-num {
+      display: inline-grid;
+      place-items: center;
+      width: 17px;
+      height: 17px;
+      border-radius: 50%;
+      background: var(--accent-subtle);
+      color: var(--accent);
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      font-weight: 700;
+      flex-shrink: 0;
+      margin-top: 1px;
+    }
+
     .hero-actions {
       display: flex;
       align-items: center;
@@ -618,6 +654,16 @@
       font-size: 13px;
       font-weight: 700;
       color: var(--text-primary);
+    }
+
+    .pair-block {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      margin-top: 2px;
+      padding-top: 10px;
+      border-top: 1px dashed var(--border-subtle);
+      min-width: 0;
     }
 
     .help {
@@ -1110,6 +1156,7 @@
       }
       .pair-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
       .adv-grid { grid-template-columns: minmax(0, 1fr); gap: 0; }
+      .quick-steps { grid-template-columns: minmax(0, 1fr); gap: 6px; }
     }
 
     @media (max-width: 620px) {
@@ -1159,7 +1206,7 @@
         <span class="badge paper" id="hdr-license-tier" title="Bản đầy đủ" style="display:none">FULL</span>
         <span class="badge stopped" id="hdr-status">
           <span class="dot"></span>
-          <span class="badge paper" id="hdr-mode">PAPER</span>
+          <span class="badge paper" id="hdr-mode" title="Ví ảo, không dùng tiền thật">Mô phỏng (PAPER)</span>
           <span class="sep" aria-hidden="true">·</span>
           <span id="hdr-status-text">Đã dừng</span>
         </span>
@@ -1172,7 +1219,7 @@
         <div class="status-head">
           <div class="status-copy">
             <h1 class="hero-title" id="hero-title">Bot đã dừng</h1>
-            <p class="hero-sub" id="hero-sub">Bấm “Bắt đầu bot” để chạy. Mặc định ở chế độ Thử nghiệm, không dùng tiền thật.</p>
+            <p class="hero-sub" id="hero-sub">Bấm “Bắt đầu bot” để chạy. Mặc định ở chế độ Mô phỏng (PAPER) — ví ảo, không dùng tiền thật.</p>
             <span id="kpi-status" hidden></span>
           </div>
           <div class="hero-actions">
@@ -1182,6 +1229,12 @@
           </div>
         </div>
 
+        <ol class="quick-steps" id="quick-steps" aria-label="Bắt đầu trong 3 bước">
+          <li><span class="quick-step-num" aria-hidden="true">1</span><span><strong>Chọn mạng, cặp &amp; chế độ</strong> ở tab Cài đặt (mặc định Mô phỏng — PAPER: ví ảo, không dùng tiền thật) rồi bấm Lưu thay đổi.</span></li>
+          <li><span class="quick-step-num" aria-hidden="true">2</span><span><strong>Bấm Bắt đầu bot</strong> để khởi động.</span></li>
+          <li><span class="quick-step-num" aria-hidden="true">3</span><span><strong>Bấm Mở Dashboard</strong> — app tự đăng nhập bằng mã kết nối một lần.</span></li>
+        </ol>
+
         <div class="status-body">
           <dl class="info-list" aria-label="Thông tin nhanh">
             <div class="info-row">
@@ -1190,7 +1243,7 @@
             </div>
             <div class="info-row">
               <dt>Chế độ</dt>
-              <dd id="kpi-mode">PAPER</dd>
+              <dd id="kpi-mode" title="Ví ảo, không dùng tiền thật">Mô phỏng (PAPER)</dd>
             </div>
             <div class="info-row">
               <dt>Dashboard</dt>
@@ -1204,10 +1257,10 @@
 
           <div class="dash-block">
             <div class="dash-title">Bảng điều khiển</div>
-            <div class="dash-sub">Tự đăng nhập, không cần dán mã.</div>
+            <div class="dash-sub">Tự đăng nhập bằng mã kết nối một lần, không cần dán thủ công.</div>
             <div class="hero-actions">
-              <button class="btn-accent" id="btn-dashboard">Mở Dashboard</button>
-              <button class="btn-sm btn-quiet" id="btn-copy-api-token" title="Sao chép mã đăng nhập">Chép mã</button>
+              <button class="btn-accent" id="btn-dashboard" disabled title="Bấm “Bắt đầu bot” trước khi mở Dashboard">Mở Dashboard</button>
+              <button class="btn-sm btn-quiet" id="btn-copy-api-token" disabled title="Bấm “Bắt đầu bot” trước khi chép mã kết nối">Chép mã kết nối</button>
             </div>
           </div>
         </div>
@@ -1239,69 +1292,68 @@
       <div class="settings-scroll">
         <div class="settings-intro">
           <h2 class="settings-title">Cài đặt</h2>
-          <p class="safety-note">Chỉ giao dịch các cặp trong danh sách đã kiểm duyệt. Mặc định chạy Thử nghiệm (PAPER).</p>
+          <p class="safety-note">Chỉ giao dịch các cặp trong danh sách đã kiểm duyệt. Mặc định chạy Mô phỏng (PAPER) — ví ảo, không dùng tiền thật.</p>
         </div>
 
-        <!-- MAIN SETUP: steps in order -->
+        <!-- MAIN SETUP: 3 bước theo onboarding -->
         <div class="setup-card">
           <div class="step">
-            <div class="step-title" id="network-label">1 · Mạng giao dịch</div>
+            <div class="step-title" id="network-label">1 · Mạng &amp; cặp giao dịch</div>
             <select id="in-network" class="native-hidden" tabindex="-1" aria-hidden="true">
               <option value="Solana">Solana</option>
               <option value="Arbitrum One" selected>Arbitrum One</option>
             </select>
             <div class="segmented segmented-2" id="network-buttons" role="radiogroup" aria-labelledby="network-label"></div>
             <p class="help" id="network-help"></p>
+            <div class="pair-block">
+              <div class="step-head">
+                <div class="step-title" id="pair-label">Cặp chính &amp; cặp theo dõi/đối soát</div>
+                <div class="pair-actions">
+                  <button type="button" class="link-btn" id="pair-all" title="Chọn tất cả cặp trong allowlist của mạng">Chọn tất cả</button>
+                  <button type="button" class="link-btn" id="pair-none" title="Bỏ tick tất cả cặp theo dõi/đối soát">Bỏ chọn hết</button>
+                </div>
+              </div>
+              <p class="help">Bấm thẻ để chọn <strong>cặp chính</strong> (cặp hiển thị trên biểu đồ). Tick <strong>Theo dõi/đối soát</strong> để chọn các cặp hiển thị/quét/đối soát trên Dashboard — rổ tín hiệu xoay vòng do chiến lược quyết định (mặc định Gói Crypto + Tech), không đổi theo tick này. Bot chỉ thực thi các cặp được phép trên mạng đã chọn; tín hiệu khác được bỏ qua an toàn.</p>
+              <div class="pair-grid" id="pair-grid" role="group" aria-labelledby="pair-label"></div>
+              <div class="pair-summary" id="pair-summary" aria-live="polite"></div>
+              <input id="in-v3-trading-pair" type="hidden" value="ETH-USDT" />
+              <input id="in-enabled-pairs" type="hidden" value="" />
+            </div>
           </div>
 
           <div class="step">
             <div class="step-title" id="mode-label">2 · Chế độ chạy</div>
             <select id="in-mode" class="native-hidden" tabindex="-1" aria-hidden="true">
-              <option value="PAPER">PAPER (Mô phỏng an toàn)</option>
-              <option value="DRY_RUN">DRY_RUN (Chạy thử)</option>
-              <option value="LIVE">LIVE (Tiền thật)</option>
+              <option value="PAPER">Mô phỏng (PAPER) — ví ảo, không dùng tiền thật</option>
+              <option value="DRY_RUN">Chạy thử (DRY_RUN) — tính toán/không gửi lệnh thật</option>
+              <option value="LIVE">Tiền thật (LIVE) — cần khoá riêng + xác nhận</option>
             </select>
             <div class="segmented segmented-3" id="mode-buttons" role="radiogroup" aria-labelledby="mode-label"></div>
             <div class="field live-confirm" id="live-confirm-wrap" style="display:none">
               <label for="in-confirm">
-                <span>Xác nhận chạy tiền thật — gõ <span class="mono-strong">CONFIRM_LIVE</span></span>
+                <span>Xác nhận chạy Tiền thật (LIVE) — gõ <span class="mono-strong">CONFIRM_LIVE</span></span>
               </label>
               <input id="in-confirm" type="text" placeholder="CONFIRM_LIVE" autocomplete="off" spellcheck="false" />
             </div>
           </div>
 
-          <div class="step">
-            <div class="step-head">
-              <div class="step-title" id="pair-label">3 · Cặp giao dịch</div>
-              <div class="pair-actions">
-                <button type="button" class="link-btn" id="pair-all" title="Chọn tất cả cặp của mạng">Chọn tất cả</button>
-                <button type="button" class="link-btn" id="pair-none">Bỏ luân chuyển</button>
-              </div>
-            </div>
-            <p class="help">Bấm thẻ để chọn cặp chính. Tick Luân chuyển để bot xoay vòng thêm cặp (chọn được tất cả cặp của mạng).</p>
-            <div class="pair-grid" id="pair-grid" role="group" aria-labelledby="pair-label"></div>
-            <div class="pair-summary" id="pair-summary"></div>
-            <input id="in-v3-trading-pair" type="hidden" value="ETH-USDT" />
-            <input id="in-enabled-pairs" type="hidden" value="" />
-          </div>
-
           <div class="save-row">
             <button type="button" class="btn-primary" id="btn-save-env">Lưu thay đổi</button>
             <button type="button" class="btn-quiet" id="btn-reload-env">Tải lại</button>
-            <span class="save-hint">Áp dụng sau khi khởi động lại bot.</span>
+            <span class="save-hint">Lưu thay đổi → mở tab Tổng quan bấm “Bắt đầu bot” rồi “Mở Dashboard”.</span>
           </div>
         </div>
 
         <!-- ADVANCED (collapsed by default) -->
         <details class="adv">
-          <summary>Ví, bảo mật &amp; nâng cao <span class="summary-hint">— không bắt buộc khi chạy thử</span></summary>
+          <summary>Ví, bảo mật &amp; nâng cao <span class="summary-hint">— không bắt buộc khi chạy Mô phỏng/Chạy thử</span></summary>
           <div class="adv-grid">
             <!-- LEFT COLUMN -->
             <div class="adv-col">
               <div class="adv-section">
                 <div class="adv-head">
                   <span class="adv-title">Ví &amp; khoá riêng</span>
-                  <span class="tag-soft">Chỉ cần khi chạy tiền thật</span>
+                  <span class="tag-soft">Chỉ cần cho Tiền thật (LIVE)</span>
                 </div>
                 <div class="field">
                   <label for="in-wallet">Địa chỉ ví</label>
@@ -1321,7 +1373,7 @@
                     <button type="button" class="btn-sm btn-accent" id="btn-derive" title="Suy ra địa chỉ công khai từ khoá riêng">Suy ra địa chỉ</button>
                   </div>
                 </div>
-                <p class="help">Chạy Thử nghiệm không cần ví hay khoá riêng.</p>
+                <p class="help">Mô phỏng (PAPER) và Chạy thử (DRY_RUN) không cần ví hay khoá riêng.</p>
                 <div>
                   <button type="button" class="btn-sm btn-link-danger" id="btn-clear-key">Xoá khoá riêng</button>
                 </div>
@@ -1329,25 +1381,25 @@
 
               <div class="adv-section">
                 <div class="adv-head">
-                  <span class="adv-title">Mã đăng nhập Dashboard</span>
+                  <span class="adv-title">Mã kết nối Dashboard</span>
                 </div>
                 <div class="field">
-                  <label for="in-token">Mã đăng nhập tự động</label>
+                  <label for="in-token">Mã kết nối tự động</label>
                   <div class="input-wrap">
                     <input id="in-token" type="password" placeholder="Mã 32 ký tự" autocomplete="off" spellcheck="false" />
                     <button type="button" class="btn-sm btn-accent" id="btn-gen-token" title="Tạo mã ngẫu nhiên mới">Tạo mã</button>
-                    <button type="button" class="btn-sm" id="btn-toggle-token" title="Ẩn/Hiện mã">Hiện</button>
-                    <button type="button" class="btn-sm" id="btn-copy-token" title="Sao chép mã">Copy</button>
+                    <button type="button" class="btn-sm" id="btn-toggle-token" title="Ẩn/Hiện mã kết nối">Hiện</button>
+                    <button type="button" class="btn-sm" id="btn-copy-token" title="Sao chép mã kết nối">Chép</button>
                   </div>
                 </div>
-                <p class="help">Bấm “Mở Dashboard” ở tab Tổng quan để tự đăng nhập bằng mã này.</p>
+                <p class="help">Bấm “Mở Dashboard” ở tab Tổng quan để tự đăng nhập bằng mã kết nối một lần (không tự chép vào Clipboard); dùng nút “Chép mã kết nối” nếu cần dán thủ công.</p>
               </div>
 
               <div class="adv-section">
                 <div class="adv-head">
                   <span class="adv-title">Chiến lược &amp; vốn</span>
                 </div>
-                <p class="strategy-note" id="strategy-info">Chiến lược: <strong>ATH V4 · Xoay vòng 1D (Crypto + Tech)</strong></p>
+                <p class="strategy-note" id="strategy-info">Chiến lược: <strong>ATH V4 · Xoay vòng 1D (rổ tín hiệu mặc định do chiến lược quyết định)</strong></p>
                 <div class="field">
                   <label for="in-v3-capital-mode">Quản lý vốn</label>
                   <select id="in-v3-capital-mode">
@@ -1478,10 +1530,10 @@
                 <div class="field-row">
                   <div class="field">
                     <label for="in-v4-target-vol" title="V4_TARGET_VOL_PCT">
-                      <span>Vol mục tiêu (%)</span>
+                      <span>Dao động mục tiêu (%/năm)</span>
                       <span class="hint">5 – 60</span>
                     </label>
-                    <input id="in-v4-target-vol" type="number" step="0.5" min="5" max="60" value="18.0" />
+                    <input id="in-v4-target-vol" type="number" step="0.5" min="5" max="60" value="28.0" />
                   </div>
                   <div class="field">
                     <label for="in-v4-kelly-fraction" title="V4_KELLY_FRACTION">
@@ -1508,7 +1560,7 @@
                   </div>
                   <div class="field">
                     <label for="in-dev-bps"><span>Lệch giá</span><span class="hint">bps</span></label>
-                    <input id="in-dev-bps" type="number" min="1" max="5000" value="150" />
+                    <input id="in-dev-bps" type="number" min="10" max="5000" value="150" />
                   </div>
                 </div>
                 <div class="field-3">
@@ -1551,7 +1603,7 @@
     // Chiến lược cố định (UI không cho chọn). Backend vẫn nhận các field này để
     // tương thích file .env cũ; giá trị gửi lên luôn là canonical.
     const CANONICAL_STRATEGY_VERSION = "V4";
-    const CANONICAL_V3_STRATEGY_PROFILE = "HYBRID";
+    const CANONICAL_V3_STRATEGY_PROFILE = "ROTATION_1D";
     let state = {
       status: "stopped",
       statusText: "Đã dừng",
@@ -1581,9 +1633,7 @@
       { pair: "ANT-USDT", key: "ANT", ticker: "ANT", name: "Anthropic", color: "#c2683a", networks: ["Solana"] },
       { pair: "ETH-USDT", key: "ETH", ticker: "ETH", name: "Ethereum", color: "#4c6fff", networks: ["Arbitrum One"] },
       { pair: "BTC-USDT", key: "BTC", ticker: "BTC", name: "Bitcoin", color: "#f7931a", networks: ["Arbitrum One"] },
-      { pair: "SOL-USDT", key: "SOL", ticker: "SOL", name: "Solana", color: "#0f766e", networks: ["Solana", "Arbitrum One"] },
-      { pair: "ARB-USDT", key: "ARB", ticker: "ARB", name: "Arbitrum", color: "#2d7ff9", networks: ["Arbitrum One"] },
-      { pair: "LINK-USDT", key: "LINK", ticker: "LINK", name: "Chainlink", color: "#375bd2", networks: ["Arbitrum One"] },
+      { pair: "SOL-USDT", key: "SOL", ticker: "SOL", name: "Solana", color: "#0f766e", networks: ["Solana"] },
       { pair: "AAPLX-USDT", key: "AAPLX", ticker: "AAPLx", name: "Apple", mint: "XsbEhLAtcf6HdfpFZ5xEMdqW8nfAvcsP5bdudRLJzJp", decimals: 8, color: "#6b7280", networks: ["Solana"] },
       { pair: "MSFTX-USDT", key: "MSFTX", ticker: "MSFTx", name: "Microsoft", mint: "XspzcW1PRtgf6Wj92HCiZdjzKCyFekVD8P5Ueh3dRMX", decimals: 8, color: "#2563eb", networks: ["Solana"] },
       { pair: "TSLAX-USDT", key: "TSLAX", ticker: "TSLAx", name: "Tesla", mint: "XsDoVfqeBukxuZHWhdvWHBhgEHjGNst4MLodqsJHzoB", decimals: 8, color: "#dc2626", networks: ["Solana"] },
@@ -1605,11 +1655,11 @@
         "METAX-USDT", "SPYX-USDT", "QQQX-USDT", "COINX-USDT", "MSTRX-USDT",
         "GLDX-USDT", "CRCLX-USDT"
       ],
-      "Arbitrum One": ["ETH-USDT", "BTC-USDT", "SOL-USDT", "ARB-USDT", "LINK-USDT"]
+      "Arbitrum One": ["ETH-USDT", "BTC-USDT"]
     };
     const NETWORK_DEFAULT_PAIR = { "Arbitrum One": "ETH-USDT", "Solana": "CBBTC-USDT" };
     const NETWORK_DEFAULT_ROTATION = {
-      "Arbitrum One": ["ETH-USDT", "BTC-USDT", "SOL-USDT"],
+      "Arbitrum One": ["ETH-USDT", "BTC-USDT"],
       "Solana": ["CBBTC-USDT", "NVDAX-USDT", "SPCX-USDT", "ANT-USDT"]
     };
     const NETWORK_RPCS = {
@@ -1623,7 +1673,7 @@
         "METAX-USDT", "SPYX-USDT", "QQQX-USDT", "COINX-USDT", "MSTRX-USDT",
         "GLDX-USDT", "CRCLX-USDT"
       ],
-      "Arbitrum One": ["ETH-USDT", "BTC-USDT", "SOL-USDT", "ARB-USDT", "LINK-USDT"]
+      "Arbitrum One": ["ETH-USDT", "BTC-USDT"]
     };
 
     function isValidWalletForNetwork(net, addr) {
@@ -1685,20 +1735,39 @@
       }
       setEnabledPairs(enabled);
     }
+    const MODE_META = {
+      PAPER: { label: "Mô phỏng (PAPER)", sub: "Ví ảo, không dùng tiền thật" },
+      DRY_RUN: { label: "Chạy thử (DRY_RUN)", sub: "Tính toán/không gửi lệnh thật" },
+      LIVE: { label: "Tiền thật (LIVE)", sub: "Cần khoá riêng + xác nhận" }
+    };
+    function modeMeta(mode) {
+      return MODE_META[mode] || MODE_META.PAPER;
+    }
+    function networkPairModelNote(net) {
+      if (net === "Solana") {
+        const count = pairCatalogForNetwork(net).length;
+        return `trên mạng Solana chỉ thực thi ${count} cặp trong danh sách cặp được phép`;
+      }
+      const tickers = pairCatalogForNetwork(net).map((p) => p.ticker).join("/");
+      return `trên ${net} chỉ thực thi ${tickers || "các cặp được phép"}`;
+    }
+
     function renderNetworkButtons() {
       const box = document.getElementById("network-buttons");
       const cur = document.getElementById("in-network").value;
       const solanaCount = pairCatalogForNetwork("Solana").length;
       box.innerHTML = "";
       [
-        { value: "Solana", title: "Solana", sub: `${solanaCount} token · CBBTC · NVDAX · SPCX · …` },
-        { value: "Arbitrum One", title: "Arbitrum One", sub: "ETH · BTC · SOL · ARB · LINK" }
+        { value: "Solana", title: "Solana", sub: `${solanaCount} cặp USDT · CBBTC · NVDAX · SPCX · …` },
+        { value: "Arbitrum One", title: "Arbitrum One", sub: "ETH · BTC" }
       ].forEach((opt) => {
         const b = document.createElement("button");
         b.type = "button";
         b.className = "seg-btn" + (opt.value === cur ? " active" : "");
         b.setAttribute("role", "radio");
         b.setAttribute("aria-checked", opt.value === cur ? "true" : "false");
+        b.title = `${opt.title} — ${opt.sub}`;
+        b.setAttribute("aria-label", `${opt.title} — ${opt.sub}`);
         const t = document.createElement("span");
         t.textContent = opt.title;
         const s = document.createElement("span");
@@ -1716,25 +1785,25 @@
       });
       const help = document.getElementById("network-help");
       if (help) {
-        help.textContent = cur === "Solana"
-          ? "Token trên Solana qua Jupiter."
-          : "Cặp USDT trên Arbitrum One.";
+        help.textContent = `Bot chỉ thực thi các cặp được phép — ${networkPairModelNote(cur)}; tín hiệu không có cặp thực thi được bỏ qua an toàn.`;
       }
     }
     function renderModeButtons() {
       const box = document.getElementById("mode-buttons");
       const cur = document.getElementById("in-mode").value;
       box.innerHTML = "";
-      [
-        { value: "PAPER", title: "Thử nghiệm", sub: "An toàn — không dùng tiền thật" },
-        { value: "DRY_RUN", title: "Chạy thử", sub: "Không gửi lệnh thật" },
-        { value: "LIVE", title: "Tiền thật", sub: "Cần khoá riêng + xác nhận" }
-      ].forEach((opt) => {
+      Object.entries(MODE_META).map(([value, meta]) => ({
+        value,
+        title: meta.label,
+        sub: meta.sub
+      })).forEach((opt) => {
         const b = document.createElement("button");
         b.type = "button";
         b.className = "seg-btn" + (opt.value === cur ? " active" : "");
         b.setAttribute("role", "radio");
         b.setAttribute("aria-checked", opt.value === cur ? "true" : "false");
+        b.title = `${opt.title} — ${opt.sub}`;
+        b.setAttribute("aria-label", `${opt.title} — ${opt.sub}`);
         const t = document.createElement("span");
         t.textContent = opt.title;
         const s = document.createElement("span");
@@ -1752,16 +1821,21 @@
     function renderPairSummary() {
       const summary = document.getElementById("pair-summary");
       if (!summary) return;
+      const net = document.getElementById("in-network").value || "Arbitrum One";
       const main = document.getElementById("in-v3-trading-pair").value;
-      const enabled = parseEnabledPairs();
-      const mainItem = PAIR_CATALOG.find((p) => p.pair === main);
-      const mainTicker = mainItem ? mainItem.ticker : main.replace("-USDT", "");
-      const extraLabels = enabled
-        .filter((p) => p !== main)
-        .map((p) => (PAIR_CATALOG.find((x) => x.pair === p) || { ticker: p.replace("-USDT", "") }).ticker);
-      summary.textContent = extraLabels.length > 0
-        ? `Cặp chính ${mainTicker} · Luân chuyển thêm: ${extraLabels.join(", ")}.`
-        : `Cặp chính ${mainTicker} · Chưa bật luân chuyển.`;
+      const available = pairCatalogForNetwork(net).map((p) => p.pair);
+      const tickerFor = (pair) => {
+        const item = PAIR_CATALOG.find((p) => p.pair === pair);
+        return item ? item.ticker : pair.replace("-USDT", "");
+      };
+      const mainTicker = tickerFor(main);
+      const rotLabels = parseEnabledPairs()
+        .filter((pair) => available.includes(pair))
+        .map(tickerFor);
+      const modelNote = `Rổ tín hiệu xoay vòng do chiến lược quyết định (Gói Crypto + Tech mặc định; ${networkPairModelNote(net)})`;
+      summary.textContent = rotLabels.length > 0
+        ? `Cặp chính: ${mainTicker} · Đang theo dõi/đối soát (${rotLabels.length}): ${rotLabels.join(", ")} · ${modelNote}.`
+        : `Cặp chính: ${mainTicker} · Chưa tick cặp theo dõi/đối soát nào · ${modelNote}.`;
     }
     function renderPairPicker() {
       const net = document.getElementById("in-network").value || "Arbitrum One";
@@ -1776,7 +1850,7 @@
         card.setAttribute("role", "button");
         card.setAttribute("tabindex", "0");
         card.setAttribute("aria-pressed", p.pair === main ? "true" : "false");
-        card.setAttribute("aria-label", `${p.ticker} — chọn làm cặp chính`);
+        card.setAttribute("aria-label", `${p.ticker} — chọn làm cặp chính (cặp hiển thị)`);
         card.dataset.pair = p.pair;
 
         const top = document.createElement("div");
@@ -1801,7 +1875,8 @@
         const cb = document.createElement("input");
         cb.type = "checkbox";
         cb.checked = enabled.includes(p.pair);
-        cb.setAttribute("aria-label", `Tự luân chuyển ${p.pair}`);
+        cb.setAttribute("aria-label", `Bật theo dõi/đối soát ${p.pair}`);
+        cb.title = `Bật/tắt theo dõi/đối soát ${p.ticker} (không đổi rổ xoay vòng của chiến lược)`;
         cb.addEventListener("click", (e) => e.stopPropagation());
         cb.addEventListener("change", (e) => {
           e.stopPropagation();
@@ -1812,7 +1887,7 @@
           updateChecklist();
         });
         const rotateText = document.createElement("span");
-        rotateText.textContent = "Luân chuyển";
+        rotateText.textContent = "Theo dõi/đối soát";
         rotate.append(cb, rotateText);
         rotate.addEventListener("click", (e) => e.stopPropagation());
 
@@ -1959,7 +2034,7 @@
     document.getElementById("btn-reload-env").addEventListener("click", () => sendIpc("load_settings"));
 
     document.getElementById("btn-clear-key").addEventListener("click", () => {
-      if (confirm("Xoá PRIVATE_KEY khỏi tệp .env? Bot sẽ không thể ký lệnh LIVE cho tới khi bạn nhập lại.")) {
+      if (confirm("Xoá khoá riêng đã lưu? Bot sẽ không thể ký lệnh Tiền thật (LIVE) cho tới khi bạn nhập lại.")) {
         sendIpc("clear_private_key");
       }
     });
@@ -2179,11 +2254,11 @@
           ok: walletFilled ? walletValid : !liveRequested,
           text: walletFilled
             ? (walletValid ? "Ví đã điền" : `Ví không khớp mạng ${net}`)
-            : (liveRequested ? "Ví (bắt buộc khi chạy tiền thật)" : "Ví (không bắt buộc khi chạy thử)")
+            : (liveRequested ? "Ví (bắt buộc ở chế độ Tiền thật/LIVE)" : "Ví (không bắt buộc ở chế độ Mô phỏng/Chạy thử)")
         },
         {
           ok: !liveRequested || hasKey,
-          text: hasKey ? "Khoá riêng đã lưu an toàn" : "Khoá riêng (chỉ cần khi chạy tiền thật)"
+          text: hasKey ? "Khoá riêng đã lưu an toàn" : "Khoá riêng (chỉ cần cho Tiền thật/LIVE)"
         },
         {
           ok: rpcValid,
@@ -2191,17 +2266,17 @@
         },
         {
           ok: tok.length >= 16,
-          text: tok.length >= 16 ? "Mã đăng nhập Dashboard đủ dài" : "Mã đăng nhập Dashboard cần ≥ 16 ký tự"
+          text: tok.length >= 16 ? "Mã kết nối Dashboard đủ dài" : "Mã kết nối Dashboard cần ≥ 16 ký tự"
         },
         {
           ok: !liveRequested || confirmVal === "CONFIRM_LIVE",
           text: liveRequested
-            ? (confirmVal === "CONFIRM_LIVE" ? "Đã xác nhận chạy tiền thật" : "Cần gõ CONFIRM_LIVE để chạy tiền thật")
-            : `Chế độ an toàn: ${mode === "PAPER" ? "Thử nghiệm" : "Chạy thử"}`
+            ? (confirmVal === "CONFIRM_LIVE" ? "Đã xác nhận chạy Tiền thật (LIVE)" : "Cần gõ CONFIRM_LIVE để chạy Tiền thật (LIVE)")
+            : `Chế độ an toàn: ${mode === "PAPER" ? "Mô phỏng (PAPER) — ví ảo, không dùng tiền thật" : "Chạy thử (DRY_RUN) — tính toán, không gửi lệnh thật"}`
         },
         {
           ok: v4ParamsOk,
-          text: `Chiến lược ${stratVer} · Xoay vòng 1D (Vol ${Number.isFinite(volPct) ? volPct : "?"}% · Kelly ${Number.isFinite(kelly) ? kelly : "?"})`
+          text: `Chiến lược ${stratVer} · Xoay vòng 1D · rổ tín hiệu theo chiến lược (Dao động mục tiêu ${Number.isFinite(volPct) ? volPct : "?"}%/năm · Kelly ${Number.isFinite(kelly) ? kelly : "?"})`
         }
       ];
 
@@ -2289,22 +2364,27 @@
           payload.status === "starting" ? "Đang khởi động…" :
           payload.status === "error" ? "Bot gặp lỗi" : "Bot đã dừng";
       }
+      const meta = modeMeta(payload.mode);
       if (heroSub) {
+        const modeNote =
+          payload.mode === "LIVE"
+            ? "Đang giao dịch Tiền thật (LIVE) — theo dõi sát."
+            : payload.mode === "DRY_RUN"
+              ? "Đang Chạy thử (DRY_RUN) — tính toán, không gửi lệnh thật."
+              : "Đang chạy Mô phỏng (PAPER) — ví ảo, không dùng tiền thật.";
         heroSub.textContent =
           payload.status === "running" || payload.status === "starting"
-            ? (payload.mode === "LIVE"
-                ? "Đang giao dịch tiền thật — theo dõi sát."
-                : payload.mode === "DRY_RUN"
-                  ? "Đang chạy thử — không gửi lệnh thật."
-                  : "Đang chạy ở chế độ Thử nghiệm — không dùng tiền thật.")
+            ? modeNote
             : payload.status === "error"
               ? "Gặp lỗi — xem nhật ký bên dưới hoặc kiểm tra lại cài đặt."
-              : "Bấm “Bắt đầu bot” để chạy. Mặc định ở chế độ Thử nghiệm, không dùng tiền thật.";
+              : "Bấm “Bắt đầu bot” để chạy. Mặc định ở chế độ Mô phỏng (PAPER) — ví ảo, không dùng tiền thật.";
       }
 
       const hdrMode = document.getElementById("hdr-mode");
-      hdrMode.className = `badge ${payload.mode.toLowerCase()}`;
-      hdrMode.textContent = payload.mode;
+      hdrMode.className = `badge ${String(payload.mode || "PAPER").toLowerCase()}`;
+      hdrMode.textContent = meta.label;
+      hdrMode.title = meta.sub;
+      hdrMode.setAttribute("aria-label", `Chế độ ${meta.label}: ${meta.sub}`);
 
       const kpiStatus = document.getElementById("kpi-status");
       kpiStatus.textContent = cleanStatus;
@@ -2315,8 +2395,8 @@
       kpiNetwork.title = payload.network;
 
       const kpiMode = document.getElementById("kpi-mode");
-      kpiMode.textContent = payload.mode;
-      kpiMode.title = payload.mode;
+      kpiMode.textContent = meta.label;
+      kpiMode.title = meta.sub;
 
       const kpiPort = document.getElementById("kpi-port");
       const portLabel = `${state.host}:${payload.port}`;
@@ -2330,6 +2410,20 @@
       const isRunningOrStarting = payload.status === "running" || payload.status === "starting";
       document.getElementById("btn-start").disabled = isRunningOrStarting;
       document.getElementById("btn-stop").disabled = !isRunningOrStarting;
+      const dashBtn = document.getElementById("btn-dashboard");
+      if (dashBtn) {
+        dashBtn.disabled = !isRunningOrStarting;
+        dashBtn.title = isRunningOrStarting
+          ? "Mở Dashboard (tự đăng nhập bằng mã kết nối một lần)"
+          : "Bấm “Bắt đầu bot” trước khi mở Dashboard";
+      }
+      const copyTokenBtn = document.getElementById("btn-copy-api-token");
+      if (copyTokenBtn) {
+        copyTokenBtn.disabled = !isRunningOrStarting;
+        copyTokenBtn.title = isRunningOrStarting
+          ? "Sao chép mã kết nối để dán vào Dashboard"
+          : "Bấm “Bắt đầu bot” trước khi chép mã kết nối";
+      }
 
       if (Array.isArray(payload.logs)) {
         const nextSeq = typeof payload.logSeq === "number" ? payload.logSeq : payload.logs.length;
@@ -2381,7 +2475,7 @@
         typeof cfg.enabledPairs === "string" ? cfg.enabledPairs : "";
       // Chiến lược cố định: bỏ qua strategyVersion/v3StrategyProfile cũ trong .env.
       document.getElementById("in-v4-target-vol").value =
-        typeof cfg.v4TargetVolPct === "string" && cfg.v4TargetVolPct ? cfg.v4TargetVolPct : "18.0";
+        typeof cfg.v4TargetVolPct === "string" && cfg.v4TargetVolPct ? cfg.v4TargetVolPct : "28.0";
       document.getElementById("in-v4-kelly-fraction").value =
         typeof cfg.v4KellyFraction === "string" && cfg.v4KellyFraction ? cfg.v4KellyFraction : "0.35";
       document.getElementById("in-solana-jito").value =
@@ -2403,7 +2497,7 @@
         copyToClipboard(token, btn);
       } else if (btn) {
         const orig = btn.textContent;
-        btn.textContent = "Chưa có Token";
+        btn.textContent = "Chưa có mã kết nối";
         setTimeout(() => { btn.textContent = orig; }, 1500);
       }
     };

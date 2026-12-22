@@ -72,9 +72,7 @@ fn build_market_scanner(state: &AppState) -> Value {
     let active_pair = rt.trading_pair.clone();
     let net_str = rt.network_enum().as_str().to_string();
     let is_v4 = rt.normalized_strategy_version() == "V4";
-    let cap_bps = state
-        .env_f64("MAX_FEED_QUOTE_DEVIATION_BPS")
-        .unwrap_or(100.0);
+    let cap_bps = state.max_feed_deviation_bps(100.0);
     let now_ms = state.now_ms();
     let db_path = state.db_path();
 

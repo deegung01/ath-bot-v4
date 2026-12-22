@@ -1,16 +1,27 @@
 //! settings.rs — Settings DTO, strict security validation, and atomic .env persistence.
 //! Enforces:
 //! - NETWORK: Strictly "Arbitrum One" or "Solana".
-//! - Sensitive secrets (PRIVATE_KEY, SOLANA_PRIVATE_KEY, TELEGRAM_BOT_TOKEN, SUPABASE_SERVICE_ROLE_KEY)
-//!   are encrypted with Windows DPAPI (`dpapi:<base64>`) via `engine::secret_store` before being
-//!   written to `.env`. Legacy plaintext `.env` files stay readable; every save migrates them.
-//! - PRIVATE_KEY: Never sent back to UI; masked as "••••••••" when present; verifies address derivation match (fail-closed).
+//! - Sensitive secrets (`engine::secret_store::SECRET_KEYS`: PRIVATE_KEY/SOLANA_PRIVATE_KEY,
+//!   TELEGRAM_BOT_TOKEN, SUPABASE_SERVICE_ROLE_KEY, DASHBOARD_AUTH_TOKEN and RPC URL keys) are
+//!   encrypted with Windows DPAPI (`dpapi:<base64>`) before being written to `.env`. Legacy
+//!   plaintext `.env` files stay readable; every save migrates them.
+//! - Solana network consistently uses `SOLANA_PRIVATE_KEY` (DPAPI) + `SOLANA_RPC_PRIMARY`,
+//!   `SOLANA_RPC_FALLBACK_1` (and preserves existing `SOLANA_RPC_FALLBACK_2`); `clear_private_key`
+//!   removes both `PRIVATE_KEY` and `SOLANA_PRIVATE_KEY`.
+//! - Arbitrum compatibility: `PRIVATE_KEY`, `RPC_URL_PRIMARY`, `RPC_URL_FALLBACK` continue to work.
+//! - PRIVATE_KEY/SOLANA_PRIVATE_KEY: Never sent back to UI; masked as "••••••••" when present;
+//!   verifies address derivation match (fail-closed).
 //! - Desktop Supabase dùng `SUPABASE_ANON_KEY` + RLS (UI/form/DTO); `SUPABASE_SERVICE_ROLE_KEY`
 //!   vẫn được đọc/migrate tương thích ngược nhưng không còn là trường mặc định trên UI desktop.
 //! - TELEGRAM_BOT_TOKEN & SUPABASE_SERVICE_ROLE_KEY: Masked as "••••••••" on load/save; preserved when unchanged.
-//! - DASHBOARD_AUTH_TOKEN & RPC URLs are NOT secret-store keys and are never DPAPI-encrypted.
+//! - DASHBOARD_AUTH_TOKEN & RPC URLs: DPAPI-protected in `.env`, decrypted in RAM when loaded into DTO.
 //! - DASHBOARD_HOST: Strictly loopback ("127.0.0.1", "localhost", "::1").
 //! - DASHBOARD_AUTH_TOKEN: 32-hex crypto random token generator.
+//! - STRATEGY_VERSION: only V4 is accepted; legacy V2/V3/TREND_ONLY/GRID env values normalize to
+//!   V4/ROTATION_1D on load and are rejected on save. V4_TARGET_VOL_PCT defaults to 28.0.
+
+/// Hồ sơ chiến lược canonical của runtime V4 (khớp `api::app::CANONICAL_V4_STRATEGY_PROFILE`).
+pub const CANONICAL_V4_STRATEGY_PROFILE: &str = "ROTATION_1D";
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -71,6 +82,51 @@ fn decrypt_secret_for_use(label: &str, raw: &str) -> Result<String, String> {
     }
 }
 
+/// Giá trị secret (đã giải mã trong RAM) cho DTO; malformed dpapi trả rỗng thay vì lộ ciphertext.
+fn dto_secret_value(env: &EnvFile, key: &str) -> Option<String> {
+    let raw = env.get(key)?;
+    let value = unquote_env_value(raw);
+    if value.is_empty() {
+        return Some(String::new());
+    }
+    if secret_store::is_dpapi(value) {
+        secret_store::unprotect_secret(value).ok()
+    } else {
+        Some(value.to_string())
+    }
+}
+
+fn first_non_empty_dto(env: &EnvFile, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| {
+        dto_secret_value(env, key).filter(|value| !value.trim().is_empty())
+    })
+}
+
+fn env_value_non_empty(env: &EnvFile, key: &str) -> bool {
+    env.get(key)
+        .map(|value| !unquote_env_value(value).trim().is_empty())
+        .unwrap_or(false)
+}
+
+/// Mã hóa mọi secret còn plaintext trong `.env` (kể cả khóa không có trên form) trước khi ghi.
+/// Trả `true` nếu có ít nhất một giá trị được mã hóa lại.
+fn encrypt_remaining_plaintext_secrets(env: &mut EnvFile) -> Result<bool, String> {
+    let mut changed = false;
+    for key in secret_store::SECRET_KEYS {
+        let Some(current) = env.get_raw(key).map(str::trim).map(str::to_string) else {
+            continue;
+        };
+        let value = unquote_env_value(&current);
+        if value.is_empty() || is_masked_secret(value) || secret_store::is_dpapi(value) {
+            continue;
+        }
+        let stored = protect_secret_for_storage(key, value)?;
+        env.set(key, &stored);
+        changed = true;
+    }
+    Ok(changed)
+}
+
 fn default_paper() -> String {
     "PAPER".to_string()
 }
@@ -80,7 +136,7 @@ fn default_v4() -> String {
 }
 
 fn default_v4_target_vol() -> String {
-    "18.0".to_string()
+    "28.0".to_string()
 }
 
 fn default_v4_kelly() -> String {
@@ -251,7 +307,7 @@ pub fn generate_auth_token() -> String {
 }
 
 /// 1-Click first-run bootstrap: nếu chưa có `.env`, sao chép từ `.env.example` (hoặc tạo cấu hình PAPER
-/// Solana an toàn), đồng thời tự sinh `DASHBOARD_AUTH_TOKEN` 32-hex nếu đang trống hoặc < 16 ký tự.
+/// Arbitrum mặc định như `.env.example`), đồng thời tự sinh `DASHBOARD_AUTH_TOKEN` 32-hex nếu đang trống hoặc < 16 ký tự.
 pub fn ensure_first_run_env(paths: &ProjectPaths) -> Result<bool, String> {
     let mut created = false;
     if !paths.env_path.is_file() {
@@ -284,7 +340,8 @@ pub fn ensure_first_run_env(paths: &ProjectPaths) -> Result<bool, String> {
                 )
             })?;
         } else {
-            let minimal = "NETWORK=Solana\r\nCHAIN_ID=solana-mainnet\r\nMODE=PAPER\r\nEXECUTION_MODE=PAPER\r\nSTRATEGY_VERSION=V4\r\nV4_TIMEFRAME=4H\r\nV4_TREND_RIDER=true\r\nENABLED_PAIRS=CBBTC-USDT,NVDAX-USDT,SPCX-USDT,ANT-USDT\r\nV3_TRADING_PAIR=CBBTC-USDT\r\nRPC_URL_PRIMARY=https://api.mainnet-beta.solana.com\r\nDASHBOARD_HOST=127.0.0.1\r\nDASHBOARD_PORT=8787\r\n";
+            // Cùng hồ sơ mặc định với `.env.example` (Arbitrum One · PAPER · không dùng key legacy).
+            let minimal = "NETWORK=Arbitrum One\r\nCHAIN_ID=42161\r\nMODE=PAPER\r\nEXECUTION_MODE=PAPER\r\nLIVE_CONFIRM=\r\nSTRATEGY_VERSION=V4\r\nV4_TIMEFRAME=4H\r\nV4_TARGET_VOL_PCT=28\r\nV4_KELLY_FRACTION=0.35\r\nENABLED_PAIRS=ETH-USDT,BTC-USDT\r\nV3_TRADING_PAIR=ETH-USDT\r\nRPC_URL_PRIMARY=https://arbitrum-one-rpc.publicnode.com\r\nRPC_URL_FALLBACK=https://arb1.arbitrum.io/rpc\r\nARB_RPC_PRIMARY=https://arbitrum-one-rpc.publicnode.com\r\nARB_RPC_FALLBACK_1=https://arb1.arbitrum.io/rpc\r\nARB_RPC_FALLBACK_2=https://1rpc.io/arb\r\nSOLANA_RPC_PRIMARY=https://api.mainnet-beta.solana.com\r\nSOLANA_RPC_FALLBACK_1=https://solana-rpc.publicnode.com\r\nDASHBOARD_HOST=127.0.0.1\r\nDASHBOARD_PORT=8787\r\nALLOWLIST_PATH=config/allowlist.arbitrum.json\r\nDATA_DIR=./data\r\nLOG_DIR=./data/logs\r\n";
             std::fs::write(&paths.env_path, minimal)
                 .map_err(|e| format!("Không thể tạo .env mặc định: {}", e))?;
         }
@@ -292,17 +349,25 @@ pub fn ensure_first_run_env(paths: &ProjectPaths) -> Result<bool, String> {
     }
 
     let mut env = EnvFile::load(&paths.env_path)?;
-    let needs_token = env
-        .get("DASHBOARD_AUTH_TOKEN")
-        .map(|t| t.trim().chars().count() < 16)
-        .unwrap_or(true);
+    let needs_token = match dto_secret_value(&env, "DASHBOARD_AUTH_TOKEN") {
+        Some(token) => token.trim().chars().count() < 16,
+        None => true,
+    };
     if needs_token {
+        let token = generate_auth_token();
         let mut updates = BTreeMap::new();
-        updates.insert("DASHBOARD_AUTH_TOKEN".to_string(), generate_auth_token());
+        updates.insert(
+            "DASHBOARD_AUTH_TOKEN".to_string(),
+            protect_secret_for_storage("DASHBOARD_AUTH_TOKEN", &token)?,
+        );
         env.set_many(&updates);
+    }
+    // Mã hóa các secret template còn plaintext (RPC URL keys trong .env example/minimal) trước khi ghi.
+    let encrypted_legacy = encrypt_remaining_plaintext_secrets(&mut env)?;
+    if created || needs_token || encrypted_legacy {
         env.save_atomic(false)?;
     }
-    Ok(created || needs_token)
+    Ok(created || needs_token || encrypted_legacy)
 }
 
 /// Danh sách cặp được phép theo mạng (đồng bộ với UI `PAIR_CATALOG` và `config/allowlist.solana.json`).
@@ -325,13 +390,7 @@ pub const SOLANA_ALLOWED_PAIRS: &[&str] = &[
     "GLDX-USDT",
     "CRCLX-USDT",
 ];
-pub const ARBITRUM_ALLOWED_PAIRS: &[&str] = &[
-    "ETH-USDT",
-    "BTC-USDT",
-    "SOL-USDT",
-    "ARB-USDT",
-    "LINK-USDT",
-];
+pub const ARBITRUM_ALLOWED_PAIRS: &[&str] = &["ETH-USDT", "BTC-USDT"];
 // Không giới hạn cứng số cặp luân chuyển: người dùng được chọn tất cả cặp trong allowlist của mạng.
 
 pub fn allowed_pairs_for_network(network: &str) -> &'static [&'static str] {
@@ -545,33 +604,24 @@ pub fn load_settings_dto(env_path: &Path) -> SettingsDto {
         _ => "PAPER",
     };
 
-    let strategy_version = match env
-        .get("STRATEGY_VERSION")
-        .unwrap_or("V4")
-        .trim()
-        .to_uppercase()
-        .as_str()
-    {
-        "V2" => "V2",
-        "V3" => "V3",
-        _ => "V4",
+    // Legacy V2/V3 values are normalized safely to V4 on load (V4-only runtime).
+    let strategy_version = "V4";
+
+    let has_private_key = if network == "Solana" {
+        env_value_non_empty(&env, "SOLANA_PRIVATE_KEY")
+            || env_value_non_empty(&env, "PRIVATE_KEY")
+    } else {
+        env_value_non_empty(&env, "PRIVATE_KEY")
     };
 
-    let has_private_key = env
-        .get("PRIVATE_KEY")
-        .map(|k| !k.trim().is_empty())
-        .unwrap_or(false);
+    let has_tg_token = env_value_non_empty(&env, "TELEGRAM_BOT_TOKEN");
 
-    let has_tg_token = env
-        .get("TELEGRAM_BOT_TOKEN")
-        .map(|k| !k.trim().is_empty())
-        .unwrap_or(false);
-
-    let has_supabase_key = env
-        .get("SUPABASE_SERVICE_ROLE_KEY")
-        .map(|k| !k.trim().is_empty())
-        .unwrap_or(false);
-    let supabase_anon_key = env.get("SUPABASE_ANON_KEY").unwrap_or("").trim().to_string();
+    let has_supabase_key = env_value_non_empty(&env, "SUPABASE_SERVICE_ROLE_KEY");
+    let supabase_anon_key = env
+        .get("SUPABASE_ANON_KEY")
+        .unwrap_or("")
+        .trim()
+        .to_string();
     let has_supabase_anon_key = !supabase_anon_key.is_empty();
 
     let default_rpc = if network == "Solana" {
@@ -580,12 +630,29 @@ pub fn load_settings_dto(env_path: &Path) -> SettingsDto {
         "https://arbitrum-one-rpc.publicnode.com"
     };
 
-    let arb_rpc_primary = env
-        .get("ARB_RPC_PRIMARY")
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| env.get("RPC_URL_PRIMARY").filter(|s| !s.trim().is_empty()))
-        .unwrap_or("https://arbitrum-one-rpc.publicnode.com")
-        .to_string();
+    let arb_rpc_primary = first_non_empty_dto(&env, &["ARB_RPC_PRIMARY", "RPC_URL_PRIMARY"])
+        .unwrap_or_else(|| "https://arbitrum-one-rpc.publicnode.com".to_string());
+
+    let (rpc_primary, rpc_fallback) = if network == "Solana" {
+        let primary = first_non_empty_dto(&env, &["SOLANA_RPC_PRIMARY", "RPC_URL_PRIMARY"])
+            .unwrap_or_else(|| default_rpc.to_string());
+        let fallback = first_non_empty_dto(
+            &env,
+            &[
+                "SOLANA_RPC_FALLBACK_1",
+                "SOLANA_RPC_FALLBACK",
+                "RPC_URL_FALLBACK",
+                "SOLANA_RPC_FALLBACK_2",
+            ],
+        )
+        .unwrap_or_default();
+        (primary, fallback)
+    } else {
+        let primary = first_non_empty_dto(&env, &["RPC_URL_PRIMARY"])
+            .unwrap_or_else(|| default_rpc.to_string());
+        let fallback = first_non_empty_dto(&env, &["RPC_URL_FALLBACK"]).unwrap_or_default();
+        (primary, fallback)
+    };
 
     SettingsDto {
         network: network.to_string(),
@@ -593,11 +660,11 @@ pub fn load_settings_dto(env_path: &Path) -> SettingsDto {
         live_confirm: env.get("LIVE_CONFIRM").unwrap_or("").to_string(),
         wallet: env.get("WALLET_ADDRESS").unwrap_or("").to_string(),
         has_private_key,
-        rpc_primary: env.get("RPC_URL_PRIMARY").unwrap_or(default_rpc).to_string(),
-        rpc_fallback: env.get("RPC_URL_FALLBACK").unwrap_or("").to_string(),
+        rpc_primary,
+        rpc_fallback,
         host: env.get("DASHBOARD_HOST").unwrap_or("127.0.0.1").to_string(),
         port: env.get("DASHBOARD_PORT").unwrap_or("8787").to_string(),
-        token: env.get("DASHBOARD_AUTH_TOKEN").unwrap_or("").to_string(),
+        token: dto_secret_value(&env, "DASHBOARD_AUTH_TOKEN").unwrap_or_default(),
         tg_token: if has_tg_token {
             MASKED_KEY.to_string()
         } else {
@@ -623,14 +690,10 @@ pub fn load_settings_dto(env_path: &Path) -> SettingsDto {
         circuit_breaker_lock_h: env.get("CIRCUIT_BREAKER_LOCK_H").unwrap_or("72").to_string(),
         max_gas_usd_per_tx: env.get("MAX_GAS_USD_PER_TX").unwrap_or("0.025").to_string(),
         arb_rpc_primary,
-        arb_rpc_fallback_1: env
-            .get("ARB_RPC_FALLBACK_1")
-            .unwrap_or("https://arb1.arbitrum.io/rpc")
-            .to_string(),
-        arb_rpc_fallback_2: env
-            .get("ARB_RPC_FALLBACK_2")
-            .unwrap_or("https://1rpc.io/arb")
-            .to_string(),
+        arb_rpc_fallback_1: dto_secret_value(&env, "ARB_RPC_FALLBACK_1")
+            .unwrap_or_else(|| "https://arb1.arbitrum.io/rpc".to_string()),
+        arb_rpc_fallback_2: dto_secret_value(&env, "ARB_RPC_FALLBACK_2")
+            .unwrap_or_else(|| "https://1rpc.io/arb".to_string()),
         supabase_url: env.get("SUPABASE_URL").unwrap_or("").to_string(),
         supabase_service_role_key: if has_supabase_key {
             MASKED_KEY.to_string()
@@ -661,22 +724,12 @@ pub fn load_settings_dto(env_path: &Path) -> SettingsDto {
                 .unwrap_or_else(|_| default_pair_for_network(network))
                 .to_string()
         },
-        v3_strategy_profile: match env
-            .get("V3_STRATEGY_PROFILE")
-            .unwrap_or("HYBRID")
-            .trim()
-            .to_uppercase()
-            .as_str()
-        {
-            "TREND_ONLY" => "TREND_ONLY",
-            "GRID" | "SPOT_GRID" => "GRID",
-            _ => "HYBRID",
-        }
-        .to_string(),
+        // Legacy TREND_ONLY/GRID/SPOT_GRID/HYBRID normalized safely to canonical ROTATION_1D (V4-only runtime).
+        v3_strategy_profile: CANONICAL_V4_STRATEGY_PROFILE.to_string(),
         v4_target_vol_pct: env
             .get("V4_TARGET_VOL_PCT")
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or("18.0")
+            .unwrap_or("28.0")
             .to_string(),
         v4_kelly_fraction: env
             .get("V4_KELLY_FRACTION")
@@ -709,13 +762,17 @@ pub fn validate_and_save_settings(env_path: &Path, input: &SaveSettingsInput) ->
         other => return Err(format!("EXECUTION_MODE '{}' không hợp lệ", other)),
     };
 
-    let strategy_version = match input.strategy_version.trim().to_uppercase().as_str() {
+    let strategy_version = match input.strategy_version.trim().to_ascii_uppercase().as_str() {
         "" | "V4" => "V4",
-        "V3" => "V3",
-        "V2" => "V2",
+        other @ ("V2" | "V3") => {
+            return Err(format!(
+                "STRATEGY_VERSION '{}' đã ngừng hỗ trợ: chỉ chấp nhận V4",
+                other
+            ))
+        }
         other => {
             return Err(format!(
-                "STRATEGY_VERSION '{}' không hợp lệ (chỉ V4, V3 hoặc V2)",
+                "STRATEGY_VERSION '{}' không hợp lệ: chỉ chấp nhận V4",
                 other
             ))
         }
@@ -728,13 +785,17 @@ pub fn validate_and_save_settings(env_path: &Path, input: &SaveSettingsInput) ->
         validate_enabled_pairs_for_network(net, &input.enabled_pairs)?
     };
 
-    let v3_strategy_profile = match input.v3_strategy_profile.trim().to_uppercase().as_str() {
-        "" | "HYBRID" => "HYBRID",
-        "TREND_ONLY" => "TREND_ONLY",
-        "GRID" | "SPOT_GRID" => "GRID",
+    let v3_strategy_profile = match input.v3_strategy_profile.trim().to_ascii_uppercase().as_str() {
+        "" | "ROTATION_1D" => CANONICAL_V4_STRATEGY_PROFILE,
+        other @ ("HYBRID" | "TREND_ONLY" | "GRID" | "SPOT_GRID") => {
+            return Err(format!(
+                "V3_STRATEGY_PROFILE '{}' đã ngừng hỗ trợ: chỉ chấp nhận ROTATION_1D",
+                other
+            ))
+        }
         other => {
             return Err(format!(
-                "V3_STRATEGY_PROFILE '{}' không hợp lệ (chỉ HYBRID, TREND_ONLY hoặc GRID)",
+                "V3_STRATEGY_PROFILE '{}' không hợp lệ: chỉ chấp nhận ROTATION_1D",
                 other
             ))
         }
@@ -756,15 +817,41 @@ pub fn validate_and_save_settings(env_path: &Path, input: &SaveSettingsInput) ->
     }
 
     let priv_key_raw = input.private_key.trim();
+    let key_label = if net == "Solana" {
+        "SOLANA_PRIVATE_KEY"
+    } else {
+        "PRIVATE_KEY"
+    };
     let priv_key_plain: Option<String> = if priv_key_raw.is_empty() || is_masked_secret(priv_key_raw) {
         None
     } else if secret_store::is_dpapi(unquote_env_value(priv_key_raw)) {
         // Cho phép client gửi lại giá trị đã mã hóa: giải mã trong RAM chỉ để kiểm tra ví.
-        Some(decrypt_secret_for_use("PRIVATE_KEY", priv_key_raw)?)
+        Some(decrypt_secret_for_use(key_label, priv_key_raw)?)
     } else {
         Some(unquote_env_value(priv_key_raw).to_string())
     };
     let is_new_key = priv_key_plain.is_some();
+
+    // Khoá hiện có theo mạng: Solana đọc SOLANA_PRIVATE_KEY (fallback PRIVATE_KEY legacy);
+    // Arbitrum giữ PRIVATE_KEY. Giá trị trả về kèm tên khoá nguồn để migrate legacy Solana.
+    let existing_key_entry: Option<(&'static str, String)> = EnvFile::load(env_path).ok().and_then(|f| {
+        let key_names: &[&'static str] = if net == "Solana" {
+            &["SOLANA_PRIVATE_KEY", "PRIVATE_KEY"]
+        } else {
+            &["PRIVATE_KEY"]
+        };
+        key_names.iter().find_map(|key_name| {
+            f.get_raw(key_name)
+                .map(|raw| unquote_env_value(raw).trim().to_string())
+                .filter(|value| !value.is_empty())
+                .map(|value| (*key_name, value))
+        })
+    });
+    let existing_key_plain: Option<String> = match existing_key_entry.as_ref() {
+        Some((source_key, raw)) => Some(decrypt_secret_for_use(source_key, raw)?),
+        None => None,
+    };
+
     if let Some(new_key) = priv_key_plain.as_deref() {
         let derived = derive_address(net, new_key)
             .map_err(|e| format!("Khoá riêng không hợp lệ: {}", e))?;
@@ -782,16 +869,10 @@ pub fn validate_and_save_settings(env_path: &Path, input: &SaveSettingsInput) ->
                 derived, wallet
             ));
         }
-    } else if let Some(existing_raw) = EnvFile::load(env_path).ok().and_then(|f| {
-        f.get("PRIVATE_KEY")
-            .map(str::trim)
-            .filter(|k| !k.is_empty())
-            .map(str::to_string)
-    }) {
+    } else if let Some(existing_key) = existing_key_plain.as_deref() {
         // Khoá cũ có thể còn plaintext (file cũ) hoặc đã `dpapi:` — giải mã trong RAM rồi kiểm tra.
         // Fail-closed khi đổi mạng mà khoá cũ vẫn nằm trong .env: khoá phải dẫn xuất ra đúng ví mới.
-        let existing_key = decrypt_secret_for_use("PRIVATE_KEY", &existing_raw)?;
-        let derived = derive_address(net, &existing_key)
+        let derived = derive_address(net, existing_key)
             .map_err(|e| format!("Khoá riêng đang lưu không dùng được cho mạng {}: {}", net, e))?;
         if wallet.is_empty() || !is_same_address(net, &derived, wallet) {
             return Err(format!(
@@ -802,9 +883,19 @@ pub fn validate_and_save_settings(env_path: &Path, input: &SaveSettingsInput) ->
     }
 
     let rpc_primary = input.rpc_primary.trim();
-    validate_rpc_for_network(net, "RPC_URL_PRIMARY", rpc_primary)?;
+    let rpc_primary_label = if net == "Solana" {
+        "SOLANA_RPC_PRIMARY"
+    } else {
+        "RPC_URL_PRIMARY"
+    };
+    validate_rpc_for_network(net, rpc_primary_label, rpc_primary)?;
     let rpc_fallback = input.rpc_fallback.trim();
-    validate_rpc_for_network(net, "RPC_URL_FALLBACK", rpc_fallback)?;
+    let rpc_fallback_label = if net == "Solana" {
+        "SOLANA_RPC_FALLBACK_1"
+    } else {
+        "RPC_URL_FALLBACK"
+    };
+    validate_rpc_for_network(net, rpc_fallback_label, rpc_fallback)?;
     let arb_rpc_primary = input.arb_rpc_primary.trim();
     validate_rpc_for_network("Arbitrum One", "ARB_RPC_PRIMARY", arb_rpc_primary)?;
     let arb_rpc_fallback_1 = input.arb_rpc_fallback_1.trim();
@@ -823,7 +914,7 @@ pub fn validate_and_save_settings(env_path: &Path, input: &SaveSettingsInput) ->
 
     parse_u64_range("MAX_SLIPPAGE_BPS", &input.max_slippage_bps, 1, 5000)?;
     parse_u64_range("MAX_QUOTE_AGE_MS", &input.max_quote_age_ms, 500, 60000)?;
-    parse_u64_range("MAX_FEED_QUOTE_DEVIATION_BPS", &input.max_feed_dev_bps, 1, 5000)?;
+    parse_u64_range("MAX_FEED_QUOTE_DEVIATION_BPS", &input.max_feed_dev_bps, 10, 5000)?;
 
     parse_f64_range("V3_HARD_SL_BPS", &input.v3_hard_sl_bps, 50.0, 5000.0)?;
     parse_f64_range("V3_TRAIL_ACTIVATE_BPS", &input.v3_trail_activate_bps, 50.0, 5000.0)?;
@@ -870,17 +961,59 @@ pub fn validate_and_save_settings(env_path: &Path, input: &SaveSettingsInput) ->
     updates.insert("WALLET_ADDRESS".to_string(), wallet.to_string());
     if is_new_key {
         // Mã hóa DPAPI trước khi ghi; giá trị đã `dpapi:` được giữ nguyên (không mã hóa hai lần).
+        // Solana ghi SOLANA_PRIVATE_KEY; Arbitrum giữ PRIVATE_KEY.
         updates.insert(
-            "PRIVATE_KEY".to_string(),
-            protect_secret_for_storage("PRIVATE_KEY", priv_key_raw)?,
+            key_label.to_string(),
+            protect_secret_for_storage(key_label, priv_key_raw)?,
         );
+    } else if net == "Solana" {
+        // Legacy Solana dùng PRIVATE_KEY: migrate sang SOLANA_PRIVATE_KEY (giữ PRIVATE_KEY để
+        // tương thích ngược; clear_private_key sẽ xóa cả hai).
+        if let Some((source_key, _)) = existing_key_entry.as_ref() {
+            if *source_key == "PRIVATE_KEY" {
+                if let Some(existing_key) = existing_key_plain.as_deref() {
+                    updates.insert(
+                        "SOLANA_PRIVATE_KEY".to_string(),
+                        protect_secret_for_storage("SOLANA_PRIVATE_KEY", existing_key)?,
+                    );
+                }
+            }
+        }
     }
     updates.insert("LIVE_CONFIRM".to_string(), input.live_confirm.trim().to_string());
-    updates.insert("RPC_URL_PRIMARY".to_string(), rpc_primary.to_string());
-    updates.insert("RPC_URL_FALLBACK".to_string(), rpc_fallback.to_string());
-    updates.insert("ARB_RPC_PRIMARY".to_string(), arb_rpc_primary.to_string());
-    updates.insert("ARB_RPC_FALLBACK_1".to_string(), arb_rpc_fallback_1.to_string());
-    updates.insert("ARB_RPC_FALLBACK_2".to_string(), arb_rpc_fallback_2.to_string());
+    // RPC URL keys là secret keys (DPAPI). Generic RPC_URL_* luôn được đồng bộ theo mạng đang chọn
+    // để backend/legacy fallback không dùng lại endpoint của mạng khác.
+    let stored_rpc_primary = protect_secret_for_storage("RPC_URL_PRIMARY", rpc_primary)?;
+    let stored_rpc_fallback = protect_secret_for_storage("RPC_URL_FALLBACK", rpc_fallback)?;
+    updates.insert("RPC_URL_PRIMARY".to_string(), stored_rpc_primary);
+    updates.insert("RPC_URL_FALLBACK".to_string(), stored_rpc_fallback);
+    let clear_solana_fallback_2 = if net == "Solana" {
+        let stored_sol_primary = protect_secret_for_storage("SOLANA_RPC_PRIMARY", rpc_primary)?;
+        let stored_sol_fallback =
+            protect_secret_for_storage("SOLANA_RPC_FALLBACK_1", rpc_fallback)?;
+        updates.insert("SOLANA_RPC_PRIMARY".to_string(), stored_sol_primary);
+        updates.insert(
+            "SOLANA_RPC_FALLBACK_1".to_string(),
+            stored_sol_fallback.clone(),
+        );
+        // Đồng bộ alias legacy SOLANA_RPC_FALLBACK (không hậu tố) với fallback hiện tại.
+        updates.insert("SOLANA_RPC_FALLBACK".to_string(), stored_sol_fallback);
+        rpc_fallback.is_empty()
+    } else {
+        false
+    };
+    updates.insert(
+        "ARB_RPC_PRIMARY".to_string(),
+        protect_secret_for_storage("ARB_RPC_PRIMARY", arb_rpc_primary)?,
+    );
+    updates.insert(
+        "ARB_RPC_FALLBACK_1".to_string(),
+        protect_secret_for_storage("ARB_RPC_FALLBACK_1", arb_rpc_fallback_1)?,
+    );
+    updates.insert(
+        "ARB_RPC_FALLBACK_2".to_string(),
+        protect_secret_for_storage("ARB_RPC_FALLBACK_2", arb_rpc_fallback_2)?,
+    );
     updates.insert("SUPABASE_URL".to_string(), supabase_url.to_string());
     updates.insert("SUPABASE_ANON_KEY".to_string(), supabase_anon_key.to_string());
     updates.insert(
@@ -906,7 +1039,10 @@ pub fn validate_and_save_settings(env_path: &Path, input: &SaveSettingsInput) ->
     }
     updates.insert("DASHBOARD_HOST".to_string(), host.to_string());
     updates.insert("DASHBOARD_PORT".to_string(), port_num.to_string());
-    updates.insert("DASHBOARD_AUTH_TOKEN".to_string(), input.token.trim().to_string());
+    updates.insert(
+        "DASHBOARD_AUTH_TOKEN".to_string(),
+        protect_secret_for_storage("DASHBOARD_AUTH_TOKEN", input.token.trim())?,
+    );
 
     let tg_token = input.tg_token.trim();
     if !is_masked_secret(tg_token) {
@@ -975,7 +1111,7 @@ pub fn validate_and_save_settings(env_path: &Path, input: &SaveSettingsInput) ->
     updates.insert(
         "V4_TARGET_VOL_PCT".to_string(),
         if target_vol.is_empty() {
-            "18.0".to_string()
+            "28.0".to_string()
         } else {
             target_vol.to_string()
         },
@@ -998,21 +1134,13 @@ pub fn validate_and_save_settings(env_path: &Path, input: &SaveSettingsInput) ->
     }
 
     env.set_many(&updates);
+    if clear_solana_fallback_2 {
+        env.remove("SOLANA_RPC_FALLBACK_2");
+    }
 
     // Bảo đảm MỌI secret còn plaintext trong `.env` (kể cả SOLANA_PRIVATE_KEY không có trong form,
     // hoặc giá trị cũ được preserve khi UI gửi masked) đều được mã hóa DPAPI trước khi ghi.
-    // DASHBOARD_AUTH_TOKEN và RPC URL không nằm trong SECRET_KEYS nên không bị đụng tới.
-    for key in secret_store::SECRET_KEYS {
-        let Some(current) = env.get(key).map(str::trim).map(str::to_string) else {
-            continue;
-        };
-        let value = unquote_env_value(&current);
-        if value.is_empty() || is_masked_secret(value) || secret_store::is_dpapi(value) {
-            continue;
-        }
-        let stored = protect_secret_for_storage(key, value)?;
-        env.set(key, &stored);
-    }
+    encrypt_remaining_plaintext_secrets(&mut env)?;
 
     let backup = env.save_atomic(true)?;
     Ok(match backup {
@@ -1024,10 +1152,14 @@ pub fn validate_and_save_settings(env_path: &Path, input: &SaveSettingsInput) ->
 pub fn clear_private_key(env_path: &Path) -> Result<String, String> {
     let mut env = EnvFile::load(env_path)?;
     env.remove("PRIVATE_KEY");
+    env.remove("SOLANA_PRIVATE_KEY");
     let backup = env.save_atomic(true)?;
     Ok(match backup {
-        Some(p) => format!("Đã xoá PRIVATE_KEY khỏi .env (backup: {})", p.display()),
-        None => "Đã xoá PRIVATE_KEY khỏi .env".to_string(),
+        Some(p) => format!(
+            "Đã xoá PRIVATE_KEY và SOLANA_PRIVATE_KEY khỏi .env (backup: {})",
+            p.display()
+        ),
+        None => "Đã xoá PRIVATE_KEY và SOLANA_PRIVATE_KEY khỏi .env".to_string(),
     })
 }
 
@@ -1060,7 +1192,7 @@ mod tests {
             max_quote_age_ms: "5000".to_string(),
             max_feed_dev_bps: "150".to_string(),
             execution_mode: "PAPER".to_string(),
-            strategy_version: "V3".to_string(),
+            strategy_version: "V4".to_string(),
             v3_hard_sl_bps: "350".to_string(),
             v3_trail_activate_bps: "400".to_string(),
             v3_trail_distance_bps: "300".to_string(),
@@ -1077,8 +1209,8 @@ mod tests {
             v3_capital_mode: "AUTO".to_string(),
             v3_order_size_pct: "0.95".to_string(),
             v3_trading_pair: "ETH-USDT".to_string(),
-            v3_strategy_profile: "HYBRID".to_string(),
-            v4_target_vol_pct: "18.0".to_string(),
+            v3_strategy_profile: CANONICAL_V4_STRATEGY_PROFILE.to_string(),
+            v4_target_vol_pct: "28.0".to_string(),
             v4_kelly_fraction: "0.35".to_string(),
             solana_jito_enabled: "false".to_string(),
             enabled_pairs: "".to_string(),
@@ -1145,6 +1277,16 @@ mod tests {
         inp.max_slippage_bps = "99999".to_string();
         assert!(validate_and_save_settings(&path, &inp).is_err());
 
+        for bad_dev in ["1", "9", "NaN", "5001"] {
+            inp = base_input();
+            inp.max_feed_dev_bps = bad_dev.to_string();
+            let err = validate_and_save_settings(&path, &inp).unwrap_err();
+            assert!(err.contains("MAX_FEED_QUOTE_DEVIATION_BPS"), "{bad_dev}: {err}");
+        }
+        inp = base_input();
+        inp.max_feed_dev_bps = "10".to_string();
+        assert!(validate_and_save_settings(&path, &inp).is_ok());
+
         inp = base_input();
         inp.tg_token = "123:abc".to_string();
         inp.rpc_fallback = "https://fallback.example.com".to_string();
@@ -1157,18 +1299,29 @@ mod tests {
         // Secret được mã hóa DPAPI trước khi ghi .env; DTO chỉ trả masked.
         let stored_tg = EnvFile::load(&path)
             .unwrap()
-            .get("TELEGRAM_BOT_TOKEN")
+            .get_raw("TELEGRAM_BOT_TOKEN")
             .expect("TELEGRAM_BOT_TOKEN must be stored")
             .to_string();
         assert!(secret_store::is_dpapi(&stored_tg), "TELEGRAM_BOT_TOKEN phải được mã hóa DPAPI");
         assert!(!stored_tg.contains("123:abc"));
         assert_eq!(secret_store::unprotect_secret(&stored_tg).unwrap(), "123:abc");
+        let stored_rpc_fallback = EnvFile::load(&path)
+            .unwrap()
+            .get_raw("RPC_URL_FALLBACK")
+            .unwrap()
+            .to_string();
+        assert!(secret_store::is_dpapi(&stored_rpc_fallback), "RPC_URL_FALLBACK phải mã hóa DPAPI");
+        assert_eq!(
+            secret_store::unprotect_secret(&stored_rpc_fallback).unwrap(),
+            "https://fallback.example.com"
+        );
+        assert_eq!(dto_saved.rpc_fallback, "https://fallback.example.com");
 
         // Saving MASKED_KEY preserves existing encrypted TELEGRAM_BOT_TOKEN in .env
         inp.tg_token = MASKED_KEY.to_string();
         assert!(validate_and_save_settings(&path, &inp).is_ok());
         assert_eq!(
-            EnvFile::load(&path).unwrap().get("TELEGRAM_BOT_TOKEN"),
+            EnvFile::load(&path).unwrap().get_raw("TELEGRAM_BOT_TOKEN"),
             Some(stored_tg.as_str())
         );
 
@@ -1214,7 +1367,7 @@ mod tests {
         bad.supabase_url = "https://user:pass@evil.supabase.co".to_string();
         assert!(validate_and_save_settings(&path, &bad).is_err());
 
-        // Valid V3 + Cloud save with secret masking
+        // Valid V4 + Cloud save with secret masking
         let mut good = base_input();
         good.supabase_url = "https://demo.supabase.co/".to_string();
         good.supabase_service_role_key = "sb_secret_xyz".to_string();
@@ -1228,7 +1381,7 @@ mod tests {
 
         let dto = load_settings_dto(&path);
         assert_eq!(dto.execution_mode, "PAPER");
-        assert_eq!(dto.strategy_version, "V3");
+        assert_eq!(dto.strategy_version, "V4");
         assert_eq!(dto.supabase_url, "https://demo.supabase.co");
         assert_eq!(dto.supabase_service_role_key, MASKED_KEY);
         assert!(dto.has_supabase_key);
@@ -1237,7 +1390,7 @@ mod tests {
 
         let stored_sb = EnvFile::load(&path)
             .unwrap()
-            .get("SUPABASE_SERVICE_ROLE_KEY")
+            .get_raw("SUPABASE_SERVICE_ROLE_KEY")
             .expect("SUPABASE_SERVICE_ROLE_KEY must be stored")
             .to_string();
         assert!(secret_store::is_dpapi(&stored_sb), "SUPABASE_SERVICE_ROLE_KEY phải mã hóa DPAPI");
@@ -1248,7 +1401,7 @@ mod tests {
         good.supabase_service_role_key = MASKED_KEY.to_string();
         assert!(validate_and_save_settings(&path, &good).is_ok());
         assert_eq!(
-            EnvFile::load(&path).unwrap().get("SUPABASE_SERVICE_ROLE_KEY"),
+            EnvFile::load(&path).unwrap().get_raw("SUPABASE_SERVICE_ROLE_KEY"),
             Some(stored_sb.as_str())
         );
 
@@ -1339,22 +1492,30 @@ mod tests {
         bad.v3_strategy_profile = "AGGRESSIVE".to_string();
         assert!(validate_and_save_settings(&path, &bad).is_err());
 
+        // Legacy strategy profiles are rejected on save with a clear error.
+        for legacy in ["HYBRID", "TREND_ONLY", "GRID", "SPOT_GRID"] {
+            let mut legacy_inp = base_input();
+            legacy_inp.v3_strategy_profile = legacy.to_string();
+            let err = validate_and_save_settings(&path, &legacy_inp).unwrap_err();
+            assert!(err.contains("V3_STRATEGY_PROFILE"), "{legacy}: {err}");
+            assert!(err.contains("ROTATION_1D"), "{legacy}: {err}");
+        }
+
         let mut good = base_input();
         good.v3_trading_pair = "BTC-USDT".to_string();
-        good.v3_strategy_profile = "TREND_ONLY".to_string();
+        good.v3_strategy_profile = "ROTATION_1D".to_string();
         assert!(validate_and_save_settings(&path, &good).is_ok());
 
         let dto = load_settings_dto(&path);
         assert_eq!(dto.v3_trading_pair, "BTC-USDT");
-        assert_eq!(dto.v3_strategy_profile, "TREND_ONLY");
+        assert_eq!(dto.v3_strategy_profile, "ROTATION_1D");
 
-        good.v3_trading_pair = "SOL-USDT".to_string();
-        good.v3_strategy_profile = "GRID".to_string();
+        good.v3_strategy_profile = "".to_string();
         assert!(validate_and_save_settings(&path, &good).is_ok());
 
         let dto_grid = load_settings_dto(&path);
-        assert_eq!(dto_grid.v3_trading_pair, "SOL-USDT");
-        assert_eq!(dto_grid.v3_strategy_profile, "GRID");
+        assert_eq!(dto_grid.v3_trading_pair, "BTC-USDT");
+        assert_eq!(dto_grid.v3_strategy_profile, "ROTATION_1D");
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
@@ -1363,18 +1524,28 @@ mod tests {
     fn test_v4_defaults_and_legacy_env_backward_compatibility() {
         let path = temp_env_path("v4_defaults");
 
-        // Legacy V3 .env missing STRATEGY_VERSION and all V4 keys -> defaults to V4
+        // Legacy V3 .env missing STRATEGY_VERSION and all V4 keys -> defaults to V4 / 28.0
         fs::write(&path, "NETWORK=Arbitrum One\nMODE=PAPER\n").unwrap();
         let dto_missing = load_settings_dto(&path);
         assert_eq!(dto_missing.strategy_version, "V4");
-        assert_eq!(dto_missing.v4_target_vol_pct, "18.0");
+        assert_eq!(dto_missing.v3_strategy_profile, "ROTATION_1D");
+        assert_eq!(dto_missing.v4_target_vol_pct, "28.0");
         assert_eq!(dto_missing.v4_kelly_fraction, "0.35");
         assert!(!dto_missing.solana_jito_enabled);
 
-        // Explicit STRATEGY_VERSION=V3 is preserved
-        fs::write(&path, "NETWORK=Arbitrum One\nMODE=PAPER\nSTRATEGY_VERSION=V3\n").unwrap();
-        let dto_v3 = load_settings_dto(&path);
-        assert_eq!(dto_v3.strategy_version, "V3");
+        // Legacy V2/V3/HYBRID/TREND_ONLY/GRID values normalize safely to V4/ROTATION_1D on load.
+        for legacy_env in [
+            "NETWORK=Arbitrum One\nMODE=PAPER\nSTRATEGY_VERSION=V3\n",
+            "NETWORK=Arbitrum One\nMODE=PAPER\nSTRATEGY_VERSION=V2\nV3_STRATEGY_PROFILE=TREND_ONLY\n",
+            "NETWORK=Arbitrum One\nMODE=PAPER\nV3_STRATEGY_PROFILE=HYBRID\n",
+            "NETWORK=Arbitrum One\nMODE=PAPER\nV3_STRATEGY_PROFILE=GRID\n",
+            "NETWORK=Arbitrum One\nMODE=PAPER\nV3_STRATEGY_PROFILE=SPOT_GRID\n",
+        ] {
+            fs::write(&path, legacy_env).unwrap();
+            let dto_legacy = load_settings_dto(&path);
+            assert_eq!(dto_legacy.strategy_version, "V4", "{legacy_env}");
+            assert_eq!(dto_legacy.v3_strategy_profile, "ROTATION_1D", "{legacy_env}");
+        }
 
         // Legacy JSON SaveSettingsInput omitting V4 fields defaults cleanly
         let legacy_json = r#"{
@@ -1396,7 +1567,7 @@ mod tests {
         }"#;
         let parsed: SaveSettingsInput = serde_json::from_str(legacy_json).unwrap();
         assert_eq!(parsed.strategy_version, "V4");
-        assert_eq!(parsed.v4_target_vol_pct, "18.0");
+        assert_eq!(parsed.v4_target_vol_pct, "28.0");
         assert_eq!(parsed.v4_kelly_fraction, "0.35");
         assert_eq!(parsed.solana_jito_enabled, "false");
 
@@ -1407,11 +1578,13 @@ mod tests {
     fn test_v4_strategy_version_vol_kelly_jito_validation_and_persistence() {
         let path = temp_env_path("v4_persist");
 
-        // Reject invalid strategy versions
-        for invalid_ver in ["V1", "V5"] {
+        // Reject invalid/legacy strategy versions: only V4 is accepted.
+        for invalid_ver in ["V1", "V2", "V3", "V5"] {
             let mut bad = base_input();
             bad.strategy_version = invalid_ver.to_string();
-            assert!(validate_and_save_settings(&path, &bad).is_err());
+            let err = validate_and_save_settings(&path, &bad).unwrap_err();
+            assert!(err.contains("STRATEGY_VERSION"), "{invalid_ver}: {err}");
+            assert!(err.contains("V4"), "{invalid_ver}: {err}");
         }
 
         // Reject invalid V4_TARGET_VOL_PCT
@@ -1433,12 +1606,8 @@ mod tests {
         bad_jito.solana_jito_enabled = "maybe".to_string();
         assert!(validate_and_save_settings(&path, &bad_jito).is_err());
 
-        // Accept V2, V3, V4 and bool/string jito deserialization
+        // Accept V4 and bool/string jito deserialization
         let mut good = base_input();
-        good.strategy_version = "V2".to_string();
-        assert!(validate_and_save_settings(&path, &good).is_ok());
-        assert_eq!(load_settings_dto(&path).strategy_version, "V2");
-
         good.strategy_version = "V4".to_string();
         good.v4_target_vol_pct = "22.5".to_string();
         good.v4_kelly_fraction = "0.40".to_string();
@@ -1450,6 +1619,7 @@ mod tests {
         assert_eq!(env.get("V4_TARGET_VOL_PCT"), Some("22.5"));
         assert_eq!(env.get("V4_KELLY_FRACTION"), Some("0.40"));
         assert_eq!(env.get("SOLANA_JITO_ENABLED"), Some("true"));
+        assert_eq!(env.get("V3_STRATEGY_PROFILE"), Some("ROTATION_1D"));
 
         let dto = load_settings_dto(&path);
         assert_eq!(dto.strategy_version, "V4");
@@ -1532,6 +1702,15 @@ mod tests {
         assert_eq!(dto.enabled_pairs, "CBBTC-USDT,NVDAX-USDT,SPCX-USDT,ANT-USDT");
         assert_eq!(dto.token.len(), 32);
         assert_eq!(dto.max_slippage_bps, "50");
+        assert_eq!(dto.v4_target_vol_pct, "28.0");
+        let stored_token = EnvFile::load(&env_path)
+            .unwrap()
+            .get_raw("DASHBOARD_AUTH_TOKEN")
+            .unwrap()
+            .to_string();
+        assert!(secret_store::is_dpapi(&stored_token), "token first-run phải lưu dạng dpapi");
+        assert!(!stored_token.contains(&dto.token));
+        assert_eq!(secret_store::unprotect_secret(&stored_token).unwrap(), dto.token);
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -1559,7 +1738,7 @@ mod tests {
             assert!(!path.exists());
         }
 
-        // Arbitrum One + Solana-only pairs MUST be rejected.
+        // Arbitrum One + Solana-only / non-executable pairs MUST be rejected.
         for bad_pair in [
             "CBBTC-USDT",
             "NVDAX-USDT",
@@ -1568,6 +1747,9 @@ mod tests {
             "AAPLX-USDT",
             "TSLAX-USDT",
             "CRCLX-USDT",
+            "SOL-USDT",
+            "ARB-USDT",
+            "LINK-USDT",
             "DOGE-USDT",
         ] {
             let mut inp = base_input();
@@ -1601,11 +1783,11 @@ mod tests {
 
         // Arbitrum: lowercase + duplicates + spaces normalize to canonical deduped list.
         let mut inp = base_input();
-        inp.enabled_pairs = " eth-usdt, btc-usdt ,ETH-USDT, arb-usdt, BTC-USDT ".to_string();
+        inp.enabled_pairs = " eth-usdt, btc-usdt ,ETH-USDT, eth-usdt ".to_string();
         assert!(validate_and_save_settings(&path, &inp).is_ok());
         assert_eq!(
             EnvFile::load(&path).unwrap().get("ENABLED_PAIRS"),
-            Some("ETH-USDT,BTC-USDT,ARB-USDT")
+            Some("ETH-USDT,BTC-USDT")
         );
 
         // Empty / whitespace-only input MUST NOT overwrite existing ENABLED_PAIRS.
@@ -1614,16 +1796,19 @@ mod tests {
             assert!(validate_and_save_settings(&path, &inp).is_ok());
             assert_eq!(
                 EnvFile::load(&path).unwrap().get("ENABLED_PAIRS"),
-                Some("ETH-USDT,BTC-USDT,ARB-USDT"),
+                Some("ETH-USDT,BTC-USDT"),
                 "empty input {empty:?} must keep existing value"
             );
         }
 
-        // Cross-network / unknown / alias pairs rejected and existing .env left intact.
+        // Cross-network / unknown / alias pairs (kể cả SOL/ARB/LINK không còn trên Arbitrum) rejected.
         for bad_pairs in [
             "ETH-USDT,CBBTC-USDT",
             "ETH-USDT,NVDAX-USDT",
             "SOL-USDT,SPCX-USDT",
+            "ETH-USDT,SOL-USDT",
+            "ETH-USDT,ARB-USDT",
+            "ETH-USDT,LINK-USDT",
             "ETH-USDT,DOGE-USDT",
             "ETH-USDT,SPCX-USDC",
         ] {
@@ -1634,7 +1819,7 @@ mod tests {
             assert!(err.contains("không được phép trên mạng Arbitrum One"), "{bad_pairs}: {err}");
             assert_eq!(
                 EnvFile::load(&path).unwrap().get("ENABLED_PAIRS"),
-                Some("ETH-USDT,BTC-USDT,ARB-USDT")
+                Some("ETH-USDT,BTC-USDT")
             );
         }
 
@@ -1719,10 +1904,7 @@ mod tests {
             validate_enabled_pairs_for_network("Solana", &all_sol).unwrap().len(),
             SOLANA_ALLOWED_PAIRS.len()
         );
-        assert_eq!(
-            ARBITRUM_ALLOWED_PAIRS,
-            &["ETH-USDT", "BTC-USDT", "SOL-USDT", "ARB-USDT", "LINK-USDT"]
-        );
+        assert_eq!(ARBITRUM_ALLOWED_PAIRS, &["ETH-USDT", "BTC-USDT"]);
     }
 
     #[test]
@@ -1777,8 +1959,9 @@ mod tests {
             ("SOLANA_PRIVATE_KEY", "solana-legacy-plain-secret"),
             ("TELEGRAM_BOT_TOKEN", "123:tg-plain-secret"),
             ("SUPABASE_SERVICE_ROLE_KEY", "sb_secret_plain_key"),
+            ("DASHBOARD_AUTH_TOKEN", "0123456789abcdef0123456789abcdef"),
         ] {
-            let stored = env.get(key).unwrap_or_else(|| panic!("{key} must be stored"));
+            let stored = env.get_raw(key).unwrap_or_else(|| panic!("{key} must be stored"));
             assert!(
                 secret_store::is_dpapi(stored),
                 "{key} phải được mã hóa dpapi:<base64>, nhận: {}",
@@ -1791,17 +1974,22 @@ mod tests {
                 "{key} roundtrip DPAPI"
             );
         }
+        // RPC URL keys giờ cũng là secret-store keys ⇒ mã hóa DPAPI.
+        for (key, expected_plain) in [
+            ("RPC_URL_PRIMARY", "https://arb1.arbitrum.io/rpc"),
+            ("ARB_RPC_PRIMARY", "https://arb1.arbitrum.io/rpc"),
+            ("ARB_RPC_FALLBACK_1", "https://arbitrum-one-rpc.publicnode.com"),
+            ("ARB_RPC_FALLBACK_2", "https://1rpc.io/arb"),
+        ] {
+            let stored = env
+                .get_raw(key)
+                .unwrap_or_else(|| panic!("{key} must be stored"));
+            assert!(secret_store::is_dpapi(stored), "{key} phải mã hóa DPAPI");
+            assert!(!stored.contains(expected_plain), "{key} không được chứa plaintext");
+            assert_eq!(secret_store::unprotect_secret(stored).unwrap(), expected_plain);
+        }
 
-        // Token dashboard và RPC URL KHÔNG phải secret-store keys ⇒ không bị mã hóa.
-        assert_eq!(
-            env.get("DASHBOARD_AUTH_TOKEN"),
-            Some("0123456789abcdef0123456789abcdef")
-        );
-        assert!(!secret_store::is_dpapi(env.get("DASHBOARD_AUTH_TOKEN").unwrap()));
-        assert_eq!(env.get("RPC_URL_PRIMARY"), Some("https://arb1.arbitrum.io/rpc"));
-        assert!(!secret_store::is_dpapi(env.get("RPC_URL_PRIMARY").unwrap()));
-
-        // DTO không bao giờ trả plaintext secret hoặc ciphertext.
+        // DTO giải mã token/RPC trong RAM để UI/auth dùng được, không trả ciphertext.
         let dto = load_settings_dto(&path);
         assert!(dto.has_private_key);
         assert!(dto.has_tg_token);
@@ -1809,6 +1997,7 @@ mod tests {
         assert_eq!(dto.tg_token, MASKED_KEY);
         assert_eq!(dto.supabase_service_role_key, MASKED_KEY);
         assert_eq!(dto.token, "0123456789abcdef0123456789abcdef");
+        assert_eq!(dto.rpc_primary, "https://arb1.arbitrum.io/rpc");
         let dto_json = serde_json::to_string(&dto).unwrap();
         for plain in [
             secret_key,
@@ -1831,7 +2020,7 @@ mod tests {
         fs::write(
             &path,
             format!(
-                "NETWORK=Arbitrum One\r\nMODE=PAPER\r\nWALLET_ADDRESS=0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf\r\nPRIVATE_KEY={secret_key}\r\nSOLANA_PRIVATE_KEY=legacy-sol-secret\r\nTELEGRAM_BOT_TOKEN=123:legacy-tg\r\nDASHBOARD_AUTH_TOKEN=legacy-dashboard-token\r\n"
+                "NETWORK=Arbitrum One\r\nMODE=PAPER\r\nWALLET_ADDRESS=0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf\r\nPRIVATE_KEY={secret_key}\r\nSOLANA_PRIVATE_KEY=legacy-sol-secret\r\nTELEGRAM_BOT_TOKEN=123:legacy-tg\r\nDASHBOARD_AUTH_TOKEN=legacy-dashboard-token\r\nRPC_URL_PRIMARY=https://arb1.arbitrum.io/rpc\r\n"
             ),
         )
         .unwrap();
@@ -1850,17 +2039,15 @@ mod tests {
             ("PRIVATE_KEY", secret_key),
             ("SOLANA_PRIVATE_KEY", "legacy-sol-secret"),
             ("TELEGRAM_BOT_TOKEN", "123:legacy-tg"),
+            ("DASHBOARD_AUTH_TOKEN", "legacy-dashboard-token"),
+            ("RPC_URL_PRIMARY", "https://arb1.arbitrum.io/rpc"),
         ] {
-            let stored = env_after.get(key).unwrap();
+            let stored = env_after.get_raw(key).unwrap();
             assert!(secret_store::is_dpapi(stored), "{key} phải được mã hóa");
             assert_eq!(secret_store::unprotect_secret(stored).unwrap(), expected_plain);
         }
-        assert_eq!(
-            env_after.get("DASHBOARD_AUTH_TOKEN"),
-            Some("legacy-dashboard-token")
-        );
-        let stored_private = env_after.get("PRIVATE_KEY").unwrap().to_string();
-        let stored_tg = env_after.get("TELEGRAM_BOT_TOKEN").unwrap().to_string();
+        let stored_private = env_after.get_raw("PRIVATE_KEY").unwrap().to_string();
+        let stored_tg = env_after.get_raw("TELEGRAM_BOT_TOKEN").unwrap().to_string();
 
         // Lưu lại khi UI gửi masked/****: giải mã DPAPI để validate ví, không mã hóa lại (idempotent).
         for masked in [MASKED_KEY, "****"] {
@@ -1868,8 +2055,8 @@ mod tests {
             inp.tg_token = masked.to_string();
             assert!(validate_and_save_settings(&path, &inp).is_ok());
             let env_again = EnvFile::load(&path).unwrap();
-            assert_eq!(env_again.get("PRIVATE_KEY"), Some(stored_private.as_str()));
-            assert_eq!(env_again.get("TELEGRAM_BOT_TOKEN"), Some(stored_tg.as_str()));
+            assert_eq!(env_again.get_raw("PRIVATE_KEY"), Some(stored_private.as_str()));
+            assert_eq!(env_again.get_raw("TELEGRAM_BOT_TOKEN"), Some(stored_tg.as_str()));
         }
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
@@ -1901,7 +2088,7 @@ mod tests {
         inp.tg_token = protected.clone();
         assert!(validate_and_save_settings(&path, &inp).is_ok());
         assert_eq!(
-            EnvFile::load(&path).unwrap().get("TELEGRAM_BOT_TOKEN"),
+            EnvFile::load(&path).unwrap().get_raw("TELEGRAM_BOT_TOKEN"),
             Some(protected.as_str())
         );
 
@@ -1930,6 +2117,225 @@ mod tests {
             Some(broken),
             "failed validation must not rewrite .env"
         );
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    fn solana_key_and_wallet() -> (String, String) {
+        let key = bs58::encode([7u8; 32]).into_string();
+        let wallet = derive_address("Solana", &key).unwrap();
+        (key, wallet)
+    }
+
+    #[test]
+    fn test_solana_network_syncs_solana_key_rpc_dpapi_and_clear_removes_both() {
+        let path = temp_env_path("solana_sync");
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            "NETWORK=Solana\r\nMODE=PAPER\r\nSOLANA_RPC_FALLBACK_2=https://sol-fb2.example/LEGACY_SECRET\r\n",
+        )
+        .unwrap();
+
+        let (sol_key, sol_wallet) = solana_key_and_wallet();
+        let token = "fedcba9876543210fedcba9876543210";
+        let primary = "https://api.mainnet-beta.solana.com";
+        let fallback = "https://solana-rpc.publicnode.com";
+        let mut inp = base_input();
+        inp.network = "Solana".to_string();
+        inp.wallet = sol_wallet.clone();
+        inp.private_key = sol_key.clone();
+        inp.rpc_primary = primary.to_string();
+        inp.rpc_fallback = fallback.to_string();
+        inp.token = token.to_string();
+        inp.v3_trading_pair = "CBBTC-USDT".to_string();
+
+        assert!(validate_and_save_settings(&path, &inp).is_ok());
+        let env = EnvFile::load(&path).unwrap();
+        let raw_sol_key = env.get_raw("SOLANA_PRIVATE_KEY").expect("SOLANA_PRIVATE_KEY").to_string();
+        assert!(secret_store::is_dpapi(&raw_sol_key));
+        assert!(!raw_sol_key.contains(&sol_key));
+        assert_eq!(secret_store::unprotect_secret(&raw_sol_key).unwrap(), sol_key);
+        assert_eq!(env.get_raw("PRIVATE_KEY"), None, "Solana không ghi nhầm PRIVATE_KEY");
+
+        for (key, expected_plain) in [
+            ("SOLANA_RPC_PRIMARY", primary),
+            ("SOLANA_RPC_FALLBACK_1", fallback),
+            ("SOLANA_RPC_FALLBACK", fallback),
+            ("RPC_URL_PRIMARY", primary),
+            ("RPC_URL_FALLBACK", fallback),
+            ("DASHBOARD_AUTH_TOKEN", token),
+            ("SOLANA_RPC_FALLBACK_2", "https://sol-fb2.example/LEGACY_SECRET"),
+        ] {
+            let stored = env.get_raw(key).unwrap_or_else(|| panic!("{key} must be stored"));
+            assert!(secret_store::is_dpapi(stored), "{key} phải mã hóa DPAPI");
+            assert!(!stored.contains(expected_plain), "{key} không được chứa plaintext");
+            assert_eq!(secret_store::unprotect_secret(stored).unwrap(), expected_plain);
+        }
+
+        let dto = load_settings_dto(&path);
+        assert_eq!(dto.network, "Solana");
+        assert!(dto.has_private_key);
+        assert_eq!(dto.rpc_primary, primary);
+        assert_eq!(dto.rpc_fallback, fallback);
+        assert_eq!(dto.token, token);
+
+        // Xoá fallback ⇒ xoá luôn fallback_2 cũ để backend không dùng lại endpoint stale.
+        inp.rpc_fallback = "".to_string();
+        assert!(validate_and_save_settings(&path, &inp).is_ok());
+        let env_no_fb = EnvFile::load(&path).unwrap();
+        assert_eq!(env_no_fb.get_raw("SOLANA_RPC_FALLBACK_2"), None);
+        assert_eq!(env_no_fb.get_raw("SOLANA_RPC_FALLBACK_1"), Some(""));
+        assert_eq!(load_settings_dto(&path).rpc_fallback, "");
+
+        // clear_private_key xoá cả PRIVATE_KEY và SOLANA_PRIVATE_KEY.
+        fs::write(
+            &path,
+            format!(
+                "NETWORK=Solana\r\nPRIVATE_KEY=legacy-arb-placeholder\r\nSOLANA_PRIVATE_KEY={raw_sol_key}\r\n"
+            ),
+        )
+        .unwrap();
+        assert!(clear_private_key(&path).is_ok());
+        let env_cleared = EnvFile::load(&path).unwrap();
+        assert_eq!(env_cleared.get_raw("PRIVATE_KEY"), None);
+        assert_eq!(env_cleared.get_raw("SOLANA_PRIVATE_KEY"), None);
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn test_solana_legacy_env_keys_are_read_and_migrated_without_failing() {
+        let path = temp_env_path("solana_legacy");
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let (sol_key, sol_wallet) = solana_key_and_wallet();
+        let token = "legacy-token-0123456789abcdef";
+        let primary = "https://api.mainnet-beta.solana.com";
+        let fallback = "https://solana-rpc.publicnode.com";
+        fs::write(
+            &path,
+            format!(
+                "NETWORK=Solana\r\nMODE=PAPER\r\nWALLET_ADDRESS={sol_wallet}\r\nPRIVATE_KEY={sol_key}\r\nRPC_URL_PRIMARY={primary}\r\nSOLANA_RPC_FALLBACK={fallback}\r\nDASHBOARD_AUTH_TOKEN={token}\r\n"
+            ),
+        )
+        .unwrap();
+
+        let dto = load_settings_dto(&path);
+        assert_eq!(dto.network, "Solana");
+        assert!(dto.has_private_key, "fallback PRIVATE_KEY phải được đọc cho Solana");
+        assert_eq!(dto.rpc_primary, primary, "fallback RPC_URL_PRIMARY");
+        assert_eq!(dto.rpc_fallback, fallback, "fallback SOLANA_RPC_FALLBACK");
+        assert_eq!(dto.token, token);
+
+        let mut inp = base_input();
+        inp.network = "Solana".to_string();
+        inp.wallet = sol_wallet;
+        inp.private_key = MASKED_KEY.to_string();
+        inp.rpc_primary = dto.rpc_primary.clone();
+        inp.rpc_fallback = dto.rpc_fallback.clone();
+        inp.token = dto.token.clone();
+        inp.v3_trading_pair = "CBBTC-USDT".to_string();
+        assert!(validate_and_save_settings(&path, &inp).is_ok());
+
+        let env = EnvFile::load(&path).unwrap();
+        for (key, expected_plain) in [
+            ("SOLANA_PRIVATE_KEY", sol_key.as_str()),
+            ("SOLANA_RPC_PRIMARY", primary),
+            ("SOLANA_RPC_FALLBACK_1", fallback),
+            ("DASHBOARD_AUTH_TOKEN", token),
+        ] {
+            let stored = env.get_raw(key).unwrap_or_else(|| panic!("{key} must be stored"));
+            assert!(secret_store::is_dpapi(stored), "{key} phải mã hóa DPAPI");
+            assert_eq!(secret_store::unprotect_secret(stored).unwrap(), expected_plain);
+        }
+        // Legacy PRIVATE_KEY vẫn được giữ và mã hóa DPAPI (clear_private_key sẽ xoá cả hai).
+        let raw_legacy = env.get_raw("PRIVATE_KEY").expect("legacy PRIVATE_KEY preserved");
+        assert!(secret_store::is_dpapi(raw_legacy));
+        assert_eq!(secret_store::unprotect_secret(raw_legacy).unwrap(), sol_key);
+
+        let dto_after = load_settings_dto(&path);
+        assert_eq!(dto_after.rpc_primary, primary);
+        assert_eq!(dto_after.rpc_fallback, fallback);
+        assert_eq!(dto_after.token, token);
+        assert!(dto_after.has_private_key);
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn test_token_and_rpc_dpapi_roundtrip_and_backup_never_leaks_plaintext() {
+        let path = temp_env_path("dpapi_backup_roundtrip");
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let secret_key = "0000000000000000000000000000000000000000000000000000000000000001";
+        let wallet = "0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf";
+        let token = "plain-token-0123456789abcdef";
+        let rpc_primary = "https://arb1.arbitrum.io/rpc?key=PLAIN_PRIMARY_KEY";
+        let rpc_fallback = "https://fallback.example/rpc?key=PLAIN_FALLBACK_KEY";
+        let tg = "123:plain-tg-token";
+        let sol_rpc = "https://sol.example/rpc?key=PLAIN_SOLANA_KEY";
+        fs::write(
+            &path,
+            format!(
+                "NETWORK=Arbitrum One\r\nMODE=PAPER\r\nWALLET_ADDRESS={wallet}\r\nPRIVATE_KEY={secret_key}\r\nDASHBOARD_AUTH_TOKEN={token}\r\nRPC_URL_PRIMARY={rpc_primary}\r\nRPC_URL_FALLBACK={rpc_fallback}\r\nTELEGRAM_BOT_TOKEN={tg}\r\nSOLANA_RPC_PRIMARY={sol_rpc}\r\n"
+            ),
+        )
+        .unwrap();
+
+        let mut inp = base_input();
+        inp.wallet = wallet.to_string();
+        inp.private_key = MASKED_KEY.to_string();
+        inp.token = token.to_string();
+        inp.rpc_primary = rpc_primary.to_string();
+        inp.rpc_fallback = rpc_fallback.to_string();
+        inp.tg_token = MASKED_KEY.to_string();
+        assert!(validate_and_save_settings(&path, &inp).is_ok());
+
+        let env = EnvFile::load(&path).unwrap();
+        for (key, expected_plain) in [
+            ("DASHBOARD_AUTH_TOKEN", token),
+            ("RPC_URL_PRIMARY", rpc_primary),
+            ("RPC_URL_FALLBACK", rpc_fallback),
+            ("PRIVATE_KEY", secret_key),
+            ("TELEGRAM_BOT_TOKEN", tg),
+            ("SOLANA_RPC_PRIMARY", sol_rpc),
+        ] {
+            let stored = env.get_raw(key).unwrap_or_else(|| panic!("{key} must be stored"));
+            assert!(secret_store::is_dpapi(stored), "{key} phải mã hóa DPAPI");
+            assert!(!stored.contains(expected_plain), "{key} lộ plaintext");
+            assert_eq!(secret_store::unprotect_secret(stored).unwrap(), expected_plain);
+        }
+
+        let dto = load_settings_dto(&path);
+        assert_eq!(dto.token, token);
+        assert_eq!(dto.rpc_primary, rpc_primary);
+        assert_eq!(dto.rpc_fallback, rpc_fallback);
+        assert_eq!(dto.tg_token, MASKED_KEY);
+
+        // Backup tạo bởi save_atomic không được chứa plaintext của bất kỳ secret nào.
+        let backup_path = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(".env.bak."))
+            })
+            .expect("phải có backup .env.bak.*");
+        let backup_text = fs::read_to_string(&backup_path).unwrap();
+        for plain in [secret_key, token, rpc_primary, rpc_fallback, tg, sol_rpc] {
+            assert!(!backup_text.contains(plain), "backup lộ plaintext: {plain}");
+        }
+        assert!(
+            engine::secret_store::detect_plaintext_secrets_in_text(&backup_text).is_empty(),
+            "backup phải sạch plaintext"
+        );
+        let backup_decrypted = engine::secret_store::decrypt_env_text(&backup_text).unwrap();
+        assert!(backup_decrypted.contains(&format!("DASHBOARD_AUTH_TOKEN={token}")));
+        assert!(backup_decrypted.contains(&format!("RPC_URL_PRIMARY={rpc_primary}")));
+
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }

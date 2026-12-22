@@ -6,7 +6,8 @@
 //! - Token **chỉ** đi qua header `Authorization: Bearer <token>` (khớp `bearerFromHeader` của oracle):
 //!   KHÔNG đọc `?token=`/`?auth=` ⇒ token không rơi vào URL/lịch sử/log. So sánh **hằng thời gian**.
 //! - `/health` miễn token và **không** chứa thông tin nhạy cảm.
-//! - Không route nào ghi DB; mọi đọc SQLite đi qua `engine::dashboard::store` (mở `READ_ONLY`).
+//! - Đọc SQLite đi qua `engine::dashboard::store` (mở `READ_ONLY`); ghi DB chỉ qua `engine::db`
+//!   (cấu hình runtime, reset paper) — không viết SQL rời rạc trong handler.
 //!
 //! ## Vì sao mọi việc nặng chạy trong `spawn_blocking`
 //! `engine::chain` (Alloy) và [`crate::feeds::Feeds`] là façade **ĐỒNG BỘ** (tự `block_on`). Gọi chúng
@@ -59,13 +60,12 @@ pub const SOLANA_ALLOWED_PAIRS: &[&str] = &[
     "GLDX-USDT",
     "CRCLX-USDT",
 ];
-pub const ARBITRUM_ALLOWED_PAIRS: &[&str] = &[
-    "ETH-USDT",
-    "BTC-USDT",
-    "SOL-USDT",
-    "ARB-USDT",
-    "LINK-USDT",
-];
+/// Arbitrum chỉ có thanh khoản execution cho WETH/USDT0 và WBTC/USDT0
+/// (khớp `config/allowlist.arbitrum.json` + `engine::v4_symbol_map`).
+pub const ARBITRUM_ALLOWED_PAIRS: &[&str] = &["ETH-USDT", "BTC-USDT"];
+
+/// Hồ sơ chiến lược canonical của runtime V4 (luôn xoay vòng 1D; đã bỏ nhãn legacy `HYBRID`).
+pub const CANONICAL_V4_STRATEGY_PROFILE: &str = "ROTATION_1D";
 
 pub fn network_is_solana(raw: &str) -> bool {
     matches!(
@@ -117,7 +117,7 @@ pub struct V3RuntimeOverrides {
     pub strategy_version: String,
     pub network: String,
     pub trading_pair: String,
-    /// Legacy label kept for backward-compatible payloads/DB rows; runtime always runs V4 rotation.
+    /// Canonical V4 strategy profile (runtime always runs V4 rotation 1D; legacy `HYBRID` is ignored).
     pub strategy_profile: String,
     pub strategy_profile_label: String,
     pub capital_mode: engine::legacy_v3::CapitalMode,
@@ -134,18 +134,7 @@ pub struct V3RuntimeOverrides {
 impl V3RuntimeOverrides {
     pub fn from_env_map(env: &BTreeMap<String, String>) -> Self {
         let cfg = engine::legacy_v3::LegacyRuntimeConfig::from_env(env);
-        let strategy_version = env
-            .get("STRATEGY_VERSION")
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .map(|s| {
-                if s.eq_ignore_ascii_case("V3") {
-                    "V3".to_string()
-                } else {
-                    "V4".to_string()
-                }
-            })
-            .unwrap_or_else(|| "V4".to_string());
+        let strategy_version = "V4".to_string();
         let net = engine::config::Network::parse(
             env.get("NETWORK").map(String::as_str),
             env.get("CHAIN_ID").map(String::as_str),
@@ -161,14 +150,14 @@ impl V3RuntimeOverrides {
             .unwrap_or(default_pair);
         let canonical_pair = canonical_pair_for_network(net_str, pair_raw).unwrap_or(default_pair);
         // Legacy STRATEGY_PROFILE / V3_STRATEGY_PROFILE values stay readable in old `.env` files,
-        // but retired strategies never run — runtime is always V4 rotation (canonical label HYBRID).
-        let strategy_profile = "HYBRID".to_string();
+        // but retired strategies never run — runtime is always V4 rotation 1D.
+        let strategy_profile = CANONICAL_V4_STRATEGY_PROFILE.to_string();
         let profile_label = strategy_profile.clone();
         let target_vol_pct = env
             .get("V4_TARGET_VOL_PCT")
             .and_then(|s| s.trim().parse::<f64>().ok())
-            .filter(|v| v.is_finite())
-            .unwrap_or(18.0)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(28.0)
             .clamp(5.0, 60.0);
         let kelly_fraction = env
             .get("V4_KELLY_FRACTION")
@@ -225,8 +214,8 @@ impl V3RuntimeOverrides {
         // Also allow granular individual keys if present
         // Ép canonical V4: giá trị V2/V3 cũ trong SQLite/.env được migrate khi khởi động.
         base.strategy_version = "V4".to_string();
-        base.strategy_profile = "HYBRID".to_string();
-        base.strategy_profile_label = "HYBRID".to_string();
+        base.strategy_profile = CANONICAL_V4_STRATEGY_PROFILE.to_string();
+        base.strategy_profile_label = CANONICAL_V4_STRATEGY_PROFILE.to_string();
         if let Ok(Some(row)) = engine::db::get_runtime_config(&conn, "network") {
             if let Ok(v) = serde_json::from_str::<String>(&row.value_json) {
                 base.network = engine::config::Network::parse(Some(&v), None)
@@ -247,8 +236,8 @@ impl V3RuntimeOverrides {
             .unwrap_or_else(|_| default_pair_for_network(net_str))
             .to_string();
         base.strategy_version = "V4".to_string();
-        base.strategy_profile = "HYBRID".to_string();
-        base.strategy_profile_label = "HYBRID".to_string();
+        base.strategy_profile = CANONICAL_V4_STRATEGY_PROFILE.to_string();
+        base.strategy_profile_label = CANONICAL_V4_STRATEGY_PROFILE.to_string();
         base
     }
 
@@ -361,8 +350,11 @@ pub struct AppState {
     pub security: Arc<std::sync::RwLock<crate::security::SecurityStatus>>,
     /// One-time codes + session tokens trong RAM (Phase 2.2) — không ghi đĩa, không log.
     pub auth: Arc<std::sync::Mutex<crate::auth::AuthState>>,
-    /// Bộ đếm rate-limit cơ bản cho các route mutation.
+    /// Bộ đếm rate-limit cơ bản cho các route mutation đã xác thực.
     pub mutation_rate: Arc<std::sync::Mutex<MutationRateLimiter>>,
+    /// Bucket RIÊNG cho `POST /api/auth/exchange` (chống brute-force trước auth, không tiêu quota
+    /// của các route mutation an toàn như /api/halt, /api/config/runtime).
+    pub auth_exchange_rate: Arc<std::sync::Mutex<MutationRateLimiter>>,
 }
 
 /// Số request mutation tối đa trong một cửa sổ (mặc định 10/60s, override bằng env).
@@ -549,6 +541,15 @@ impl AppState {
         self.env_str(key).and_then(|v| v.trim().parse::<f64>().ok())
     }
 
+    /// Ngưỡng lệch feed (bps) đã kiểm: finite, clamp vào `10..=5000`; thiếu/NaN/không dương ⇒ `default`.
+    /// Giá trị `< 10` bị kéo lên `10` (không bao giờ làm cổng lỏng hơn mức tối thiểu).
+    pub fn max_feed_deviation_bps(&self, default: f64) -> f64 {
+        match self.env_f64("MAX_FEED_QUOTE_DEVIATION_BPS") {
+            Some(v) if v.is_finite() && v > 0.0 => v.clamp(10.0, 5_000.0),
+            _ => default,
+        }
+    }
+
     /// Thư mục dữ liệu (`DATA_DIR`) — đường dẫn tương đối tính từ `base_dir` (`argx/`).
     pub fn data_dir(&self) -> PathBuf {
         resolve_dir(self.env_str("DATA_DIR"), &self.base_dir, "data")
@@ -692,7 +693,10 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             backend_security_middleware,
         ))
-        .layer(axum::middleware::from_fn(cloud_cors_middleware))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            cloud_cors_middleware,
+        ))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
@@ -824,14 +828,32 @@ pub fn is_rate_limited_mutation_route(method: &axum::http::Method, path: &str) -
     }
     matches!(
         path,
-        "/api/config/runtime" | "/api/halt" | "/api/resume" | "/halt" | "/resume" | "/api/swap"
+        "/api/config/runtime"
+            | "/api/halt"
+            | "/api/resume"
+            | "/halt"
+            | "/resume"
+            | "/api/swap"
+            | "/api/auth/exchange"
+            | "/api/auth/issue-code"
+            | "/api/security/encrypt-secrets"
+            | "/api/paper/reset"
+            | "/api/license/activate"
+            | "/api/v4/wfo"
     ) || path.starts_with("/api/swap/")
+}
+
+/// Route brute-force one-time code: phải rate-limit NGAY CẢ KHI request chưa xác thực
+/// (không để điều kiện `is_authenticated` vô hiệu hoá chống đoán mã).
+fn is_pre_auth_rate_limited_route(method: &axum::http::Method, path: &str) -> bool {
+    is_rate_limited_mutation_route(method, path) && path == "/api/auth/exchange"
 }
 
 /// Middleware bảo mật desktop (Phase 2.2):
 /// 1. `CLOUD_MODE=false`: request có `Origin` hoặc `Host` không phải loopback ⇒ **403**
 ///    (request không có các header này — test/client CLI — vẫn được chấp nhận).
 /// 2. Rate-limit cơ bản cho route mutation ⇒ **429** khi vượt ngưỡng (mặc định 10 request/60s).
+///    Riêng `POST /api/auth/exchange` bị giới hạn kể cả khi chưa xác thực để chặn brute-force mã.
 async fn backend_security_middleware(
     State(state): State<AppState>,
     request: Request,
@@ -858,10 +880,14 @@ async fn backend_security_middleware(
         }
     }
 
-    // Chỉ rate-limit request ĐÃ xác thực: giữ nguyên 401 cho token sai/thiếu (auth không bị che bởi 429).
-    if is_rate_limited_mutation_route(request.method(), request.uri().path())
-        && is_authenticated(&state, request.headers())
-    {
+    // Route cần auth chỉ rate-limit request ĐÃ xác thực: giữ nguyên 401 cho token sai/thiếu
+    // (auth không bị che bởi 429). `/api/auth/exchange` là ngoại lệ: chặn brute-force trước auth
+    // bằng bucket RIÊNG để spam exchange không làm cạn quota /api/halt, /api/config/runtime...
+    let exchange_route = is_pre_auth_rate_limited_route(request.method(), request.uri().path());
+    let mutation_route = !exchange_route
+        && is_rate_limited_mutation_route(request.method(), request.uri().path())
+        && is_authenticated(&state, request.headers());
+    if exchange_route || mutation_route {
         let max_requests = state
             .env_i64("MUTATION_RATE_LIMIT_MAX")
             .filter(|value| *value > 0)
@@ -873,8 +899,12 @@ async fn backend_security_middleware(
             .map(|value| value.min(3_600_000) as u64)
             .unwrap_or(DEFAULT_MUTATION_RATE_LIMIT_WINDOW_MS);
         let retry_after_ms = {
-            let mut limiter = state
-                .mutation_rate
+            let limiter = if exchange_route {
+                &state.auth_exchange_rate
+            } else {
+                &state.mutation_rate
+            };
+            let mut limiter = limiter
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             limiter.check_and_record(Instant::now(), max_requests, Duration::from_millis(window_ms))
@@ -901,19 +931,42 @@ async fn backend_security_middleware(
 }
 
 async fn cloud_cors_middleware(
+    State(state): State<AppState>,
     request: Request,
     next: axum::middleware::Next,
 ) -> Response {
-    let origin = std::env::var("CORS_ALLOWED_ORIGIN")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    // Origin phải tường minh (không chấp nhận wildcard `*`); ưu tiên config trong `.env`/state.
+    let origin = state
+        .env_str("CORS_ALLOWED_ORIGIN")
+        .map(str::to_string)
+        .or_else(|| {
+            std::env::var("CORS_ALLOWED_ORIGIN")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .filter(|s| s != "*");
 
     let Some(allowed_origin) = origin else {
+        // `CORS_ALLOWED_ORIGIN='*'` hoặc chưa cấu hình ⇒ không gửi header CORS (trình duyệt chặn).
         return next.run(request).await;
     };
-
+    // Chỉ phản hồi CORS khi request thực sự đến từ đúng origin đã cấu hình. Origin khác (hoặc
+    // request không có Origin) không nhận ACAO/ACAC để tránh phát header thừa nếu cấu hình nhầm.
+    let request_origin = request
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.trim().to_string());
+    let origin_matches = request_origin.as_deref() == Some(allowed_origin.as_str());
     let is_preflight = request.method() == axum::http::Method::OPTIONS;
+    if !origin_matches {
+        return if is_preflight {
+            StatusCode::NO_CONTENT.into_response()
+        } else {
+            next.run(request).await
+        };
+    }
     let mut response = if is_preflight {
         StatusCode::NO_CONTENT.into_response()
     } else {
@@ -924,6 +977,14 @@ async fn cloud_cors_middleware(
     if let Ok(val) = axum::http::HeaderValue::from_str(&allowed_origin) {
         headers.insert(axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, val);
     }
+    headers.insert(
+        axum::http::header::ACCESS_CONTROL_ALLOW_CREDENTIALS,
+        axum::http::HeaderValue::from_static("true"),
+    );
+    headers.insert(
+        axum::http::header::VARY,
+        axum::http::HeaderValue::from_static("Origin"),
+    );
     headers.insert(
         axum::http::header::ACCESS_CONTROL_ALLOW_HEADERS,
         axum::http::HeaderValue::from_static("Authorization, Content-Type"),
@@ -1129,7 +1190,10 @@ WATCHDOG_ENABLED=true\r\n";
     }
 
     pub fn state_with_env(env_text: &str) -> AppState {
-        let config = load_from_env_text(env_text).expect("cấu hình test phải hợp lệ");
+        // Như production: `RuntimeConfig` phải dựng từ text đã giải mã để token DPAPI dùng được.
+        let decrypted_text = engine::secret_store::decrypt_env_text(env_text)
+            .expect("env test phải giải mã được secret");
+        let config = load_from_env_text(&decrypted_text).expect("cấu hình test phải hợp lệ");
         let raw_env = engine::config::parse_env(env_text);
         let (decrypted_env, security_status) =
             crate::security::prepare_env(&raw_env, false, false)
@@ -1171,6 +1235,7 @@ WATCHDOG_ENABLED=true\r\n";
             security: Arc::new(std::sync::RwLock::new(security_status)),
             auth: Arc::new(std::sync::Mutex::new(crate::auth::AuthState::default())),
             mutation_rate: Arc::new(std::sync::Mutex::new(MutationRateLimiter::default())),
+            auth_exchange_rate: Arc::new(std::sync::Mutex::new(MutationRateLimiter::default())),
         }
     }
 }
@@ -1280,7 +1345,7 @@ mod tests {
     }
 
     #[test]
-    fn solana_allowlist_covers_verified_xstocks_and_arbitrum_stays_five_pairs() {
+    fn solana_allowlist_covers_verified_xstocks_and_arbitrum_stays_two_pairs() {
         let verified_xstocks = [
             "AAPLX-USDT",
             "MSFTX-USDT",
@@ -1304,11 +1369,18 @@ mod tests {
         }
         assert_eq!(sol, SOLANA_ALLOWED_PAIRS);
 
-        // Arbitrum allowlist stays at the original 5 pairs; Solana xStocks remain cross-network.
+        // Arbitrum chỉ còn 2 cặp execution thực có (WETH/WBTC vs USDT0); SOL/ARB/LINK + xStocks bị chặn.
         assert_eq!(
             allowed_pairs_for_network("arbitrum"),
-            &["ETH-USDT", "BTC-USDT", "SOL-USDT", "ARB-USDT", "LINK-USDT"]
+            &["ETH-USDT", "BTC-USDT"]
         );
+        assert_eq!(ARBITRUM_ALLOWED_PAIRS, &["ETH-USDT", "BTC-USDT"]);
+        for pair in ["SOL-USDT", "ARB-USDT", "LINK-USDT"] {
+            assert!(
+                canonical_pair_for_network("arbitrum", pair).is_err(),
+                "{pair} must not be allowed on Arbitrum"
+            );
+        }
         for pair in verified_xstocks {
             assert!(
                 canonical_pair_for_network("arbitrum", pair).is_err(),
@@ -1477,6 +1549,10 @@ mod tests {
         assert_eq!(sol_cross.network, "solana");
         assert_eq!(sol_cross.trading_pair, "SOL-USDT");
         assert_eq!(sol_cross.validate_trading_pair().unwrap(), "SOL-USDT");
+        assert_eq!(sol_cross.strategy_version, "V4");
+        assert_eq!(sol_cross.strategy_profile, "ROTATION_1D");
+        assert_eq!(sol_cross.strategy_profile_label, "ROTATION_1D");
+        assert!((sol_cross.target_vol_pct - 28.0).abs() < 1e-9);
 
         env.insert("NETWORK".to_string(), "Arbitrum One".to_string());
         env.insert("V3_TRADING_PAIR".to_string(), "CBBTC-USDT".to_string());
@@ -1504,15 +1580,50 @@ mod tests {
         // load_with_sqlite sanitizes a stale cross-network saved override back to network default.
         let conn = engine::db::open_file(&db_path).unwrap();
         engine::db::migrate(&conn).unwrap();
-        let saved_json = serde_json::to_string(&bad).unwrap();
+        let mut stale = bad.clone();
+        stale.strategy_profile = "HYBRID".to_string();
+        stale.strategy_profile_label = "HYBRID".to_string();
+        let saved_json = serde_json::to_string(&stale).unwrap();
         engine::db::set_runtime_config(&conn, "runtime_overrides", &saved_json, 1_000).unwrap();
         drop(conn);
         let loaded = V3RuntimeOverrides::load_with_sqlite(&ok_env, &db_path);
         assert_eq!(loaded.network, "solana");
         assert_eq!(loaded.trading_pair, "SOL-USDT");
         assert_eq!(loaded.validate_trading_pair().unwrap(), "SOL-USDT");
+        assert_eq!(loaded.strategy_version, "V4");
+        assert_eq!(loaded.strategy_profile, "ROTATION_1D");
+        assert_eq!(loaded.strategy_profile_label, "ROTATION_1D");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_strategy_profile_env_is_ignored_and_v4_target_vol_defaults_to_28() {
+        let mut legacy_env = BTreeMap::new();
+        legacy_env.insert("NETWORK".to_string(), "Arbitrum One".to_string());
+        legacy_env.insert("STRATEGY_PROFILE".to_string(), "HYBRID".to_string());
+        legacy_env.insert("V3_STRATEGY_PROFILE".to_string(), "HYBRID".to_string());
+        let rt = V3RuntimeOverrides::from_env_map(&legacy_env);
+        assert_eq!(rt.strategy_version, "V4");
+        assert_eq!(rt.strategy_profile, CANONICAL_V4_STRATEGY_PROFILE);
+        assert_eq!(rt.strategy_profile_label, CANONICAL_V4_STRATEGY_PROFILE);
+        assert_ne!(rt.strategy_profile, "HYBRID");
+        assert!((rt.target_vol_pct - 28.0).abs() < 1e-9);
+        // Mọi giá trị legacy STRATEGY_VERSION (V3/V2/TREND_ONLY) đều chuẩn hoá V4 ở from_env_map.
+        for legacy_version in ["V3", "V2", "TREND_ONLY", "V3_STRATEGY_PROFILE"] {
+            let mut env = legacy_env.clone();
+            env.insert("STRATEGY_VERSION".to_string(), legacy_version.to_string());
+            assert_eq!(
+                V3RuntimeOverrides::from_env_map(&env).strategy_version,
+                "V4",
+                "STRATEGY_VERSION={legacy_version}"
+            );
+        }
+
+        let mut override_env = legacy_env.clone();
+        override_env.insert("V4_TARGET_VOL_PCT".to_string(), " 31.5 ".to_string());
+        let tuned = V3RuntimeOverrides::from_env_map(&override_env);
+        assert!((tuned.target_vol_pct - 31.5).abs() < 1e-9);
     }
 
     #[test]
@@ -1648,14 +1759,24 @@ mod tests {
         let protected_key = engine::secret_store::protect_secret(secret_key).unwrap();
         let sb_secret = "sb_secret_service_role_value";
         let protected_sb = engine::secret_store::protect_secret(sb_secret).unwrap();
+        let token_plain = "token-phase2-abc";
+        let protected_token = engine::secret_store::protect_secret(token_plain).unwrap();
         let env_text = phase2_env(
             &dir,
             &format!(
                 "PRIVATE_KEY={protected_key}\r\nSUPABASE_SERVICE_ROLE_KEY={protected_sb}\r\nSUPABASE_ANON_KEY=anon-key\r\n"
             ),
+        )
+        .replace(
+            &format!("DASHBOARD_AUTH_TOKEN={token_plain}"),
+            &format!("DASHBOARD_AUTH_TOKEN={protected_token}"),
         );
         assert!(env_text.contains(engine::secret_store::DPAPI_PREFIX));
         let state = state_with_env(&env_text);
+        assert_eq!(
+            state.token, token_plain,
+            "token dpapi: phải được giải mã trong RAM"
+        );
         assert_eq!(
             state.env.get("PRIVATE_KEY").map(String::as_str),
             Some(secret_key),
@@ -1758,14 +1879,19 @@ mod tests {
         assert_eq!(body["plaintextSecretsDetected"], json!(false));
         assert_eq!(body["remainingPlaintextKeys"], json!([]));
         let encrypted_keys = body["encryptedKeys"].as_array().unwrap();
-        for key in ["PRIVATE_KEY", "TELEGRAM_BOT_TOKEN", "SUPABASE_SERVICE_ROLE_KEY"] {
+        for key in [
+            "DASHBOARD_AUTH_TOKEN",
+            "PRIVATE_KEY",
+            "TELEGRAM_BOT_TOKEN",
+            "SUPABASE_SERVICE_ROLE_KEY",
+        ] {
             assert!(
                 encrypted_keys.iter().any(|k| k == key),
                 "missing encrypted key {key}"
             );
         }
         let response_text = body.to_string();
-        for secret in [secret_key, tg_secret, sb_secret] {
+        for secret in [secret_key, tg_secret, sb_secret, token.as_str()] {
             assert!(!response_text.contains(secret), "response leaked secret");
             assert!(
                 !std::fs::read_to_string(&env_path).unwrap().contains(secret),
@@ -1774,9 +1900,10 @@ mod tests {
         }
         let file_text = std::fs::read_to_string(&env_path).unwrap();
         assert!(file_text.contains(engine::secret_store::DPAPI_PREFIX));
-        assert!(file_text.contains(&format!("DASHBOARD_AUTH_TOKEN={token}")));
+        assert!(!file_text.contains(&format!("DASHBOARD_AUTH_TOKEN={token}")));
         // File mã hóa giải mã lại đúng secret gốc.
         let decrypted_text = engine::secret_store::decrypt_env_text(&file_text).unwrap();
+        assert!(decrypted_text.contains(&format!("DASHBOARD_AUTH_TOKEN={token}")));
         assert!(decrypted_text.contains(&format!("PRIVATE_KEY={secret_key}")));
         assert!(decrypted_text.contains(&format!("TELEGRAM_BOT_TOKEN={tg_secret}")));
         assert!(decrypted_text.contains(&format!("SUPABASE_SERVICE_ROLE_KEY={sb_secret}")));
@@ -2187,14 +2314,314 @@ mod tests {
             &axum::http::Method::POST,
             "/api/swap"
         ));
+        for path in [
+            "/api/auth/exchange",
+            "/api/auth/issue-code",
+            "/api/security/encrypt-secrets",
+            "/api/paper/reset",
+            "/api/license/activate",
+            "/api/v4/wfo",
+        ] {
+            assert!(
+                is_rate_limited_mutation_route(&axum::http::Method::POST, path),
+                "missing rate-limit route: {path}"
+            );
+        }
         assert!(!is_rate_limited_mutation_route(
             &axum::http::Method::GET,
             "/api/config/runtime"
         ));
         assert!(!is_rate_limited_mutation_route(
+            &axum::http::Method::GET,
+            "/api/v4/wfo/job-1"
+        ));
+        assert!(!is_rate_limited_mutation_route(
             &axum::http::Method::POST,
             "/api/v4/backtest"
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn exchange_auth_route_is_rate_limited_even_without_auth() {
+        let dir = phase2_dir("ratelimit_exchange");
+        let state = state_with_env(&phase2_env(
+            &dir,
+            "MUTATION_RATE_LIMIT_MAX=2\r\nMUTATION_RATE_LIMIT_WINDOW_MS=60000\r\n",
+        ));
+        let app = router(state.clone());
+        for attempt in 0..2 {
+            let resp = app
+                .clone()
+                .oneshot(
+                    HttpRequest::builder()
+                        .method("POST")
+                        .uri("/api/auth/exchange")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(r#"{"code":"sai-ma"}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "attempt #{attempt} phải nhận 401 invalid_code"
+            );
+            let body: Value =
+                serde_json::from_slice(&to_bytes(resp.into_body(), 1024 * 1024).await.unwrap())
+                    .unwrap();
+            assert_eq!(body["error"], "invalid_code");
+        }
+        // Không gửi Authorization: vẫn phải bị 429 sau khi vượt ngưỡng (chống brute-force code).
+        let limited = app
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/auth/exchange")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"code":"sai-ma"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(limited.headers().get(header::RETRY_AFTER).is_some());
+        let body: Value =
+            serde_json::from_slice(&to_bytes(limited.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(body["error"], "rate_limited");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn exchange_rate_limit_does_not_consume_operator_mutation_quota() {
+        let dir = phase2_dir("ratelimit_bucket_isolation");
+        let state = state_with_env(&phase2_env(
+            &dir,
+            "MUTATION_RATE_LIMIT_MAX=2\r\nMUTATION_RATE_LIMIT_WINDOW_MS=60000\r\n",
+        ));
+        let token = state.token.clone();
+        let app = router(state.clone());
+        for _ in 0..2 {
+            let resp = app
+                .clone()
+                .oneshot(
+                    HttpRequest::builder()
+                        .method("POST")
+                        .uri("/api/auth/exchange")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(r#"{"code":"sai-ma"}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+        let spam = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/auth/exchange")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"code":"sai-ma"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(spam.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // Bucket riêng: operator vẫn halt được ngay sau khi exchange bị spam cạn quota.
+        let halt = app
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/halt")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            halt.status(),
+            StatusCode::OK,
+            "spam /api/auth/exchange không được làm 429 /api/halt"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cloud_cors_requires_explicit_origin_and_allows_credentials() {
+        let dir = phase2_dir("cors_explicit");
+        let mut state = state_with_env(&phase2_env(
+            &dir,
+            "CORS_ALLOWED_ORIGIN=https://dash.example.test\r\n",
+        ));
+        state.cloud_mode = true;
+        let app = router(state);
+        let origin = "https://dash.example.test";
+
+        let preflight = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("OPTIONS")
+                    .uri("/api/status")
+                    .header(header::ORIGIN, origin)
+                    .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+                    .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "authorization")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            preflight
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some(origin)
+        );
+        assert_eq!(
+            preflight
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+                .and_then(|v| v.to_str().ok()),
+            Some("true")
+        );
+        assert!(preflight
+            .headers()
+            .get(header::VARY)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.to_ascii_lowercase().contains("origin")));
+
+        let health = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/health")
+                    .header(header::ORIGIN, origin)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
+        assert_eq!(
+            health
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some(origin)
+        );
+        assert_eq!(
+            health
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+                .and_then(|v| v.to_str().ok()),
+            Some("true")
+        );
+        assert!(health
+            .headers()
+            .get(header::VARY)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.to_ascii_lowercase().contains("origin")));
+
+        // Origin khác origin đã cấu hình: KHÔNG phản hồi ACAO/ACAC.
+        let foreign = app
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/health")
+                    .header(header::ORIGIN, "https://evil.example")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(foreign.status(), StatusCode::OK);
+        assert!(foreign
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none());
+        assert!(foreign
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+            .is_none());
+
+        // Wildcard `*` bị từ chối: không gửi ACAO (trình duyệt sẽ chặn cross-origin).
+        let dir_wild = phase2_dir("cors_wildcard");
+        let mut wild_state =
+            state_with_env(&phase2_env(&dir_wild, "CORS_ALLOWED_ORIGIN=*\r\n"));
+        wild_state.cloud_mode = true;
+        let wild_app = router(wild_state);
+        let wild_resp = wild_app
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/health")
+                    .header(header::ORIGIN, "https://evil.example")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wild_resp.status(), StatusCode::OK);
+        assert!(
+            wild_resp
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none(),
+            "CORS_ALLOWED_ORIGIN=* phải bị từ chối, không reflect wildcard"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir_wild);
+    }
+
+    #[tokio::test]
+    async fn cloud_session_cookie_uses_same_site_none_and_secure() {
+        let dir = phase2_dir("cloud_cookie");
+        let mut state = state_with_env(&phase2_env(&dir, ""));
+        state.cloud_mode = true;
+        let token = state.token.clone();
+        let app = router(state);
+        let issue = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/auth/issue-code")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(issue.status(), StatusCode::OK);
+        let issue_body: Value =
+            serde_json::from_slice(&to_bytes(issue.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+        let code = issue_body["code"].as_str().unwrap().to_string();
+        let exchange = app
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/auth/exchange")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "code": code }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(exchange.status(), StatusCode::OK);
+        let set_cookie = exchange
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(set_cookie.contains("HttpOnly"), "{set_cookie}");
+        assert!(set_cookie.contains("SameSite=None"), "{set_cookie}");
+        assert!(set_cookie.contains("Secure"), "{set_cookie}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

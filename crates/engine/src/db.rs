@@ -124,12 +124,42 @@ pub fn prune_backups(backup_dir: &Path, keep: usize) -> Result<usize, String> {
     Ok(removed)
 }
 
+/// Chạy `PRAGMA wal_checkpoint(TRUNCATE)` và kiểm tra kết quả `(busy, log, checkpointed)`.
+/// Lỗi SQL hoặc `busy != 0` ⇒ `Err`: caller KHÔNG được copy file DB khi WAL chưa gộp/truncate xong.
+fn checkpoint_wal_truncate(conn: &Connection) -> Result<(), String> {
+    let (busy, log, checkpointed): (i64, i64, i64) = conn
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .map_err(|e| format!("BACKUP_WAL_CHECKPOINT: {e}"))?;
+    if busy != 0 {
+        return Err(format!(
+            "BACKUP_WAL_CHECKPOINT_BUSY: busy={busy} log={log} checkpointed={checkpointed}"
+        ));
+    }
+    Ok(())
+}
+
+/// Fallback khi `VACUUM INTO` lỗi: checkpoint WAL TRUNCATE phải thành công rồi mới copy DB chính.
+fn copy_db_after_checkpoint(
+    source: &Connection,
+    db_path: &Path,
+    tmp: &Path,
+    vacuum_err: &str,
+) -> Result<(), String> {
+    checkpoint_wal_truncate(source)?;
+    std::fs::copy(db_path, tmp)
+        .map(|_| ())
+        .map_err(|e| format!("BACKUP_COPY: {e} (vacuum: {vacuum_err})"))
+}
+
 /// Backup DB an toàn vào `<data_dir>/backups/argx-YYYYMMDD.db` trước kỳ rebalance, xoay vòng giữ tối
 /// đa [`BACKUP_KEEP_MAX`] bản gần nhất.
 ///
 /// - DB chưa tồn tại ⇒ `Ok(None)` (không tạo file rỗng, không lỗi).
 /// - Dùng `VACUUM INTO` (snapshot nhất quán kể cả khi WAL đang có dữ liệu); nếu không khả dụng thì
-///   fallback `wal_checkpoint(TRUNCATE)` + copy file chính.
+///   fallback `wal_checkpoint(TRUNCATE)` + copy file chính — **bắt buộc** checkpoint không lỗi và
+///   `busy == 0`, nếu không trả `Err` và không copy DB chưa checkpoint.
 /// - Ghi ra file tạm rồi rename/copy sang đích để không để lại bản backup cụt khi lỗi giữa đường.
 pub fn backup_database(
     db_path: &Path,
@@ -150,22 +180,23 @@ pub fn backup_database(
     ));
     let _ = std::fs::remove_file(&tmp);
 
-    let vacuum_err: Option<String> = {
+    {
         let source = Connection::open(db_path).map_err(|e| format!("BACKUP_OPEN: {e}"))?;
         apply_pragmas(&source).map_err(|e| format!("BACKUP_PRAGMA: {e}"))?;
         let tmp_sql = tmp.to_string_lossy().replace('\'', "''");
         match source.execute_batch(&format!("VACUUM INTO '{tmp_sql}'")) {
-            Ok(()) => None,
-            Err(err) => {
-                // Fallback: checkpoint WAL để file chính tự chứa dữ liệu mới nhất rồi copy.
-                let _ = source.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
-                Some(err.to_string())
+            Ok(()) => {}
+            Err(vacuum_err) => {
+                // Fallback: checkpoint WAL (TRUNCATE) phải trả busy == 0 rồi mới copy file chính.
+                let vacuum_err = vacuum_err.to_string();
+                if let Err(ckpt_err) =
+                    copy_db_after_checkpoint(&source, db_path, &tmp, &vacuum_err)
+                {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(ckpt_err);
+                }
             }
         }
-    };
-    if let Some(vacuum_err) = vacuum_err {
-        std::fs::copy(db_path, &tmp)
-            .map_err(|e| format!("BACKUP_COPY: {e} (vacuum: {vacuum_err})"))?;
     }
 
     if dest.exists() {
@@ -2245,6 +2276,67 @@ mod tests {
             assert_eq!(synchronous, 1, "PRAGMA synchronous = NORMAL (1)");
             assert_eq!(busy_timeout, 5_000, "PRAGMA busy_timeout = 5000ms");
             assert_eq!(foreign_keys, 1, "PRAGMA foreign_keys = ON");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backup_checkpoint_rejects_busy_and_never_copies_uncheckpointed_db() {
+        let dir = std::env::temp_dir().join(format!("argx-v4-backup-busy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("argx.db");
+        let conn = open_file(&db_path).unwrap();
+        migrate(&conn).unwrap();
+        insert_event(&conn, 1, "pre_backup_event", "{}").unwrap();
+
+        // Reader giữ snapshot cũ ⇒ WAL có frame mới nhưng chưa thể checkpoint TRUNCATE.
+        let reader = Connection::open(&db_path).unwrap();
+        reader.busy_timeout(Duration::from_millis(0)).unwrap();
+        reader.execute_batch("begin").unwrap();
+        let _: i64 = reader
+            .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+            .unwrap();
+        insert_event(&conn, 2, "post_backup_event", "{}").unwrap();
+
+        // Fail-fast trong test (không chờ BUSY_TIMEOUT 5 giây).
+        conn.busy_timeout(Duration::from_millis(0)).unwrap();
+        let err = checkpoint_wal_truncate(&conn).unwrap_err();
+        assert!(
+            err.to_ascii_lowercase().contains("backup_wal_checkpoint_busy"),
+            "{err}"
+        );
+
+        let tmp = dir.join("fallback-copy.db");
+        let copy_err = copy_db_after_checkpoint(&conn, &db_path, &tmp, "forced-fallback").unwrap_err();
+        assert!(
+            copy_err
+                .to_ascii_lowercase()
+                .contains("backup_wal_checkpoint_busy"),
+            "{copy_err}"
+        );
+        assert!(
+            !tmp.exists(),
+            "không được copy DB khi wal_checkpoint(TRUNCATE) busy"
+        );
+
+        // Nhả reader ⇒ checkpoint thành công; bản copy phải chứa cả dữ liệu mới trong WAL.
+        reader.execute_batch("rollback").unwrap();
+        drop(reader);
+        checkpoint_wal_truncate(&conn).unwrap();
+        copy_db_after_checkpoint(&conn, &db_path, &tmp, "forced-fallback").unwrap();
+        assert!(tmp.is_file());
+        let copy = Connection::open(&tmp).unwrap();
+        let n: i64 = copy
+            .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 2, "backup fallback phải chứa dữ liệu mới nhất sau checkpoint");
+
+        drop(copy);
+        drop(conn);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", tmp.display()));
+            let _ = std::fs::remove_file(format!("{}{suffix}", db_path.display()));
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

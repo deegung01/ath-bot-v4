@@ -11,7 +11,7 @@
 
 import type { ReactNode } from 'react';
 
-import { describeFailure } from '../api';
+import { describeFailurePlain } from '../api';
 import { RECOMMENDED_RANGE, SECTOR_LABEL, SECTOR_ORDER, withinRecommendedRange } from '../basket';
 import type { AssetSector, BasketCounts } from '../types';
 import type { BasketAdvisorState } from '../useBasketAdvisor';
@@ -20,8 +20,14 @@ import { Btn, Pill, type PillTone } from './ui';
 /* ─────────────────────────── nhãn nhóm & bộ đếm ─────────────────────────── */
 
 /** Nhãn nhóm màu đặt cạnh mỗi cặp. */
-export function SectorTag({ sector }: { readonly sector: AssetSector }): ReactNode {
-  return <span className={`bsk-tag ${sector}`}>{SECTOR_LABEL[sector]}</span>;
+export function SectorTag({
+  sector,
+  label
+}: {
+  readonly sector: AssetSector;
+  readonly label?: string;
+}): ReactNode {
+  return <span className={`bsk-tag ${sector}`}>{label ?? SECTOR_LABEL[sector]}</span>;
 }
 
 /** Số ngoài khoảng khuyến nghị (Crypto 2–3 · Tech ≥ 6 · Other 0) nổi màu cảnh báo. */
@@ -115,7 +121,7 @@ export function BasketAdvisorBanner({
 
   if (!enabled) {
     return neutral(
-      <span>Cần token để chấm điểm rổ qua POST /api/v4/portfolio/evaluate-basket — bộ đếm nhóm vẫn chạy tại chỗ.</span>
+      <span>Cần kết nối API để chấm điểm rổ — bộ đếm nhóm vẫn chạy tại chỗ.</span>
     );
   }
 
@@ -128,7 +134,7 @@ export function BasketAdvisorBanner({
     }
     return neutral(
       <span className="flex items-center justify-between gap-2 flex-wrap">
-        <span>Không chấm được rổ: {describeFailure(error)}</span>
+        <span>Không chấm được rổ: {describeFailurePlain(error)}</span>
         <Btn small onClick={advisor.refresh}>
           Thử lại
         </Btn>
@@ -162,10 +168,10 @@ export function BasketAdvisorBanner({
       )}
       {evaluation.suggestedConfig ? (
         <span className="s">
-          Cấu hình gợi ý: top K {evaluation.suggestedConfig.topK} · buffer {evaluation.suggestedConfig.bufferK} · trần
-          Crypto {evaluation.suggestedConfig.cryptoMaxSlots} slot · Tech {evaluation.suggestedConfig.techMaxSlots} slot ·
-          rebalance {evaluation.suggestedConfig.rebalanceDays} ngày · σ*{' '}
-          {Math.round(evaluation.suggestedConfig.portfolioTargetVol * 100)}%
+          Cấu hình gợi ý: giữ tối đa {evaluation.suggestedConfig.topK} mã · giữ thêm vùng đệm{' '}
+          {evaluation.suggestedConfig.bufferK} mã · tối đa {evaluation.suggestedConfig.cryptoMaxSlots} mã Crypto ·{' '}
+          {evaluation.suggestedConfig.techMaxSlots} mã Tech · điều chỉnh mỗi {evaluation.suggestedConfig.rebalanceDays}{' '}
+          ngày · dao động mục tiêu {Math.round(evaluation.suggestedConfig.portfolioTargetVol * 100)}%/năm.
         </span>
       ) : null}
       {note !== null ? <span className="s">{note}</span> : null}

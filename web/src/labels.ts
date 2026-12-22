@@ -101,25 +101,25 @@ export function rotationReasonLabel(reason?: string | null): string {
   const raw = (reason ?? '').trim().toUpperCase();
   switch (raw) {
     case 'SELECTED_TOP_K':
-      return 'Vào top K';
+      return 'Thuộc nhóm dẫn đầu';
     case 'KEEP_HYSTERESIS_BUFFER':
       return 'Giữ theo vùng đệm';
     case 'OUT_OF_TOP_K':
-      return 'Rớt khỏi top K';
+      return 'Rời nhóm dẫn đầu';
     case 'SECTOR_CAP_REACHED':
       return 'Chạm trần nhóm';
     case 'PORTFOLIO_DD_LIMIT':
-      return 'Vượt ngưỡng drawdown';
+      return 'Vượt ngưỡng sụt giảm';
     case 'PROTECTIVE_EXIT':
-      return 'Thoát phòng thủ (Cash Shield)';
+      return 'Thoát phòng thủ';
     case 'CASH_SHIELD_BELOW_EMA50':
-      return 'Dưới EMA50 (Cash Shield)';
+      return 'Giảm dưới đường trung bình 50 ngày';
     case 'STALE_DATA':
-      return 'Dữ liệu stale';
+      return 'Dữ liệu cũ';
     case 'INVALID_VOLATILITY':
       return 'Biến động không hợp lệ';
     case 'BELOW_RS_THRESHOLD':
-      return 'RS dưới ngưỡng';
+      return 'Đà tăng yếu hơn ngưỡng';
     default:
       return raw === '' ? '—' : raw;
   }

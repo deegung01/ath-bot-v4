@@ -15,6 +15,8 @@ import type { TelegramBotStatus } from '../types';
 
 export interface TelegramWidgetProps {
   readonly token?: string;
+  /** `true` khi đăng nhập bằng cookie phiên HttpOnly (không có Bearer token trong RAM). */
+  readonly sessionAuth?: boolean;
   readonly nowMs?: number;
 }
 
@@ -41,9 +43,11 @@ function TelegramPlaneIcon(): ReactNode {
   );
 }
 
-export function TelegramWidget({ token, nowMs }: TelegramWidgetProps): ReactNode {
-  const poll = usePoll<TelegramBotStatus>('/api/telegram/status', TELEGRAM_POLL_MS, token ?? '');
+export function TelegramWidget({ token, sessionAuth = false, nowMs }: TelegramWidgetProps): ReactNode {
+  const poll = usePoll<TelegramBotStatus>('/api/telegram/status', TELEGRAM_POLL_MS, token ?? '', { sessionAuth });
   const data = poll.data;
+  const pollFailed = poll.error !== null;
+  const loadingData = data === null && !pollFailed;
 
   // Trạng thái bot
   const isEnabled = data?.enabled ?? false;
@@ -66,19 +70,25 @@ export function TelegramWidget({ token, nowMs }: TelegramWidgetProps): ReactNode
   }
 
   // Sắc thái chấm trạng thái
-  const dotColor = !isEnabled
-    ? 'var(--color-text-dim)'
-    : hasError
-      ? 'var(--color-trading-red)'
-      : isActive
-        ? 'var(--color-trading-green)'
-        : 'var(--color-warning-amber)';
+  const dotColor = pollFailed
+    ? 'var(--color-trading-red)'
+    : !isEnabled
+      ? 'var(--color-text-dim)'
+      : hasError
+        ? 'var(--color-trading-red)'
+        : isActive
+          ? 'var(--color-trading-green)'
+          : 'var(--color-warning-amber)';
 
-  const tooltip = !isEnabled
-    ? 'Telegram 2-way Bot: Chưa kích hoạt trong .env (TELEGRAM_BOT_TOKEN)'
-    : hasError
-      ? `Telegram Bot Lỗi: ${data?.error}`
-      : `Telegram 2-way Bot: ${username} · Chat ID: ${data?.chatId ?? '—'} · Poll: ${data?.pollCount ?? 0} · Phản hồi: ${data?.lastReply ?? '—'}`;
+  const tooltip = pollFailed
+    ? `Không đọc được trạng thái Telegram: ${poll.error?.status === 0 ? 'không kết nối được máy chủ' : 'máy chủ trả lỗi'}`
+    : loadingData
+      ? 'Đang kiểm tra trạng thái Telegram…'
+      : !isEnabled
+        ? 'Telegram 2-way Bot: chưa bật trên máy này'
+        : hasError
+          ? `Telegram Bot Lỗi: ${data?.error}`
+          : `Telegram 2-way Bot: ${username} · Chat ID: ${data?.chatId ?? '—'} · Poll: ${data?.pollCount ?? 0} · Phản hồi: ${data?.lastReply ?? '—'}`;
 
   return (
     <div
@@ -104,7 +114,15 @@ export function TelegramWidget({ token, nowMs }: TelegramWidgetProps): ReactNode
         </span>
       ) : (
         <span className="text-xs text-[var(--color-text-dim)]">
-          {isEnabled ? (isActive ? 'Sẵn sàng' : 'Chờ lệnh') : 'Tắt'}
+          {pollFailed
+            ? 'Lỗi kết nối'
+            : loadingData
+              ? 'Đang kiểm tra…'
+              : isEnabled
+                ? isActive
+                  ? 'Sẵn sàng'
+                  : 'Chờ lệnh'
+                : 'Tắt'}
         </span>
       )}
     </div>

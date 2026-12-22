@@ -21,10 +21,10 @@ const PRESETS: readonly PresetDef[] = [
   {
     id: 'conservative',
     label: 'Bảo thủ',
-    desc: 'Rủi ro 12% · Kelly 0.25',
+    desc: 'Dao động mục tiêu 20%/năm · Kelly 0.25',
     patch: {
       capitalMode: 'AUTO',
-      targetVolPct: 12,
+      targetVolPct: 20,
       kellyFraction: 0.25,
       maxGasUsd: 0.02
     }
@@ -32,10 +32,10 @@ const PRESETS: readonly PresetDef[] = [
   {
     id: 'standard',
     label: 'Chuẩn (khuyên dùng)',
-    desc: 'Rủi ro 18% · Kelly 0.35',
+    desc: 'Dao động mục tiêu 28%/năm · Kelly 0.35',
     patch: {
       capitalMode: 'AUTO',
-      targetVolPct: 18,
+      targetVolPct: 28,
       kellyFraction: 0.35,
       maxGasUsd: 0.025
     }
@@ -43,10 +43,10 @@ const PRESETS: readonly PresetDef[] = [
   {
     id: 'growth',
     label: 'Tăng trưởng',
-    desc: 'Rủi ro 24% · Kelly 0.50',
+    desc: 'Dao động mục tiêu 40%/năm · Kelly 0.50',
     patch: {
       capitalMode: 'AUTO',
-      targetVolPct: 24,
+      targetVolPct: 40,
       kellyFraction: 0.5,
       maxGasUsd: 0.04
     }
@@ -99,10 +99,13 @@ export function QuickPresetsCard({
         <h2 className="lbl m-0">Cấu hình nhanh</h2>
         <Pill tone={configSummary ? 'ok' : 'default'}>
           {configSummary
-            ? `Rủi ro ${(configSummary.targetVolPct ?? 18).toFixed(0)}% · Kelly ${(configSummary.kellyFraction ?? 0.35).toFixed(2)}`
+            ? `Dao động mục tiêu ${(configSummary.targetVolPct ?? 28).toFixed(0)}%/năm · Kelly ${(configSummary.kellyFraction ?? 0.35).toFixed(2)}`
             : 'Chưa kết nối'}
         </Pill>
       </div>
+      <span className="s m-0">
+        Dao động mục tiêu là mức biến động trong năm mà bot hướng tới — không phải mức lỗ tối đa.
+      </span>
 
       <div className="preset-list">
         {PRESETS.map((preset) => {
@@ -116,6 +119,7 @@ export function QuickPresetsCard({
               onClick={() => void handleSelect(preset)}
               className={`preset-btn${active ? ' is-active' : ''}`}
               aria-pressed={active}
+              title={preset.desc}
             >
               <span className="preset-name">{busy ? `Đang áp dụng ${preset.label}…` : preset.label}</span>
               <span className="preset-desc">{preset.desc}</span>

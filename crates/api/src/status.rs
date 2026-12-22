@@ -278,9 +278,7 @@ pub fn read_status_with_overrides(
     };
 
     // ── FEED 2 NGUỒN: giá cặp hoạt động (ETH/BTC/SOL) + tuổi/suy giảm dữ liệu ───────────────────
-    let cap_bps = state
-        .env_f64("MAX_FEED_QUOTE_DEVIATION_BPS")
-        .unwrap_or(100.0);
+    let cap_bps = state.max_feed_deviation_bps(100.0);
     let feed_pair = if is_solana { "SOL-USDT" } else { "ETH-USDT" };
     let consensus = state.feeds.pair_consensus_mid(feed_pair, cap_bps, now_ms);
     for note in &consensus.notes {

@@ -1,4 +1,4 @@
-# PROJECT AUDIT BRIEF — ATH Bot v5.0.0 (Windows Desktop)
+# PROJECT AUDIT BRIEF — ATH Bot v5.1.0 (Windows Desktop)
 
 > Tài liệu bàn giao cho kiểm toán viên/AI độc lập. Mục tiêu: mô tả **đúng hiện trạng** phần mềm desktop ATH Bot, kiến trúc, luồng dữ liệu, chiến lược, cơ chế an toàn, bằng chứng kiểm thử và các **điểm yếu ứng viên** cần soi. Không chứa secret/token thật.
 > Ngày lập: 2026-12-20. Workspace: `C:\Users\Admin\Documents\local bot trade`. Git: branch `fix/network-parse-arbitrum-one`, HEAD `b70cfe2`, **working tree có nhiều thay đổi chưa commit** (toàn bộ V4/V4.2/UI/audit tooling nằm trong working tree).
@@ -8,7 +8,7 @@
 ## 1. Tóm tắt sản phẩm
 
 - **ATH Bot** là bot giao dịch **spot long-only** trên DEX, đóng gói thành **ứng dụng desktop Windows**: launcher GUI + backend cục bộ + dashboard web cục bộ.
-- Mạng hỗ trợ: **Arbitrum One** (ETH-USDT, BTC-USDT, SOL-USDT, ARB-USDT, LINK-USDT) và **Solana** (SOL-USDT + nhóm tokenized stock/xStock như NVDAX-USDT, SPCX-USDT, ANT-USDT, AAPLX-USDT, MSFTX-USDT, TSLAX-USDT, GOOGLX-USDT, AMZNX-USDT, METAX-USDT, SPYX-USDT, QQQX-USDT, COINX-USDT, MSTRX-USDT, GLDX-USDT, CRCLX-USDT, CBBTC-USDT).
+- Mạng hỗ trợ: **Arbitrum One** (thực thi `ETH-USDT`, `BTC-USDT` — WETH/WBTC vs USDT0) và **Solana** (USDT-quoted; nhóm tokenized stock/xStock như NVDAX-USDT, SPCX-USDT, ANT-USDT, AAPLX-USDT, MSFTX-USDT, TSLAX-USDT, GOOGLX-USDT, AMZNX-USDT, METAX-USDT, SPYX-USDT, QQQX-USDT, COINX-USDT, MSTRX-USDT, GLDX-USDT, CRCLX-USDT, CBBTC-USDT).
 - Mục tiêu phần cứng: **Intel N6000 / 4GB RAM / 120GB SSD**, ưu tiên RAM thấp, SQLite cache, không phụ thuộc server bắt buộc.
 - Chế độ mặc định: **PAPER** (nếu thiếu `MODE`); hỗ trợ `DRY_RUN`, `PAPER`, `LIVE` (LIVE cần thêm `LIVE_CONFIRM=CONFIRM_LIVE`).
 - Tính năng chính:
@@ -57,7 +57,7 @@
 | Web dashboard | `web/` | React 19, Vite 7, TypeScript 5.9, Tailwind 3; build ra `web/dist` |
 | Config allowlist | `config/allowlist.{solana,arbitrum}.json` | allowlist cặp + mint/contract |
 | Bản phát hành | `release/ATH-Bot/` | `ATH-Bot.exe` (launcher), `ath_bot.exe` (API), `dashboard/dist`, `.env.example`, config, LICENSE |
-| Gói zip | `release/ATH-Bot-v5.0.0-windows-x64.zip` | đóng gói thủ công bởi script nội bộ (không có installer/MSI) |
+| Gói zip | `release/ATH-Bot-v5.1.0-windows-x64.zip` | đóng gói bởi `cargo run -p xtask -- package` (ZIP Deflated, clean-tree guard, SHA-256) |
 | Audit/repro bundle | `trade_logic/rotation-review/`, `trade_logic/ATH-Bot-rotation-logic-and-test.zip` | source rotation + dữ liệu 5 năm + patch V4.2 + reproducer |
 
 **Lệnh build/verify chuẩn**

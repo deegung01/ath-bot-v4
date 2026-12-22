@@ -223,12 +223,26 @@ export async function postJson<T>(path: string, req: JsonRequest): Promise<T> {
 
 /** Mô tả lỗi dạng CHỮ cho người vận hành (không rò token, không rò URL nội bộ). */
 export function describeFailure(f: ApiFailure): string {
-  if (f.status === 401) return '401 — thiếu hoặc sai token: dán lại DASHBOARD_AUTH_TOKEN ở ô trên rồi bấm “Áp dụng”.';
+  if (f.status === 401) {
+    return 'Mã kết nối không đúng hoặc đã hết hạn — hãy bấm “Chép mã kết nối” trong ATH-Bot.exe rồi dán lại.';
+  }
   if (f.status === 400) return `400 — tham số sai (${f.code})${f.detail === null ? '' : `: ${f.detail}`}`;
   if (f.status === 502) return `502 — nguồn dữ liệu hỏng (${f.code})${f.detail === null ? '' : `: ${f.detail}`}`;
   if (f.status === 404 || f.status === 405) return `${f.status} — route không đúng (${f.code})${f.detail === null ? '' : `: ${f.detail}`}`;
   if (f.status === 0) return `không gọi được API (${f.code})${f.detail === null ? '' : `: ${f.detail}`}`;
   return `HTTP ${f.status} — ${f.code}${f.detail === null ? '' : `: ${f.detail}`}`;
+}
+
+/** Mô tả lỗi dạng chữ phổ thông cho khách (không lộ mã lỗi thô/tên biến môi trường). */
+export function describeFailurePlain(f: ApiFailure): string {
+  if (f.status === 401) {
+    return 'Mã kết nối không đúng hoặc đã hết hạn — hãy bấm “Chép mã kết nối” trong ATH-Bot.exe rồi dán lại.';
+  }
+  if (f.status === 0) return 'không kết nối được tới máy chủ';
+  if (f.status === 400) return 'máy chủ chưa nhận được yêu cầu hợp lệ';
+  if (f.status === 502) return 'nguồn dữ liệu tạm thời không phản hồi';
+  if (f.status === 404 || f.status === 405) return 'máy chủ chưa hỗ trợ mục này';
+  return 'máy chủ đang gặp sự cố — hãy thử lại';
 }
 
 /** Bọc lỗi bất kỳ thành `ApiFailure` (cho state của UI). */

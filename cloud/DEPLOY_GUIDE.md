@@ -1,4 +1,4 @@
-# Hướng dẫn Deploy ATH BOT V3 lên Cloud (Render + UptimeRobot + Vercel + Supabase)
+# Hướng dẫn Deploy ATH BOT (V5) lên Cloud (Render + UptimeRobot + Vercel + Supabase)
 
 > **Lưu ý an toàn:** Mặc định luôn là `MODE=PAPER` / `EXECUTION_MODE=PAPER` (không phát giao dịch tiền thật). Không bao giờ đưa `PRIVATE_KEY` hoặc `SUPABASE_SERVICE_ROLE_KEY` lên GitHub hay frontend Vercel.
 
@@ -18,25 +18,25 @@
    - `DASHBOARD_AUTH_TOKEN`: tự tạo chuỗi ngẫu nhiên dài (ví dụ 32+ ký tự).
    - `SUPABASE_URL` & `SUPABASE_SERVICE_ROLE_KEY`: lấy từ Bước 1.
    - `CORS_ALLOWED_ORIGIN`: tạm để `*` hoặc điền URL Vercel sau Bước 4 (ví dụ `https://ath-bot-dashboard.vercel.app`).
-4. Sau khi deploy xong, mở `https://<ten-service>.onrender.com/health` — thấy `{"ok":true,...}` là thành công. (API cũng cung cấp `/api/v3/signal` để Dashboard đọc tín hiệu V3, 3 lớp giáp & tiến độ warm-up 505 nến 1H từ Supabase).
+4. Sau khi deploy xong, mở `https://<ten-service>.onrender.com/health` — thấy `{"ok":true,...}` là thành công. (Dashboard đọc dữ liệu qua các route `/api/status`, `/api/config/summary`, `/api/v4/portfolio`, `/api/market/scanner`, …).
 
 ## Bước 3: UptimeRobot (Giữ Render Free không bị ngủ)
 1. Đăng ký/đăng nhập [UptimeRobot](https://uptimerobot.com) (gói Free).
 2. Bấm **Add New Monitor**:
    - **Monitor Type:** `HTTP(s)`
-   - **Friendly Name:** `ATH Bot V3 API`
+   - **Friendly Name:** `ATH Bot API`
    - **URL (or IP):** `https://<ten-service>.onrender.com/health`
    - **Monitoring Interval:** `5 minutes`
 3. Lưu lại — UptimeRobot sẽ ping `/health` mỗi 5 phút giúp Render không bị spin-down.
 
 ## Bước 4: Vercel (Web Dashboard)
 1. Vào [Vercel](https://vercel.com) → **Add New… → Project** → chọn repo GitHub.
-2. Ở phần **Root Directory**, chọn `bot_ban_moi/07_dashboard`.
+2. Ở phần **Root Directory**, chọn `web` (frontend React/Vite trong workspace hiện tại; `web/vercel.json` đã cấu hình build).
 3. Thêm biến môi trường (**Environment Variables**):
    - `VITE_API_BASE_URL` = `https://<ten-service>.onrender.com` (không có dấu `/` ở cuối).
 4. Bấm **Deploy**.
 5. Lấy domain Vercel vừa cấp (ví dụ `https://ath-bot-dashboard.vercel.app`), quay lại Render → Environment → cập nhật `CORS_ALLOWED_ORIGIN` thành đúng domain Vercel đó.
-6. Mở trang Vercel, dán `DASHBOARD_AUTH_TOKEN` vào ô Token ở góc trên → bấm **Áp dụng** để kết nối dữ liệu live từ Render. Kiểm tra thẻ **ATH BOT V3 · 3 LỚP GIÁP** hiện badge `CLOUD · SUPABASE` và tab **Mô phỏng V3** hoạt động bình thường.
+6. Mở trang Vercel, dán **mã kết nối** (giá trị `DASHBOARD_AUTH_TOKEN` đã đặt trên Render) vào ô kết nối → bấm **Áp dụng** để kết nối dữ liệu live từ Render. Mở **Tổng quan** kiểm tra trạng thái kết nối, chế độ chạy và danh mục V4 hiển thị đúng.
 
 ---
 

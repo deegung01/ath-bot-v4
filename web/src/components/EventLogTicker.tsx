@@ -28,6 +28,8 @@ export interface EventItem {
 
 export interface EventLogTickerProps {
   readonly token?: string;
+  /** `true` khi đăng nhập bằng cookie phiên HttpOnly (không có Bearer token trong RAM). */
+  readonly sessionAuth?: boolean;
   readonly ledger: Poll<LedgerPayload>;
   readonly status: Poll<DashboardStatus>;
   readonly alerts: Poll<AlertsPayload>;
@@ -43,6 +45,7 @@ function formatTime(ms: number): string {
 
 export function EventLogTicker({
   token,
+  sessionAuth = false,
   ledger,
   status,
   alerts,
@@ -55,7 +58,8 @@ export function EventLogTicker({
   const decisionsPoll = usePoll<DecisionsPayload>(
     '/api/decisions?limit=15',
     DECISIONS_POLL_MS,
-    token ?? ''
+    token ?? '',
+    { sessionAuth }
   );
 
   // Tổng hợp và phân loại các sự kiện

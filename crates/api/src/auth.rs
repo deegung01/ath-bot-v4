@@ -7,7 +7,6 @@
 //!   cookie session hợp lệ; code/token không xuất hiện trên URL.
 
 use std::collections::HashMap;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::{
     extract::State,
@@ -82,35 +81,19 @@ impl AuthState {
     }
 }
 
-/// Sinh chuỗi hex ngẫu nhiên đủ dài cho one-time code/session token. Nguồn entropy: seed SipHash
-/// của `RandomState` (OS entropy) + thời gian nano + bộ đếm tiến trình.
+/// Sinh chuỗi hex ngẫu nhiên đủ dài cho one-time code/session token. Nguồn entropy: CSPRNG của HĐH
+/// qua `rand::rngs::OsRng` (`getrandom`), tuyệt đối không dùng `RandomState`/đồng hồ/bộ đếm/PID.
 pub fn random_hex(bytes: usize) -> String {
-    use std::hash::{BuildHasher, Hasher};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use rand::rngs::OsRng;
+    use rand::RngCore;
 
-    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let mut raw = vec![0u8; bytes];
+    OsRng.fill_bytes(&mut raw);
     let mut out = String::with_capacity(bytes.saturating_mul(2));
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    while out.len() < bytes.saturating_mul(2) {
-        let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let state = std::collections::hash_map::RandomState::new();
-        let mut hasher = state.build_hasher();
-        hasher.write_u128(nanos);
-        hasher.write_u64(counter);
-        hasher.write_u32(std::process::id());
-        let value = hasher.finish();
-        out.push_str(&format!("{value:016x}"));
-        // Bootstrap hash thứ hai để tránh phụ thuộc hoàn toàn vào 64-bit đầu.
-        let state2 = std::collections::hash_map::RandomState::new();
-        let mut hasher2 = state2.build_hasher();
-        hasher2.write_u64(value);
-        hasher2.write_u64(counter);
-        out.push_str(&format!("{:016x}", hasher2.finish()));
+    for byte in raw {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
     }
-    out.truncate(bytes.saturating_mul(2));
     out
 }
 
@@ -190,8 +173,14 @@ pub async fn exchange_code_handler(
         )
             .into_response();
     };
+    let same_site = if state.cloud_mode {
+        // Cloud dashboard cross-origin (Vercel -> Render) cần cookie Secure + SameSite=None.
+        "SameSite=None; Secure"
+    } else {
+        "SameSite=Strict"
+    };
     let cookie = format!(
-        "{AUTH_SESSION_COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
+        "{AUTH_SESSION_COOKIE}={token}; HttpOnly; {same_site}; Path=/; Max-Age={}",
         AUTH_SESSION_TTL_MS / 1000
     );
     let mut response = ok_json(json!({
@@ -205,4 +194,37 @@ pub async fn exchange_code_handler(
     }
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn random_hex_returns_lowercase_hex_of_requested_length() {
+        for bytes in [0usize, 1, 16, 24, 48] {
+            let value = random_hex(bytes);
+            assert_eq!(value.len(), bytes * 2, "bytes={bytes}");
+            assert!(
+                value
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "không phải hex thường: {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn random_hex_values_differ_between_calls() {
+        let mut seen = HashSet::new();
+        for _ in 0..32 {
+            assert!(
+                seen.insert(random_hex(24)),
+                "CSPRNG sinh giá trị trùng lặp"
+            );
+        }
+        assert_eq!(seen.len(), 32);
+        assert_ne!(random_hex(48), random_hex(48));
+    }
 }

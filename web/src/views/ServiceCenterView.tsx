@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react';
 
 import {
-  describeFailure,
+  describeFailurePlain,
   encryptSecrets,
   ENV_API_BASE,
   fetchDiagnostics,
@@ -9,31 +9,31 @@ import {
   fetchFleetInstances,
   fetchRuntimeConfig,
   fetchServiceInfo,
-  fetchV4PortfolioPresets,
   getApiBase,
   isAbort,
   setApiBase,
   toFailure,
   updateRuntimeConfig
 } from '../api';
-import { classifySector, mapBasketToNetwork } from '../basket';
+import { classifySector, sectorDisplayLabel } from '../basket';
 import {
   isSupportedPair,
   type SupportedTradingPair
 } from '../components/MarketScannerBar';
+import { modeLabel as formatModeLabel } from '../mode';
 import { pairsForNetwork } from '../pairMeta';
-import { BasketAdvisorBanner, SectorTag } from '../components/BasketAdvisor';
+import { rotationExplanation, rotationModelFrom } from '../rotation';
+import { SectorTag } from '../components/BasketAdvisor';
 import { Btn, Pill } from '../components/ui';
-import { useBasketAdvisor } from '../useBasketAdvisor';
 import type { Poll } from '../poll';
 import type {
   ConfigSummaryPayload,
   ExecutionReadinessPayload,
   FleetPayload,
   LicenseStatusPayload,
-  PortfolioPreset,
   RuntimeConfigPatch,
-  ServiceInfoPayload
+  ServiceInfoPayload,
+  V4PortfolioPayload
 } from '../types';
 
 export interface ServiceCenterViewProps {
@@ -46,6 +46,8 @@ export interface ServiceCenterViewProps {
   /** Chế độ Đơn giản: ẩn các khối Cloud/Fleet/Hướng dẫn kỹ thuật. */
   readonly lite?: boolean;
   readonly network?: string | null;
+  /** Poll dùng chung `/api/v4/portfolio` — nguồn mô hình xoay vòng thật (không hardcode mạng/rổ). */
+  readonly v4Portfolio?: Poll<V4PortfolioPayload>;
 }
 
 const SUPABASE_SQL_SNIPPET = `CREATE TABLE IF NOT EXISTS public.pair_states (network TEXT NOT NULL, pair TEXT NOT NULL, state_json JSONB NOT NULL, updated_ms BIGINT NOT NULL, PRIMARY KEY (network, pair));
@@ -57,6 +59,10 @@ CREATE TABLE IF NOT EXISTS public.bot_events (id BIGSERIAL PRIMARY KEY, at_ms BI
 CREATE TABLE IF NOT EXISTS public.bot_instances (instance_id TEXT PRIMARY KEY, license_key TEXT, name TEXT NOT NULL, deployment_mode TEXT NOT NULL, network TEXT NOT NULL, execution_mode TEXT NOT NULL DEFAULT 'PAPER', last_heartbeat_ms BIGINT, status TEXT NOT NULL DEFAULT 'IDLE', created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
 ALTER TABLE public.pair_states ENABLE ROW LEVEL SECURITY; ALTER TABLE public.orders ENABLE ROW LEVEL SECURITY; ALTER TABLE public.runtime_config ENABLE ROW LEVEL SECURITY; ALTER TABLE public.trades ENABLE ROW LEVEL SECURITY; ALTER TABLE public.bot_events ENABLE ROW LEVEL SECURITY; ALTER TABLE public.bot_instances ENABLE ROW LEVEL SECURITY;`;
 
+function formatApiError(e: unknown): string {
+  return describeFailurePlain(toFailure(e));
+}
+
 export function ServiceCenterView({
   token,
   sessionAuth = false,
@@ -64,7 +70,8 @@ export function ServiceCenterView({
   onRefreshAll,
   onBack,
   lite = false,
-  network = null
+  network = null,
+  v4Portfolio
 }: ServiceCenterViewProps): ReactNode {
   const connected = token !== '' || sessionAuth;
   const [endpointDraft, setEndpointDraft] = useState<string>(() => getApiBase());
@@ -80,10 +87,11 @@ export function ServiceCenterView({
   const [configError, setConfigError] = useState<string | null>(null);
   const [hotSaving, setHotSaving] = useState(false);
   const [hotMsg, setHotMsg] = useState<string | null>(null);
-  const [hotPair, setHotPair] = useState<SupportedTradingPair>('CBBTC-USDT');
+  /** `null` = chưa tải được cấu hình/chưa biết mạng ⇒ chưa chọn cặp chính (không đoán cứng cặp). */
+  const [hotPair, setHotPair] = useState<SupportedTradingPair | null>(null);
   const [hotCapMode, setHotCapMode] = useState<'AUTO' | 'MANUAL'>('AUTO');
-  const [hotTargetVol, setHotTargetVol] = useState<number>(18);
-  const [hotTargetVolDraft, setHotTargetVolDraft] = useState<string>('18');
+  const [hotTargetVol, setHotTargetVol] = useState<number>(28);
+  const [hotTargetVolDraft, setHotTargetVolDraft] = useState<string>('28');
   const [hotKelly, setHotKelly] = useState<number>(0.35);
   const [hotKellyDraft, setHotKellyDraft] = useState<string>('0.35');
   const [hotJito, setHotJito] = useState<boolean>(false);
@@ -103,8 +111,6 @@ export function ServiceCenterView({
   const [fleetLoading, setFleetLoading] = useState(false);
   const [diagLoading, setDiagLoading] = useState(false);
   const [diagMsg, setDiagMsg] = useState<string | null>(null);
-  /** Rổ khuyến nghị của Pair Selection Advisor (GET /api/v4/portfolio/presets) — chỉ để map về cặp của mạng. */
-  const [recommended, setRecommended] = useState<{ token: string; preset: PortfolioPreset | null } | null>(null);
 
   const copySnippet = async (id: string, text: string): Promise<void> => {
     try {
@@ -134,7 +140,7 @@ export function ServiceCenterView({
     return () => controller.abort();
   }, [endpointDraft]);
 
-  const clampTargetVol = (n: number): number => Math.min(50, Math.max(5, Math.round(n * 10) / 10));
+  const clampTargetVol = (n: number): number => Math.min(60, Math.max(5, Math.round(n * 10) / 10));
   const clampKelly = (n: number): number => Math.min(1.0, Math.max(0.05, Math.round(n * 100) / 100));
   const clampSizePct = (n: number): number => Math.min(95, Math.max(5, Math.round(n)));
   const clampSlBps = (n: number): number => Math.min(1500, Math.max(100, Math.round(n)));
@@ -194,7 +200,8 @@ export function ServiceCenterView({
 
   const syncHotDraftFromSummary = (data: ConfigSummaryPayload): void => {
     if (typeof data.tradingPair === 'string' && isSupportedPair(data.tradingPair)) {
-      setHotPair(data.tradingPair);
+      const allowedOnNetwork = pairsForNetwork(data.network ?? network ?? '').some((m) => m.pair === data.tradingPair);
+      setHotPair(allowedOnNetwork ? data.tradingPair : null);
     }
     if (data.capitalMode === 'AUTO' || data.capitalMode === 'MANUAL') {
       setHotCapMode(data.capitalMode);
@@ -251,13 +258,17 @@ export function ServiceCenterView({
         syncHotDraftFromSummary(data);
       })
       .catch((e: unknown) => {
-        if (!isAbort(e)) setConfigError(describeFailure(toFailure(e)));
+        if (!isAbort(e)) setConfigError(formatApiError(e));
       })
       .finally(() => setConfigLoading(false));
   };
 
   const handleApplyHotConfig = async (): Promise<void> => {
     if (!connected) return;
+    if (hotPair === null || effectiveHotPair === null) {
+      setHotMsg('Chưa chọn cặp chính — hãy chọn một cặp trong danh sách (hoặc bấm “Đọc lại”) trước khi áp dụng.');
+      return;
+    }
     setHotSaving(true);
     setHotMsg(null);
     const controller = new AbortController();
@@ -269,7 +280,7 @@ export function ServiceCenterView({
     const nextTrailDistBps = commitTrailDistBps(hotTrailDistBpsDraft);
     const nextMaxGas = commitMaxGas(hotMaxGasDraft);
     const patch: RuntimeConfigPatch = {
-      tradingPair: hotPair,
+      tradingPair: effectiveHotPair,
       capitalMode: hotCapMode,
       targetVolPct: nextTargetVol,
       kellyFraction: nextKelly,
@@ -287,7 +298,7 @@ export function ServiceCenterView({
       setHotMsg('Đã áp dụng & lưu cấu hình — hiệu lực ngay.');
       onRefreshAll();
     } catch (e) {
-      setHotMsg(`Lỗi lưu cấu hình nóng: ${describeFailure(toFailure(e))}`);
+      setHotMsg(`Lỗi lưu cấu hình nóng: ${formatApiError(e)}`);
     } finally {
       setHotSaving(false);
     }
@@ -310,23 +321,6 @@ export function ServiceCenterView({
     if (connected) loadFleet();
   }, [token, endpointDraft, connected]);
 
-  // Rổ khuyến nghị cho nút "Áp dụng rổ khuyến nghị". Server cũ (404) hay lỗi mạng ⇒ không có nút,
-  // mọi khối khác của trang vẫn chạy như cũ.
-  useEffect(() => {
-    if (!connected) return undefined;
-    const ac = new AbortController();
-    fetchV4PortfolioPresets(token, ac.signal)
-      .then((data): void => {
-        const preset =
-          data.presets.find((p) => p.id === data.default) ?? data.presets.find((p) => p.recommended) ?? null;
-        setRecommended({ token, preset });
-      })
-      .catch((e: unknown): void => {
-        if (isAbort(e)) return;
-      });
-    return () => ac.abort();
-  }, [token, endpointDraft, connected]);
-
   useEffect(() => {
     loadReadiness();
   }, [token, endpointDraft, connected]);
@@ -346,7 +340,7 @@ export function ServiceCenterView({
         syncHotDraftFromSummary(data);
       })
       .catch((e: unknown) => {
-        if (!isAbort(e)) setConfigError(describeFailure(toFailure(e)));
+        if (!isAbort(e)) setConfigError(formatApiError(e));
       })
       .finally(() => setConfigLoading(false));
     return () => controller.abort();
@@ -364,9 +358,11 @@ export function ServiceCenterView({
       const remaining = result.remainingPlaintextKeys ?? [];
       const encrypted = result.encryptedKeys ?? [];
       if (remaining.length > 0) {
-        setSecurityErr(`Đã mã hóa ${encrypted.length} khoá nhưng còn plaintext: ${remaining.join(', ')}`);
+        setSecurityErr(
+          `Đã khoá ${encrypted.length} khoá nhưng còn ${remaining.join(', ')} chưa khoá được — hãy kiểm tra quyền ghi tệp cấu hình.`
+        );
       } else {
-        setSecurityMsg(`Đã mã hóa ${encrypted.length} secret bằng Windows DPAPI.`);
+        setSecurityMsg(`Đã khoá bảo vệ ${encrypted.length} khoá bí mật bằng tài khoản Windows của máy này.`);
       }
       try {
         const refreshed = await fetchRuntimeConfig(token, controller.signal);
@@ -374,13 +370,13 @@ export function ServiceCenterView({
         syncHotDraftFromSummary(refreshed);
       } catch (e) {
         if (!isAbort(e)) {
-          setSecurityErr(`Đã mã hóa xong nhưng không đọc lại được cấu hình: ${describeFailure(toFailure(e))}`);
+          setSecurityErr(`Đã mã hóa xong nhưng không đọc lại được cấu hình: ${formatApiError(e)}`);
         }
       }
       onRefreshAll();
     } catch (e) {
       if (!isAbort(e)) {
-        setSecurityErr(`Không mã hóa được secret: ${describeFailure(toFailure(e))}`);
+        setSecurityErr(`Không khoá được khoá bí mật: ${formatApiError(e)}`);
       }
     } finally {
       setEncrypting(false);
@@ -411,7 +407,7 @@ export function ServiceCenterView({
       URL.revokeObjectURL(url);
       setDiagMsg('Đã tải xuống gói chẩn đoán an toàn (0 secret, 0 private key).');
     } catch (e) {
-      setDiagMsg(describeFailure(toFailure(e)));
+      setDiagMsg(formatApiError(e));
     } finally {
       setDiagLoading(false);
     }
@@ -429,32 +425,11 @@ export function ServiceCenterView({
   const serviceRoleInDesktop =
     configSummary?.serviceRoleInDesktop === true || security?.serviceRoleInDesktop === true;
 
-  // Pair Selection Advisor cho cặp đang chọn (POST /evaluate-basket, debounce 300 ms trong hook).
-  const advisor = useBasketAdvisor(token, [hotPair]);
-  const recommendedPreset = recommended !== null && recommended.token === token ? recommended.preset : null;
-  const basketMapping =
-    recommendedPreset !== null ? mapBasketToNetwork(recommendedPreset.pairs, pairOptions.map((m) => m.pair)) : null;
-  const basketMainPair = basketMapping !== null ? (basketMapping.supported[0] ?? null) : null;
-  const basketNamesOnNetwork =
-    basketMapping !== null
-      ? basketMapping.supported
-          .map((m) => pairOptions.find((o) => o.pair === m.pair)?.ticker ?? m.pair)
-          .join(', ')
-      : '';
-  const advisorNote =
-    basketMapping !== null && recommendedPreset !== null
-      ? `Rổ khuyến nghị “${recommendedPreset.name}” trên mạng hiện tại có ${basketMapping.supported.length}/${recommendedPreset.pairs.length} mã giao dịch được${
-          basketNamesOnNetwork === '' ? '' : ` (${basketNamesOnNetwork})`
-        }. Live config lưu MỘT cặp chính — nút dưới chọn mã đầu của rổ, không tự lưu.`
-      : 'Live config lưu MỘT cặp chính; rổ đa mã (Crypto + Tech) dùng cho backtest xoay vòng ở màn Kiểm thử lịch sử.';
-  const applyRecommendedBasket = (): void => {
-    if (basketMainPair === null || !isSupportedPair(basketMainPair.pair)) return;
-    // Chỉ đổi bản nháp cặp chính (như bấm vào một cặp) — KHÔNG tự lưu; vẫn phải bấm “Áp dụng ngay”.
-    setHotPair(basketMainPair.pair);
-    setHotMsg(
-      `Đã chọn ${basketMainPair.pair} làm cặp chính (mã đầu của rổ khuyến nghị có trên mạng này) — bấm “Áp dụng ngay” để lưu.`
-    );
-  };
+  // Cặp chính đang chọn chỉ dùng để hiển thị/tín hiệu; TOP-1, không chấm điểm rổ trên 1 cặp.
+  const effectiveHotPair = hotPair !== null && pairOptions.some((m) => m.pair === hotPair) ? hotPair : null;
+  // Mô hình xoay vòng thật từ `/api/v4/portfolio` (rổ tín hiệu, cặp thực thi, mạng, preset).
+  const rotationModel = rotationModelFrom(v4Portfolio?.data ?? null, configSummary?.network ?? network ?? null);
+  const rotationNote = rotationExplanation(rotationModel);
   const currentBase = getApiBase();
   const healthTarget = `${currentBase === '' ? 'https://<ten-service>.onrender.com' : currentBase}/health`;
   const renderEnvSnippet = [
@@ -462,30 +437,30 @@ export function ServiceCenterView({
     'MODE=PAPER',
     'EXECUTION_MODE=PAPER',
     'STRATEGY_VERSION=V4',
-    'V4_TARGET_VOL_PCT=18.0',
+    'V4_TARGET_VOL_PCT=28',
     'V4_KELLY_FRACTION=0.35',
     'SOLANA_JITO_ENABLED=false',
-    `DASHBOARD_AUTH_TOKEN=${token || '<tao-chuoi-32-ky-tu>'}`,
+    'DASHBOARD_AUTH_TOKEN=<ma-ket-noi-32-ky-tu>',
     'SUPABASE_URL=https://<project>.supabase.co',
     'SUPABASE_SERVICE_ROLE_KEY=<service_role_key>',
-    'CORS_ALLOWED_ORIGIN=*'
+    'CORS_ALLOWED_ORIGIN=https://<ten-app-cua-ban>.vercel.app'
   ].join('\n');
 
   const strategyInfo = (
     <div className="svc-field">
       <span className="svc-field-label">Chiến lược</span>
-      <div className="input svc-readonly">Chiến lược cố định: ATH V4 · Xoay vòng 1D (Crypto + Tech)</div>
+      <div className="input svc-readonly">Chiến lược cố định: ATH V4 · Xoay vòng đa mã 1D</div>
     </div>
   );
 
   const targetVolField = (
     <label className="svc-field">
-      <span className="svc-field-label">Biến động mục tiêu σ* (%)</span>
+      <span className="svc-field-label">Dao động mục tiêu (%/năm)</span>
       <input
         className="input font-mono"
         type="number"
         min={5}
-        max={50}
+        max={60}
         step={1}
         value={hotTargetVolDraft}
         onChange={(e) => setHotTargetVolDraft(e.target.value)}
@@ -565,8 +540,8 @@ export function ServiceCenterView({
       ) : (
         <div className="input svc-readonly">
           {configSummary?.effectiveOrderSizePct !== undefined
-            ? `AUTO (${configSummary.effectiveOrderSizePct.toFixed(0)}%)`
-            : 'AUTO'}
+            ? `Tự động (${configSummary.effectiveOrderSizePct.toFixed(0)}%)`
+            : 'Tự động'}
         </div>
       )}
     </label>
@@ -574,15 +549,11 @@ export function ServiceCenterView({
 
   const pairPickerBlock = (
     <div className="svc-pairs">
-      <span className="svc-field-label">Cặp giao dịch chính</span>
-      <BasketAdvisorBanner
-        advisor={advisor}
-        onApplyRecommended={basketMainPair === null ? null : applyRecommendedBasket}
-        note={advisorNote}
-      />
-      <div className="pair-option-grid" role="group" aria-label="Chọn cặp giao dịch chính">
+      <span className="svc-field-label">Cặp chính (xem biểu đồ/tín hiệu)</span>
+      <p className="svc-hint svc-rotation-note">{rotationNote}</p>
+      <div className="pair-option-grid" role="group" aria-label="Chọn cặp chính hiển thị">
         {pairOptions.map((m) => {
-          const selected = hotPair === m.pair;
+          const selected = effectiveHotPair === m.pair;
           return (
             <button
               key={m.pair}
@@ -596,7 +567,7 @@ export function ServiceCenterView({
               <span className="pair-option-dot" style={{ background: m.color }} />
               <span className="pair-option-body">
                 <strong>
-                  {m.ticker} <SectorTag sector={classifySector(m.pair)} />
+                  {m.ticker} <SectorTag sector={classifySector(m.pair)} label={sectorDisplayLabel(m.pair)} />
                 </strong>
                 <span>{m.name}</span>
               </span>
@@ -605,7 +576,11 @@ export function ServiceCenterView({
           );
         })}
       </div>
-      <span className="svc-hint">Bấm “Áp dụng ngay” để lưu cặp và cấu hình.</span>
+      <span className="svc-hint">
+        {effectiveHotPair === null
+          ? 'Chưa chọn cặp chính — hãy chọn một cặp (hoặc bấm “Đọc lại” nếu cấu hình chưa tải được).'
+          : 'Cặp chính chỉ đổi mã xem trên biểu đồ/tín hiệu — bot vẫn xoay vòng rổ đa mã. Bấm “Áp dụng ngay” để lưu.'}
+      </span>
     </div>
   );
 
@@ -685,9 +660,14 @@ export function ServiceCenterView({
 
   const riskSummary = `Hard SL: -${(hotSlBps / 100).toFixed(2)}% · Chandelier Adaptive · Max Gas: $${hotMaxGas.toFixed(3)}`;
 
+  const readinessModeTitle = formatModeLabel(readiness?.mode) ?? readiness?.mode ?? '';
   const readinessPill = (
     <Pill tone={readiness ? (readiness.liveReady ? 'ok' : 'warn') : 'default'}>
-      {readiness ? (readiness.liveReady ? 'SẴN SÀNG LIVE' : `${readiness.mode} · CHƯA MỞ LIVE`) : 'CHƯA KIỂM TRA'}
+      {readiness
+        ? readiness.liveReady
+          ? 'SẴN SÀNG LIVE'
+          : `${readinessModeTitle} · CHƯA MỞ LIVE`
+        : 'CHƯA KIỂM TRA'}
     </Pill>
   );
 
@@ -695,12 +675,12 @@ export function ServiceCenterView({
     <>
       <div className="svc-readiness-grid">
         {[
-          { k: 'RPC Online', ok: readiness.rpcOnline },
-          { k: 'Allowlist', ok: readiness.allowlistLoaded },
-          { k: 'Địa chỉ Ví', ok: readiness.walletConfigured },
-          { k: 'Private Key', ok: readiness.privateKeyPresent },
-          { k: 'LIVE_CONFIRM', ok: readiness.liveConfirmOk },
-          { k: 'Kill Switch mở', ok: !readiness.killSwitchHalted }
+          { k: 'Kết nối máy chủ', ok: readiness.rpcOnline },
+          { k: 'Danh sách cặp được phép', ok: readiness.allowlistLoaded },
+          { k: 'Địa chỉ ví', ok: readiness.walletConfigured },
+          { k: 'Khoá riêng', ok: readiness.privateKeyPresent },
+          { k: 'Đã xác nhận LIVE', ok: readiness.liveConfirmOk },
+          { k: 'Chưa kích hoạt dừng khẩn cấp', ok: !readiness.killSwitchHalted }
         ].map((item) => (
           <div key={item.k} className="svc-check">
             <span className="svc-check-k">{item.k}</span>
@@ -709,13 +689,16 @@ export function ServiceCenterView({
         ))}
       </div>
       {readiness.blockers.length > 0 ? (
-        <div className="svc-techline">Điểm chặn LIVE: {readiness.blockers.join(' · ')}</div>
+        <details className="svc-sec-details">
+          <summary>Chi tiết kỹ thuật ({readiness.blockers.length} điểm chặn)</summary>
+          <div className="svc-techline">Điểm chặn LIVE: {readiness.blockers.join(' · ')}</div>
+        </details>
       ) : null}
     </>
   ) : (
     <div className="svc-hint">
       {!connected
-        ? 'Nhập API Token để kiểm tra 6 chốt an toàn trước khi bật LIVE.'
+        ? 'Nhập mã kết nối để kiểm tra 6 chốt an toàn trước khi bật LIVE.'
         : 'Đang đọc /api/execution/readiness…'}
     </div>
   );
@@ -734,7 +717,11 @@ export function ServiceCenterView({
             {lite ? 'Cài đặt & An toàn' : 'Cài đặt Bot & Kết nối Cloud'}
           </h2>
           <Pill tone="ok">
-            {activeTier} · {lic?.deploymentMode ?? serviceInfo?.deploymentMode ?? 'LOCAL'}
+            {activeTier === 'FULL' ? 'Bản đầy đủ' : activeTier} ·{' '}
+            {(() => {
+              const dep = lic?.deploymentMode ?? serviceInfo?.deploymentMode ?? 'LOCAL';
+              return dep === 'LOCAL' ? 'Máy này' : dep === 'CLOUD' ? 'Đám mây' : dep;
+            })()}
           </Pill>
         </div>
         <Btn kind="normal" onClick={onBack}>
@@ -748,11 +735,20 @@ export function ServiceCenterView({
           {plaintextDetected ? (
             <section className="svc-banner warn" role="alert">
               <div className="svc-banner-body">
-                <span className="svc-banner-title">Phát hiện secret đang lưu plaintext trong .env</span>
+                <span className="svc-banner-title">Thông tin nhạy cảm chưa được bảo vệ</span>
                 <p className="svc-banner-text">
-                  {plaintextKeys.length > 0 ? `Khoá: ${plaintextKeys.join(', ')}. ` : ''}
-                  Mã hóa bằng Windows DPAPI để khoá không còn nằm dạng chữ thường trên đĩa.
+                  {plaintextKeys.length > 0 ? `Có ${plaintextKeys.length} ` : 'Có '}
+                  khoá bí mật đang lưu dạng chữ thường trên máy. Bấm “Khoá bảo vệ ngay” để khoá lại bằng tài khoản
+                  Windows — chỉ máy này mở được.
                 </p>
+                <details className="svc-sec-details">
+                  <summary>Chi tiết kỹ thuật</summary>
+                  <p className="svc-banner-text">
+                    Phát hiện secret dạng plaintext trong tệp .env
+                    {plaintextKeys.length > 0 ? ` (${plaintextKeys.join(', ')})` : ''}. Mã hoá bằng Windows DPAPI để
+                    khoá không còn nằm dạng chữ thường trên đĩa.
+                  </p>
+                </details>
               </div>
               <div className="svc-banner-actions">
                 <Btn
@@ -761,7 +757,7 @@ export function ServiceCenterView({
                   disabled={encrypting || !connected}
                   onClick={() => void handleEncryptSecrets()}
                 >
-                  {encrypting ? 'Đang mã hóa…' : 'Mã hóa secret ngay'}
+                  {encrypting ? 'Đang khoá bảo vệ…' : 'Khoá bảo vệ ngay'}
                 </Btn>
               </div>
             </section>
@@ -769,11 +765,18 @@ export function ServiceCenterView({
           {serviceRoleInDesktop ? (
             <section className="svc-banner danger" role="alert">
               <div className="svc-banner-body">
-                <span className="svc-banner-title">Rủi ro cao: SUPABASE_SERVICE_ROLE_KEY trong chế độ desktop</span>
+                <span className="svc-banner-title">Cấu hình cloud chưa an toàn cho bản desktop</span>
                 <p className="svc-banner-text">
-                  Khoá service_role bỏ qua Row Level Security. Desktop chỉ nên dùng SUPABASE_ANON_KEY + RLS — hãy xoá
-                  khoá này khỏi .env.
+                  Máy đang dùng khoá quản trị Supabase có toàn quyền. Bản desktop chỉ nên dùng khoá công khai kèm quy
+                  tắc bảo vệ dữ liệu — hãy xoá khoá quản trị khỏi tệp cấu hình.
                 </p>
+                <details className="svc-sec-details">
+                  <summary>Chi tiết kỹ thuật</summary>
+                  <p className="svc-banner-text">
+                    SUPABASE_SERVICE_ROLE_KEY bỏ qua Row Level Security (RLS). Desktop chỉ nên dùng
+                    SUPABASE_ANON_KEY + RLS — xoá SUPABASE_SERVICE_ROLE_KEY khỏi .env.
+                  </p>
+                </details>
               </div>
             </section>
           ) : null}
@@ -842,9 +845,9 @@ export function ServiceCenterView({
             <h3 className="svc-h3">Cấu hình Bot</h3>
             <Pill tone={configSummary ? 'ok' : !connected ? 'warn' : 'bad'}>
               {configSummary
-                ? `${configSummary.network.toUpperCase()} · ${configSummary.mode} · ${configSummary.tradingPair ?? hotPair} · Xoay vòng 1D`
+                ? `${configSummary.network.toUpperCase()} · ${formatModeLabel(configSummary.mode) ?? configSummary.mode} · ${configSummary.tradingPair ?? effectiveHotPair ?? '—'} · Xoay vòng 1D`
                 : !connected
-                  ? 'CHƯA NẠP TOKEN'
+                  ? 'CHƯA KẾT NỐI'
                   : 'CHƯA ĐỌC ĐƯỢC'}
             </Pill>
           </div>
@@ -855,7 +858,8 @@ export function ServiceCenterView({
             <Btn
               kind="primary"
               small
-              disabled={hotSaving || !connected}
+              disabled={hotSaving || !connected || effectiveHotPair === null}
+              title={effectiveHotPair === null ? 'Chọn cặp chính trước khi áp dụng' : 'Áp dụng cấu hình ngay'}
               onClick={() => void handleApplyHotConfig()}
             >
               {hotSaving ? 'Đang áp dụng…' : 'Áp dụng ngay'}
@@ -878,9 +882,7 @@ export function ServiceCenterView({
             <details className="adv-details">
               <summary>
                 <span className="adv-title">Nâng cao</span>
-                <span className="adv-hint">
-                  Vol · Kelly{isSolana ? ' · Jito' : ''} · ngưỡng rủi ro
-                </span>
+                <span className="adv-hint">Rủi ro, phí &amp; Jito{isSolana ? ' (Solana)' : ''}</span>
               </summary>
               <div className="adv-body">
                 <div className="svc-grid svc-grid-2">
@@ -933,7 +935,7 @@ export function ServiceCenterView({
         <div className="flex items-center justify-between gap-2 flex-wrap">
           <div className="flex items-center gap-2 flex-wrap">
             <h3 className="lbl m-0">Giám sát Từ xa (Local + Cloud Fleet)</h3>
-            <Pill tone="default">{fleet ? (fleet.source ?? 'local').toUpperCase() : 'CHƯA NẠP TOKEN'}</Pill>
+            <Pill tone="default">{fleet ? (fleet.source ?? 'local').toUpperCase() : 'CHƯA KẾT NỐI'}</Pill>
           </div>
           <div className="flex items-center gap-2 flex-wrap">
             <Btn kind="normal" small disabled={fleetLoading || !connected} onClick={loadFleet}>
@@ -975,7 +977,7 @@ export function ServiceCenterView({
           </div>
         ) : (
           <div className="text-xs text-[var(--text-muted)]">
-            {!connected ? 'Nhập API Token ở thanh trên để xem danh sách máy đang chạy.' : 'Chưa có máy nào đồng bộ heartbeat.'}
+            {!connected ? 'Nhập mã kết nối ở thanh trên để xem danh sách máy đang chạy.' : 'Chưa có máy nào đồng bộ heartbeat.'}
           </div>
         )}
       </section>
@@ -1053,10 +1055,10 @@ export function ServiceCenterView({
             <div className="flex flex-col gap-1">
               <div className="font-semibold text-sm text-[var(--text-primary)]">4. Vercel Free</div>
               <p className="text-xs text-[var(--text-secondary)] m-0">
-                Deploy <span className="font-mono">bot_ban_moi/07_dashboard</span> để xem mọi nơi.
+                Deploy thư mục <span className="font-mono">web</span> để xem mọi nơi.
               </p>
             </div>
-            <Btn kind="normal" onClick={() => void copySnippet('vercel', 'bot_ban_moi/07_dashboard')}>
+            <Btn kind="normal" onClick={() => void copySnippet('vercel', 'web')}>
               {copiedKey === 'vercel' ? 'Đã Copy Path!' : 'Copy Root Dir'}
             </Btn>
           </div>

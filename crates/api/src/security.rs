@@ -1,8 +1,10 @@
 //! Bảo mật secret của Desktop API (Phase 2.1).
 //!
 //! - Đọc `.env` có giá trị `dpapi:<base64>` ⇒ giải mã **trong RAM** qua `engine::secret_store`;
-//!   plaintext cũ vẫn đọc được để tương thích ngược nhưng bị đánh dấu cảnh báo
-//!   [`engine::secret_store::PLAINTEXT_SECRET_DETECTED`] (không bao giờ log giá trị).
+//!   gồm cả `DASHBOARD_AUTH_TOKEN` và các RPC URL keys (`RPC_URL_*`, `ARB_RPC_*`, `SOLANA_RPC_*`)
+//!   vì token/RPC giờ nằm trong `SECRET_KEYS`; plaintext cũ vẫn đọc được để tương thích ngược
+//!   nhưng bị đánh dấu cảnh báo [`engine::secret_store::PLAINTEXT_SECRET_DETECTED`] (không bao
+//!   giờ log giá trị).
 //! - Desktop (`CLOUD_MODE=false`) có `SUPABASE_SERVICE_ROLE_KEY` ⇒ cảnh báo rủi ro cao
 //!   `serviceRoleInDesktop`; hỗ trợ `SUPABASE_ANON_KEY` + RLS.
 //! - `POST /api/security/encrypt-secrets`: mã hóa tại chỗ các secret còn plaintext trong file `.env`
@@ -127,7 +129,8 @@ impl SecurityStatus {
 
 /// Chuẩn bị env cho API từ env **THÔ** đã parse:
 /// 1. Chụp cảnh báo plaintext / service_role / anon key trên giá trị thô;
-/// 2. Giải mã các giá trị `dpapi:` trong RAM bằng `engine::secret_store::decrypt_env_map`.
+/// 2. Giải mã các giá trị `dpapi:` trong RAM bằng `engine::secret_store::decrypt_env_map`
+///    (bao gồm token dashboard và các RPC URL keys).
 ///
 /// Lỗi giải mã DPAPI ⇒ fail-closed (trả `Err` không kèm giá trị secret).
 pub fn prepare_env(
@@ -242,5 +245,69 @@ pub async fn encrypt_secrets_handler(
         }
         Ok(Err(error)) => server_error("secret_encryption_failed", error),
         Err(error) => server_error("secret_encryption_failed", error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn raw_map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn security_status_flags_plaintext_dashboard_token_and_rpc_urls() {
+        let raw = raw_map(&[
+            ("DASHBOARD_AUTH_TOKEN", "plain-token-0123456789abcdef"),
+            ("RPC_URL_PRIMARY", "https://arb1.arbitrum.io/rpc?key=SECRET_RPC"),
+            ("SOLANA_RPC_FALLBACK_1", "https://solana-rpc.publicnode.com"),
+            ("MODE", "PAPER"),
+        ]);
+        let status = SecurityStatus::from_raw_env(&raw, false, true);
+        for key in [
+            "DASHBOARD_AUTH_TOKEN",
+            "RPC_URL_PRIMARY",
+            "SOLANA_RPC_FALLBACK_1",
+        ] {
+            assert!(
+                status.plaintext_secret_keys.iter().any(|k| k == key),
+                "{key} phải bị cảnh báo plaintext: {:?}",
+                status.plaintext_secret_keys
+            );
+        }
+        let json = status.to_json().to_string();
+        for value in ["plain-token-0123456789abcdef", "SECRET_RPC", "solana-rpc.publicnode.com"] {
+            assert!(!json.contains(value), "security payload lộ giá trị: {value}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn prepare_env_decrypts_dpapi_token_and_rpc_urls_in_ram() {
+        let token = "0123456789abcdef0123456789abcdef";
+        let rpc_arb = "https://arb1.arbitrum.io/rpc?key=DPAPI_RPC";
+        let rpc_sol = "https://api.mainnet-beta.solana.com";
+        let enc_token = engine::secret_store::protect_secret(token).unwrap();
+        let enc_arb = engine::secret_store::protect_secret(rpc_arb).unwrap();
+        let enc_sol = engine::secret_store::protect_secret(rpc_sol).unwrap();
+        let raw = raw_map(&[
+            ("DASHBOARD_AUTH_TOKEN", enc_token.as_str()),
+            ("RPC_URL_PRIMARY", enc_arb.as_str()),
+            ("SOLANA_RPC_PRIMARY", enc_sol.as_str()),
+            ("MODE", "PAPER"),
+        ]);
+
+        let (decrypted, status) = prepare_env(&raw, false, true).unwrap();
+        assert_eq!(decrypted.get("DASHBOARD_AUTH_TOKEN").map(String::as_str), Some(token));
+        assert_eq!(decrypted.get("RPC_URL_PRIMARY").map(String::as_str), Some(rpc_arb));
+        assert_eq!(decrypted.get("SOLANA_RPC_PRIMARY").map(String::as_str), Some(rpc_sol));
+        assert_eq!(decrypted.get("MODE").map(String::as_str), Some("PAPER"));
+        assert!(status.plaintext_secret_keys.is_empty(), "{:?}", status.plaintext_secret_keys);
+        // Env thô không bị mutate.
+        assert!(engine::secret_store::is_dpapi(&raw["DASHBOARD_AUTH_TOKEN"]));
     }
 }

@@ -28,9 +28,7 @@ const PAIR_SYMBOL_MAP: Readonly<Record<ChartPair, string>> = {
   'GLDX-USDT': 'AMEX:GLD',
   'CRCLX-USDT': 'NYSE:CRCL',
   'ETH-USDT': 'BINANCE:ETHUSDT',
-  'BTC-USDT': 'BINANCE:BTCUSDT',
-  'ARB-USDT': 'BINANCE:ARBUSDT',
-  'LINK-USDT': 'BINANCE:LINKUSDT'
+  'BTC-USDT': 'BINANCE:BTCUSDT'
 };
 
 export function resolveChartSymbol(pair: string | null | undefined): string {

@@ -566,6 +566,18 @@ section[id] {
   background: var(--color-warning-amber);
 }
 
+.radar-dot[data-state="bad"] {
+  background: var(--semantic-danger);
+}
+
+.radar-dot[data-state="warn"] {
+  background: var(--semantic-warning);
+}
+
+.radar-dot[data-state="ok"] {
+  background: var(--semantic-success);
+}
+
 @keyframes radar-pulse {
   0%, 100% {
     opacity: 1;
@@ -1981,8 +1993,23 @@ td.n {
     border-bottom: 1px solid var(--border-subtle);
   }
   .v5-nav {
+    flex: 0 1 auto;
     flex-direction: row;
     flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+  }
+  .v5-nav-btn {
+    flex: 0 0 auto;
+    min-height: 34px;
+    padding: 8px 10px;
+    justify-content: center;
+  }
+  .v5-side-pro-toggle {
+    display: none;
+  }
+  .v5-mobile-pro-toggle {
+    display: inline-flex;
   }
   .v5-chart-stats {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -2272,14 +2299,22 @@ td.n {
   display: flex;
   flex-direction: column;
   margin: 0 -12px;
-  max-height: 380px;
-  overflow-y: auto;
+  max-height: none;
+  overflow: visible;
+}
+
+.ov-empty {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: 640px;
+  margin: 8px auto;
 }
 
 .ov-pair-row {
   position: relative;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 116px 104px 148px;
+  grid-template-columns: minmax(0, 1fr) 116px 104px 176px;
   grid-template-areas: "id price change action";
   align-items: center;
   gap: 16px;
@@ -2331,17 +2366,30 @@ td.n {
 .ov-pair-ticker {
   display: flex;
   align-items: baseline;
-  gap: 4px;
+  gap: 1px;
   font-size: 15px;
   font-weight: 700;
   color: var(--text-primary);
   line-height: 1.25;
+  flex-wrap: wrap;
 }
 
 .ov-pair-quote {
   font-size: 13px;
   font-weight: 500;
   color: var(--text-muted);
+}
+
+.ov-watch-only {
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-canvas);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  white-space: nowrap;
 }
 
 .ov-held {
@@ -2566,6 +2614,12 @@ td.n {
   color: var(--text-secondary);
   border: 1px dashed var(--border-default);
   border-radius: var(--radius-control);
+}
+
+.ov-empty.is-error {
+  color: var(--semantic-danger);
+  background: var(--danger-subtle);
+  border-color: var(--danger-border);
 }
 
 /* ─────────────────────────── Settings (lite) ─────────────────────────── */
@@ -3827,4 +3881,244 @@ td.n .dt-cell {
   .bsk-counts {
     gap: 2px 12px;
   }
+}
+
+/* ==========================================================================
+   V5.1 UX remediation — first-run onboarding, compact safety bar, error banner
+   ========================================================================== */
+
+/* First-run: một màn, một cột, rõ ràng */
+.v5-onboarding {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  width: 100%;
+  max-width: 640px;
+  margin: 0 auto;
+  min-width: 0;
+}
+
+.v5-onboarding-head {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.v5-onboarding-title {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--text-primary);
+}
+
+.v5-onboarding-lead {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.v5-onboarding-lead strong {
+  color: var(--text-primary);
+}
+
+.v5-onboarding-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+/* Đánh số thứ tự rõ ràng (Tailwind preflight reset ol về list-style: none) */
+.v5-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding-left: 22px;
+  list-style: decimal outside;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-primary);
+}
+
+.v5-steps > li {
+  padding-left: 2px;
+}
+
+.v5-steps > li::marker {
+  font-weight: 700;
+  color: var(--text-secondary);
+}
+
+.v5-steps strong {
+  color: var(--text-primary);
+}
+
+.v5-manual {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-control);
+  background: var(--bg-canvas);
+  padding: 10px 12px;
+  min-width: 0;
+}
+
+.v5-manual > summary {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-primary);
+  min-height: 28px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  user-select: none;
+  list-style: none;
+}
+
+.v5-manual > summary::-webkit-details-marker {
+  display: none;
+}
+
+.v5-manual > summary::before {
+  content: '▸';
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1;
+}
+
+.v5-manual[open] > summary::before {
+  content: '▾';
+}
+
+.v5-mobile-pro-toggle {
+  display: none;
+}
+
+.svc-rotation-note {
+  margin: 0 0 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-control);
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  line-height: 1.45;
+}
+
+.v5-manual-body {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.v5-manual .token-connect-form {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.v5-manual .token-input-group {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.v5-onboarding-note {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+/* Sidebar: khoá tab khi chưa kết nối */
+.v5-nav-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.v5-nav-btn:disabled:hover {
+  background: transparent;
+  color: var(--text-secondary);
+}
+
+/* Thanh an toàn gọn cho giao diện Đơn giản */
+.hdr-compact {
+  min-height: 48px;
+  padding: 8px 14px;
+}
+
+/* Overview: banner lỗi API + mô tả rổ xoay vòng */
+.ov-error {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  background: var(--danger-subtle);
+  border-color: var(--danger-border);
+}
+
+.ov-error-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 260px;
+}
+
+.ov-error-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--semantic-danger);
+}
+
+.ov-error-text {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.ov-rotation-line {
+  color: var(--text-primary);
+}
+
+.ov-rotation-preset {
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+.ov-note {
+  margin: 2px 0 0;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text-muted);
+}
+
+.chart-ohlc-line {
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+/* ServiceCenter: chi tiết kỹ thuật cảnh báo bảo mật */
+.svc-sec-details {
+  margin-top: 2px;
+  font-size: 13px;
+}
+
+.svc-sec-details > summary {
+  cursor: pointer;
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+
+.svc-sec-details > p {
+  margin: 6px 0 0;
 }

@@ -25,6 +25,9 @@ const COMMODITY_TICKERS: readonly string[] = ['GLD', 'SLV'];
 /** Mirror `PRE_IPO_TICKERS` — token pre-IPO chỉ giao dịch trên DEX, nhóm thử nghiệm `other`. */
 const PRE_IPO_TICKERS: readonly string[] = ['SPCX', 'ANT'];
 
+/** Mirror `TOKENIZED_EQUITY_TICKERS` — cổ phiếu/ETF token hoá, không phải Crypto. */
+const TOKENIZED_EQUITY_TICKERS: readonly string[] = ['SPY', 'QQQ', 'COIN', 'MSTR', 'CRCL'];
+
 const QUOTE_SUFFIXES: readonly string[] = ['USDT', 'USDC', 'USD'];
 
 /** Crypto mở rộng để kiểm thử cảnh báo đồng pha (checklist §6.3 — thêm 6–7 altcoin). */
@@ -38,7 +41,7 @@ export const ROTATION_MAX_SYMBOLS = 40;
 
 export const SECTOR_ORDER: readonly AssetSector[] = ['crypto', 'tech', 'other'];
 
-export const SECTOR_LABEL: Readonly<Record<AssetSector, string>> = { crypto: 'Crypto', tech: 'Tech', other: 'Other' };
+export const SECTOR_LABEL: Readonly<Record<AssetSector, string>> = { crypto: 'Crypto', tech: 'Tech', other: 'Khác' };
 
 /** Khoảng khuyến nghị của từng nhóm (spec §1: 2–3 Crypto lõi, 6–8+ Tech phân hóa). */
 export const RECOMMENDED_RANGE: Readonly<Record<AssetSector, string>> = { crypto: '2–3', tech: '6–8+', other: '0' };
@@ -72,6 +75,22 @@ function isCommodityBase(base: string): boolean {
   return stripped !== '' && COMMODITY_TICKERS.includes(stripped);
 }
 
+function isTokenizedEquityBase(base: string): boolean {
+  if (TOKENIZED_EQUITY_TICKERS.includes(base)) return true;
+  const stripped = base.endsWith('X') ? base.slice(0, -1) : '';
+  return stripped !== '' && TOKENIZED_EQUITY_TICKERS.includes(stripped);
+}
+
+/** Nhãn hiển thị thân thiện cho cổ phiếu/ETF token hoá; các mã khác dùng nhãn nhóm chuẩn. */
+export function sectorDisplayLabel(symbolOrPair: string): string {
+  const { base } = splitSymbol(symbolOrPair);
+  if (isTokenizedEquityBase(base)) {
+    const stripped = base.endsWith('X') ? base.slice(0, -1) : base;
+    return stripped === 'SPY' || stripped === 'QQQ' ? 'ETF' : 'Cổ phiếu';
+  }
+  return SECTOR_LABEL[classifySector(symbolOrPair)];
+}
+
 /** Mirror `engine::v4_basket::classify_asset_sector` — nhận cả ticker trần (`NVDA`), cặp (`BTC-USDT`), tokenized (`NVDAX-USDT`). */
 export function classifySector(symbolOrPair: string): AssetSector {
   const trimmed = symbolOrPair.trim();
@@ -82,6 +101,7 @@ export function classifySector(symbolOrPair: string): AssetSector {
   if (isTechBase(base)) return 'tech';
   if (isCommodityBase(base)) return 'other';
   if (PRE_IPO_TICKERS.includes(base)) return 'other';
+  if (isTokenizedEquityBase(base)) return 'other';
   if (quote !== null && QUOTE_SUFFIXES.includes(quote)) return 'crypto';
   return 'other';
 }

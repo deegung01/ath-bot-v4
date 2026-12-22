@@ -712,6 +712,21 @@ pub enum OrderChainStatus {
 
 pub trait OrderChainReader {
     fn inspect_order(&self, order: &db::OrderRow) -> OrderChainStatus;
+
+    /// Đồng bộ `pair_states` từ on-chain cho một order đã `Confirmed` trong startup recovery.
+    /// Trả `Err` (mặc định fail-closed) nghĩa là CHƯA đối soát xong ⇒ order giữ `Confirmed`
+    /// và `entry_allowed` bị chặn cho tới khi đồng bộ thành công.
+    fn reconcile_confirmed_order(
+        &self,
+        _conn: &Connection,
+        order: &db::OrderRow,
+        _now_ms: i64,
+    ) -> Result<(), String> {
+        Err(format!(
+            "CONFIRMED_ORDER_RECONCILE_UNSUPPORTED: {}",
+            order.id
+        ))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -734,15 +749,35 @@ pub struct OrderRecoveryReport {
     pub entry_allowed: bool,
 }
 
-/// Reconciles `SIGNED`, `BROADCAST`, `CONFIRMING`, `UNKNOWN` orders on startup.
-/// Never blind-retries; trips `BreakerCode::UnknownTxState` on uncertain outcomes.
+fn list_confirmed_orders(conn: &Connection) -> rusqlite::Result<Vec<db::OrderRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT id FROM orders WHERE status = 'CONFIRMED' ORDER BY created_ms ASC, rowid ASC",
+    )?;
+    let ids: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(0))?
+        .filter_map(Result::ok)
+        .collect();
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        if let Some(row) = db::get_order(conn, &id)? {
+            out.push(row);
+        }
+    }
+    Ok(out)
+}
+
+/// Reconciles `SIGNED`, `BROADCAST`, `CONFIRMING`, `UNKNOWN` (and any leftover `CONFIRMED` not yet
+/// reconciled) orders on startup. Never blind-retries; trips `BreakerCode::UnknownTxState` on
+/// uncertain outcomes. A `Confirmed` order only becomes `Reconciled` (and stops blocking entries)
+/// after `OrderChainReader::reconcile_confirmed_order` succeeds in syncing `pair_states` from chain.
 pub fn recover_orders_on_startup(
     conn: &Connection,
     reader: &dyn OrderChainReader,
     now_ms: i64,
     idle_breaker: BreakerState,
 ) -> Result<OrderRecoveryReport, OrderFsmError> {
-    let orders = db::list_recoverable_orders(conn)?;
+    let mut orders = db::list_recoverable_orders(conn)?;
+    orders.extend(list_confirmed_orders(conn)?);
     let mut transitions = Vec::new();
     let mut unresolved_order_ids = Vec::new();
     let mut resolved = 0usize;
@@ -751,6 +786,31 @@ pub fn recover_orders_on_startup(
     for order in &orders {
         let from = OrderState::parse(&order.status)
             .ok_or_else(|| OrderFsmError::UnknownStoredStatus(order.status.clone()))?;
+        if from == OrderState::Confirmed {
+            // Order đã Confirmed từ lần chạy trước nhưng chưa đối soát xong pair_states.
+            match reader.reconcile_confirmed_order(conn, order, now_ms) {
+                Ok(()) => {
+                    transition_order(
+                        conn,
+                        &order.id,
+                        OrderState::Reconciled,
+                        &db::OrderPatch::default(),
+                        now_ms,
+                    )?;
+                    transitions.push(OrderRecoveryItem {
+                        order_id: order.id.clone(),
+                        client_order_id: order.client_order_id.clone(),
+                        network: order.network.clone(),
+                        pair: order.pair.clone(),
+                        from: OrderState::Confirmed,
+                        to: OrderState::Reconciled,
+                    });
+                    resolved += 1;
+                }
+                Err(_) => unresolved_order_ids.push(order.id.clone()),
+            }
+            continue;
+        }
         let outcome = reader.inspect_order(order);
         match outcome {
             OrderChainStatus::Confirmed { amount_out, tx_hash } => {
@@ -772,7 +832,28 @@ pub fn recover_orders_on_startup(
                         to: target,
                     });
                 }
-                resolved += 1;
+                let confirmed = db::get_order(conn, &order.id)?.unwrap_or_else(|| order.clone());
+                match reader.reconcile_confirmed_order(conn, &confirmed, now_ms) {
+                    Ok(()) => {
+                        transition_order(
+                            conn,
+                            &order.id,
+                            OrderState::Reconciled,
+                            &db::OrderPatch::default(),
+                            now_ms,
+                        )?;
+                        transitions.push(OrderRecoveryItem {
+                            order_id: order.id.clone(),
+                            client_order_id: order.client_order_id.clone(),
+                            network: order.network.clone(),
+                            pair: order.pair.clone(),
+                            from: OrderState::Confirmed,
+                            to: OrderState::Reconciled,
+                        });
+                        resolved += 1;
+                    }
+                    Err(_) => unresolved_order_ids.push(order.id.clone()),
+                }
             }
             OrderChainStatus::Reverted {
                 error_code,
@@ -1374,8 +1455,15 @@ mod tests {
         let reader = MockOrderChainReader { outcomes };
         let report = recover_orders_on_startup(&conn, &reader, NOW, BREAKER_IDLE).unwrap();
         assert_eq!(report.checked, 4);
-        assert_eq!(report.resolved, 3);
-        assert_eq!(report.unresolved_order_ids, vec!["ord-conf-pend".to_string()]);
+        assert_eq!(report.resolved, 2);
+        assert_eq!(
+            report.unresolved_order_ids,
+            vec![
+                "ord-bcast-ok".to_string(),
+                "ord-conf-pend".to_string()
+            ],
+            "order Confirmed chưa có sync on-chain ⇒ giữ CONFIRMED + chặn entry"
+        );
         assert!(!report.breaker.active);
         assert!(!report.entry_allowed);
 
@@ -1496,8 +1584,16 @@ mod tests {
         )
         .unwrap();
         assert_eq!(report.checked, 3);
-        assert_eq!(report.resolved, 2);
-        assert_eq!(report.unresolved_order_ids, vec!["ord-unk-pend".to_string()]);
+        assert_eq!(report.resolved, 0);
+        assert_eq!(
+            report.unresolved_order_ids,
+            vec![
+                "ord-signed-ok".to_string(),
+                "ord-unk-pend".to_string(),
+                "ord-unk-ok".to_string()
+            ],
+            "Confirmed chưa reconcile order_pair_state ⇒ vẫn CONFIRMED + unresolved"
+        );
         assert!(!report.breaker.active);
         assert!(!report.entry_allowed);
 
@@ -1566,5 +1662,97 @@ mod tests {
             unk_rev.error_message.as_deref(),
             Some("transaction reverted on-chain")
         );
+    }
+
+    #[test]
+    fn confirmed_order_blocks_entry_until_pair_state_synced_then_becomes_reconciled() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct SyncReader {
+            outcomes: BTreeMap<String, OrderChainStatus>,
+            sync_ok: AtomicBool,
+            sync_calls: AtomicUsize,
+        }
+        impl OrderChainReader for SyncReader {
+            fn inspect_order(&self, order: &db::OrderRow) -> OrderChainStatus {
+                self.outcomes
+                    .get(&order.id)
+                    .cloned()
+                    .unwrap_or(OrderChainStatus::Unknown {
+                        reason: "missing mock entry".to_string(),
+                    })
+            }
+            fn reconcile_confirmed_order(
+                &self,
+                _conn: &Connection,
+                order: &db::OrderRow,
+                _now_ms: i64,
+            ) -> Result<(), String> {
+                self.sync_calls.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(
+                    order.status, "CONFIRMED",
+                    "phải sync pair_states khi order đang CONFIRMED, trước khi chuyển RECONCILED"
+                );
+                if self.sync_ok.load(Ordering::SeqCst) {
+                    Ok(())
+                } else {
+                    Err("pair_states sync pending".to_string())
+                }
+            }
+        }
+
+        let conn = db();
+        insert_test_order(&conn, "ord-conf-sync", "solana", "SOL-USDT", "BROADCAST", 10);
+        let mut outcomes = BTreeMap::new();
+        outcomes.insert(
+            "ord-conf-sync".to_string(),
+            OrderChainStatus::Confirmed {
+                amount_out: Some("3000000000".to_string()),
+                tx_hash: Some("sig-conf".to_string()),
+            },
+        );
+        let reader = SyncReader {
+            outcomes,
+            sync_ok: AtomicBool::new(false),
+            sync_calls: AtomicUsize::new(0),
+        };
+
+        // Sync chưa xong ⇒ order vẫn CONFIRMED, entry_allowed = false (kể cả khi không còn order pending khác).
+        let report = recover_orders_on_startup(&conn, &reader, NOW, BREAKER_IDLE).unwrap();
+        assert_eq!(report.checked, 1);
+        assert_eq!(report.resolved, 0);
+        assert_eq!(report.unresolved_order_ids, vec!["ord-conf-sync".to_string()]);
+        assert!(!report.entry_allowed, "chưa reconcile pair_states ⇒ cấm entry");
+        assert_eq!(
+            db::get_order(&conn, "ord-conf-sync").unwrap().unwrap().status,
+            "CONFIRMED"
+        );
+
+        // Tick startup kế tiếp: order CONFIRMED cũ vẫn được thử lại (không bị bỏ rơi) và vẫn chặn entry.
+        let report_retry = recover_orders_on_startup(&conn, &reader, NOW + 60_000, BREAKER_IDLE).unwrap();
+        assert_eq!(report_retry.unresolved_order_ids, vec!["ord-conf-sync".to_string()]);
+        assert!(!report_retry.entry_allowed);
+
+        // Sync thành công ⇒ Confirmed -> Reconciled, entry_allowed mở.
+        reader.sync_ok.store(true, Ordering::SeqCst);
+        let report_ok = recover_orders_on_startup(&conn, &reader, NOW + 120_000, BREAKER_IDLE).unwrap();
+        assert_eq!(report_ok.resolved, 1);
+        assert!(report_ok.unresolved_order_ids.is_empty());
+        assert!(report_ok.entry_allowed);
+        assert!(report_ok.transitions.iter().any(|t| {
+            t.order_id == "ord-conf-sync"
+                && t.from == OrderState::Confirmed
+                && t.to == OrderState::Reconciled
+        }));
+        let row = db::get_order(&conn, "ord-conf-sync").unwrap().unwrap();
+        assert_eq!(row.status, "RECONCILED");
+        assert_eq!(row.amount_out.as_deref(), Some("3000000000"));
+        assert_eq!(row.tx_hash.as_deref(), Some("sig-conf"));
+        assert_eq!(reader.sync_calls.load(Ordering::SeqCst), 3);
+
+        // Đã RECONCILED ⇒ lần startup sau không còn order nào, entry_allowed = true.
+        let report_clean = recover_orders_on_startup(&conn, &reader, NOW + 180_000, BREAKER_IDLE).unwrap();
+        assert_eq!(report_clean.checked, 0);
+        assert!(report_clean.entry_allowed);
     }
 }

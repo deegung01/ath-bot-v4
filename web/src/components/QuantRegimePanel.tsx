@@ -98,7 +98,7 @@ export function QuantRegimePanel({ v4Signal, onRefresh }: QuantRegimePanelProps)
                 ? `${sizing.finalSizePct.toFixed(1)}%`
                 : '—'}
             </Pill>
-            <Pill>Rủi ro mục tiêu: {sizing ? `${sizing.targetVolPct.toFixed(0)}%` : '—'}</Pill>
+            <Pill>Dao động mục tiêu: {sizing ? `${sizing.targetVolPct.toFixed(0)}%/năm` : '—'}</Pill>
             <Pill>
               Lợi nhuận tối thiểu:{' '}
               {sizing?.requiredTargetBps !== null && sizing?.requiredTargetBps !== undefined
@@ -198,8 +198,8 @@ export function QuantRegimePanel({ v4Signal, onRefresh }: QuantRegimePanelProps)
               </div>
 
               <div className="flex flex-wrap gap-2 min-w-0">
-                <div className="gate-pill" data-state="online" title="Hệ số điều chỉnh theo mức biến động mục tiêu">
-                  <span>Co giãn theo biến động ({sizing ? `${sizing.targetVolPct.toFixed(0)}%` : '—'}):</span>
+                <div className="gate-pill" data-state="online" title="Hệ số điều chỉnh theo dao động mục tiêu (%/năm)">
+                  <span>Co giãn theo biến động ({sizing ? `${sizing.targetVolPct.toFixed(0)}%/năm` : '—'}):</span>
                   <span className="font-semibold text-[var(--text-primary)]">×{fmtNum(sizing?.volTargetMult, 2)}</span>
                 </div>
                 <div className="gate-pill" data-state="online" title="Hệ số điều chỉnh theo tỷ lệ Kelly">

@@ -22,7 +22,7 @@
 
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 
-import { Header, type DashboardTab } from './Header';
+import { Header, TokenConnectForm, type DashboardTab } from './Header';
 import {
   describeFailure,
   exchangeAuthCode,
@@ -64,6 +64,7 @@ import { PricesSection } from './sections/PricesSection';
 import { StatusSection } from './sections/StatusSection';
 import { SwapSection } from './sections/SwapSection';
 import { VolumeSection } from './sections/VolumeSection';
+import { isLiveMode, modeLabel as formatModeLabel } from './mode';
 import type {
   AlertsPayload,
   CandlesPayload,
@@ -173,7 +174,12 @@ export default function App(): ReactNode {
       })
       .catch((e: unknown) => {
         if (isAbort(e)) return;
-        setAuthNotice(`Không đổi được mã đăng nhập một lần: ${describeFailure(toFailure(e))}`);
+        const failure = toFailure(e);
+        setAuthNotice(
+          failure.status === 401
+            ? 'Mã kết nối một lần không hợp lệ hoặc đã hết hạn — hãy mở lại Dashboard từ ATH-Bot.exe.'
+            : `Không kết nối được bằng mã kết nối một lần: ${describeFailure(failure)}`
+        );
       });
   }, []);
 
@@ -250,7 +256,7 @@ export default function App(): ReactNode {
     pollAuth
   );
   const v4Portfolio = usePoll<V4PortfolioPayload>(
-    isOverview ? '/api/v4/portfolio' : null,
+    isOverview || activeTab === 'service' || activeTab === 'simulator' ? '/api/v4/portfolio' : null,
     STATUS_POLL_MS,
     token,
     pollAuth
@@ -274,7 +280,18 @@ export default function App(): ReactNode {
     pollAuth
   );
 
-  const unauthorized = status.error !== null && status.error.status === 401 ? describeFailure(status.error) : null;
+  // Lỗi 401 hiển thị bằng câu dễ hiểu, KHÔNG lộ tên biến môi trường/token trên UI.
+  const unauthorized =
+    status.error !== null && status.error.status === 401
+      ? 'Mã kết nối không đúng hoặc đã hết hạn — hãy bấm “Chép mã kết nối” trong ATH-Bot.exe rồi dán lại.'
+      : null;
+
+  // Chưa kết nối ⇒ luôn chỉ hiện màn mở đầu, không giữ tab cũ trong nội dung.
+  useEffect(() => {
+    if (!authenticated && activeTab !== 'overview') {
+      setActiveTab('overview');
+    }
+  }, [authenticated, activeTab]);
 
   // Cookie phiên hết hạn/thu hồi ⇒ về màn kết nối thay vì poll 401 liên tục.
   useEffect(() => {
@@ -282,6 +299,30 @@ export default function App(): ReactNode {
       setCookieSession(false);
     }
   }, [cookieSession, status.error]);
+
+  const applyToken = (value: string): void => {
+    const trimmed = value.trim();
+    if (trimmed === '') return;
+    setToken(trimmed);
+    setDraft(trimmed);
+    setCookieSession(false);
+    setAuthNotice(null);
+  };
+  const clearToken = (): void => {
+    setToken('');
+    setDraft('');
+    setCookieSession(false);
+  };
+  const refreshOverview = (): void => {
+    status.refresh();
+    v4Portfolio.refresh();
+    scanner.refresh();
+    ledger.refresh();
+    orders.refresh();
+    candles.refresh();
+    v4Signal.refresh();
+    configSummary.refresh();
+  };
 
   /** Nút "Đọc lại" của cột trái: làm mới đúng những nguồn mà cột đó đang hiện. */
   const refreshStatus = (): void => {
@@ -298,7 +339,7 @@ export default function App(): ReactNode {
   };
   /** Đổi cặp bot đang giao dịch trực tiếp từ Tổng quan (PATCH runtime config). */
   const setTradingPair = async (pair: SupportedTradingPair): Promise<void> => {
-    if (!authenticated) throw new Error('Chưa kết nối API token');
+    if (!authenticated) throw new Error('Chưa kết nối — hãy nhập mã kết nối');
     const controller = new AbortController();
     await updateRuntimeConfig(token, { tradingPair: pair }, controller.signal);
     setChartPair(pair);
@@ -309,27 +350,47 @@ export default function App(): ReactNode {
     status.refresh();
   };
 
-  const modeLabel = (status.data?.mode ?? 'PAPER').toUpperCase();
+  const modeRaw = (status.data?.mode ?? v4Portfolio.data?.mode ?? configSummary.data?.mode ?? '').toUpperCase();
+  const modeKnown = modeRaw !== '';
+  const modeTitle = formatModeLabel(modeRaw);
   const isHalted = Boolean(status.data?.halted);
   const netRaw = String(
     selectedNetwork ?? status.data?.network ?? configSummary.data?.network ?? market.data?.swap?.network ?? ''
   ).toLowerCase();
   const isSolana = netRaw.includes('solana');
   const netLabel = isSolana ? 'Solana' : netRaw.includes('arb') ? 'Arbitrum One' : netRaw || '—';
+  const runtimeNetwork = selectedNetwork ?? status.data?.network ?? configSummary.data?.network ?? null;
   const stratRaw = String(
     configSummary.data?.strategyVersion ?? status.data?.strategyVersion ?? v4Signal.data?.strategyVersion ?? ''
   ).toUpperCase();
   const stratLabel = stratRaw === '' ? '' : stratRaw.startsWith('V') ? stratRaw : `V${stratRaw}`;
-  const brandSub = stratLabel === '' ? 'Quant Trading Engine' : `${stratLabel} · ${netLabel}`;
+  const brandSub = stratLabel === '' ? 'Giao dịch tự động đa mã' : `${stratLabel} · ${netLabel}`;
+  const networkFeeLabel = isSolana ? 'Dự phòng phí (SOL)' : 'Phí mạng';
   const networkFeeText = isSolana
     ? typeof status.data?.solReserve === 'number'
       ? `${status.data.solReserve.toFixed(4)} SOL`
-      : 'Bảo vệ 0.01 SOL'
+      : '—'
     : typeof status.data?.gasReserveUsd === 'number'
       ? `$${status.data.gasReserveUsd.toFixed(3)}`
       : typeof status.data?.gasGwei === 'number'
         ? `${status.data.gasGwei.toFixed(2)} gwei`
         : '—';
+  const sidebarStatusText = !authenticated
+    ? 'Chưa kết nối'
+    : unauthorized !== null
+      ? 'Sai mã kết nối'
+      : isHalted
+        ? 'Đã dừng khẩn cấp'
+        : health.error !== null || status.error !== null
+          ? 'Mất kết nối'
+          : 'Đang chạy tự động';
+  const sidebarDotClass = !authenticated
+    ? ' off'
+    : isHalted
+      ? ' paused'
+      : health.error !== null || status.error !== null || unauthorized !== null
+        ? ' bad'
+        : '';
 
   return (
     <div className="v5-shell">
@@ -347,6 +408,8 @@ export default function App(): ReactNode {
             type="button"
             role="tab"
             aria-selected={activeTab === 'overview'}
+            disabled={!authenticated}
+            title={!authenticated ? 'Kết nối trước để mở màn hình này' : undefined}
             className={`v5-nav-btn${activeTab === 'overview' ? ' active' : ''}`}
             onClick={() => {
               setActiveTab('overview');
@@ -361,6 +424,8 @@ export default function App(): ReactNode {
             type="button"
             role="tab"
             aria-selected={activeTab === 'simulator'}
+            disabled={!authenticated}
+            title={!authenticated ? 'Kết nối trước để mở màn hình này' : undefined}
             className={`v5-nav-btn${activeTab === 'simulator' ? ' active' : ''}`}
             onClick={() => {
               setActiveTab('simulator');
@@ -374,6 +439,8 @@ export default function App(): ReactNode {
             type="button"
             role="tab"
             aria-selected={activeTab === 'service'}
+            disabled={!authenticated}
+            title={!authenticated ? 'Kết nối trước để mở màn hình này' : undefined}
             className={`v5-nav-btn${activeTab === 'service' ? ' active' : ''}`}
             onClick={() => {
               setActiveTab('service');
@@ -383,7 +450,7 @@ export default function App(): ReactNode {
             <span>Cài đặt &amp; An toàn</span>
           </button>
 
-          {proMode ? (
+          {proMode && authenticated ? (
             <>
               <button
                 type="button"
@@ -414,32 +481,41 @@ export default function App(): ReactNode {
           ) : null}
         </nav>
 
-        <button
-          type="button"
-          className="v5-nav-btn"
-          style={{ borderColor: 'var(--border-default)', justifyContent: 'center' }}
-          onClick={() => {
-            const nextPro = !proMode;
-            setProMode(nextPro);
-            if (!nextPro && (activeTab === 'swap' || activeTab === 'telemetry')) {
-              setActiveTab('overview');
-            }
-          }}
-        >
-          {proMode ? '← Giao diện Đơn giản' : 'Mở Nâng cao (Pro)'}
-        </button>
+        {authenticated ? (
+          <button
+            type="button"
+            className="v5-nav-btn v5-side-pro-toggle"
+            style={{ borderColor: 'var(--border-default)', justifyContent: 'center' }}
+            onClick={() => {
+              const nextPro = !proMode;
+              setProMode(nextPro);
+              if (!nextPro && (activeTab === 'swap' || activeTab === 'telemetry')) {
+                setActiveTab('overview');
+              }
+            }}
+          >
+            {proMode ? '← Giao diện Đơn giản' : 'Mở Nâng cao (Pro)'}
+          </button>
+        ) : null}
 
         <div className="v5-side-meta">
           <div className="v5-status-row">
-            <span className={`v5-dot${!authenticated ? ' off' : isHalted ? ' paused' : health.error ? ' bad' : ''}`} />
-            <span>
-              {!authenticated ? 'Chưa kết nối' : isHalted ? 'Đã dừng khẩn cấp' : health.error ? 'Mất kết nối' : 'Đang chạy tự động'}
-            </span>
+            <span className={`v5-dot${sidebarDotClass}`} />
+            <span>{sidebarStatusText}</span>
           </div>
           <div className="v5-side-kv">
             <span>Chế độ</span>
-            <strong style={{ color: !authenticated ? 'var(--text-muted)' : modeLabel === 'LIVE' ? 'var(--semantic-warning)' : 'var(--semantic-success)' }}>
-              {!authenticated ? '—' : modeLabel === 'LIVE' ? 'Tiền thật (LIVE)' : 'Thử nghiệm'}
+            <strong
+              style={{
+                color:
+                  !authenticated || !modeKnown
+                    ? 'var(--text-muted)'
+                    : isLiveMode(modeRaw)
+                      ? 'var(--semantic-warning)'
+                      : 'var(--semantic-success)'
+              }}
+            >
+              {!authenticated ? '—' : modeTitle ?? '—'}
             </strong>
           </div>
           <div className="v5-side-kv">
@@ -447,7 +523,7 @@ export default function App(): ReactNode {
             <strong>{!authenticated ? '—' : netLabel}</strong>
           </div>
           <div className="v5-side-kv">
-            <span>Phí mạng</span>
+            <span>{networkFeeLabel}</span>
             <strong>{!authenticated ? '—' : networkFeeText}</strong>
           </div>
         </div>
@@ -455,25 +531,18 @@ export default function App(): ReactNode {
 
       <div className="v5-main">
         <div className="v5-container">
-          {(proMode || !authenticated) ? (
+          {authenticated ? (
             <Header
+            compact={!proMode}
             draft={draft}
             onDraft={setDraft}
-            onApply={(value) => {
-              setToken(value);
-              setDraft(value);
-              setCookieSession(false);
-              setAuthNotice(null);
-            }}
-            onClear={() => {
-              setToken('');
-              setDraft('');
-              setCookieSession(false);
-            }}
+            onApply={applyToken}
+            onClear={clearToken}
             applied={authenticated}
             token={token}
             onHalted={refreshStatus}
             unauthorized={unauthorized}
+            statusError={status.error}
             health={health}
             visible={visible}
             activeTab={activeTab}
@@ -503,7 +572,7 @@ export default function App(): ReactNode {
             explorer={ledger.data?.explorer}
             tokenIn={market.data?.pool?.pair?.tokenIn}
             tokenOut={market.data?.pool?.pair?.tokenOut}
-            mode={status.data?.mode}
+            mode={modeKnown ? modeRaw : null}
             strategyVersion={v4Signal.data?.strategyVersion ?? status.data?.strategyVersion ?? 'V4'}
             halted={status.data?.halted}
             licenseTier={license.data?.planTier}
@@ -519,23 +588,55 @@ export default function App(): ReactNode {
           ) : null}
           <main className="main">
         {/* TAB 1: TỔNG QUAN — Lite-First (mặc định gọn 4 khối) | Pro Mode (đầy đủ quant & controls) */}
-        {activeTab === 'overview' && !authenticated && (
-          <section className="card p-6 flex flex-col gap-3 max-w-2xl mx-auto my-6" aria-label="Hướng dẫn kết nối nhanh">
-            <h2 className="text-base font-bold m-0 text-[var(--text-primary)]">
-              Chào mừng đến với ATH Bot
-            </h2>
-            <p className="text-sm m-0 text-[var(--text-secondary)]">
-              Để bảo vệ tài khoản của bạn, Dashboard cần mã kết nối từ ứng dụng <strong>ATH-Bot.exe</strong>:
-            </p>
-            <ol className="text-sm m-0 pl-5 flex flex-col gap-1.5 text-[var(--text-primary)]">
-              <li>Mở <strong>ATH-Bot.exe</strong> và bấm <strong>&quot;Mở Dashboard&quot;</strong> — app tự đăng nhập, không cần dán mã.</li>
-              <li>Nếu mở Dashboard thủ công bằng trình duyệt: bấm <strong>&quot;Chép mã đăng nhập&quot;</strong> trong ATH-Bot.exe, dán vào ô <strong>Kết nối API</strong> ở trên rồi bấm <strong>Áp dụng</strong>.</li>
+        {!authenticated && (
+          <section className="card v5-onboarding" aria-label="Kết nối ATH Bot">
+            <div className="v5-onboarding-head">
+              <h1 className="v5-onboarding-title">Chào mừng đến với ATH Bot</h1>
+              <p className="v5-onboarding-lead">
+                Bot tự động xoay vòng rổ đa mã theo tín hiệu thị trường, mặc định chạy an toàn ở chế độ{' '}
+                <strong>Mô phỏng (PAPER)</strong> — không dùng tiền thật.
+              </p>
+              <div className="v5-onboarding-status" role="status" aria-live="polite">
+                <span id="token-state">
+                  <Pill tone={unauthorized !== null ? 'bad' : 'warn'}>
+                    {unauthorized !== null ? '401 · Sai mã kết nối' : 'Chưa kết nối'}
+                  </Pill>
+                </span>
+              </div>
+            </div>
+            <ol className="v5-steps">
+              <li>
+                Mở <strong>ATH-Bot.exe</strong> rồi bấm <strong>&quot;Mở Dashboard&quot;</strong> — app tự kết nối,
+                không cần nhập mã.
+              </li>
+              <li>
+                Nếu bạn mở Dashboard bằng trình duyệt: trong <strong>ATH-Bot.exe</strong> bấm nút{' '}
+                <strong>&quot;Chép mã kết nối&quot;</strong>, mở <strong>&quot;Mở thủ công&quot;</strong> bên dưới, dán{' '}
+                <strong>Mã kết nối</strong> rồi bấm <strong>&quot;Áp dụng&quot;</strong>.
+              </li>
+              <li>
+                Kết nối xong, bot luôn có thanh an toàn ở đầu màn hình với trạng thái kết nối thật, chế độ đang chạy
+                và nút <strong>Dừng khẩn cấp</strong>.
+              </li>
             </ol>
             {authNotice !== null ? (
               <p className="msg err m-0" role="alert">{authNotice}</p>
             ) : null}
-            <p className="text-xs m-0 text-[var(--text-muted)]">
-              Mặc định bot chạy ở chế độ <strong>Thử nghiệm (PAPER)</strong> — hoàn toàn an toàn, không dùng tiền thật.
+            <details className="v5-manual">
+              <summary>Mở thủ công</summary>
+              <div className="v5-manual-body">
+                <TokenConnectForm
+                  draft={draft}
+                  onDraft={setDraft}
+                  onApply={applyToken}
+                  onClear={clearToken}
+                  applied={false}
+                  unauthorized={unauthorized}
+                />
+              </div>
+            </details>
+            <p className="v5-onboarding-note">
+              Mã kết nối chỉ dùng cho phiên làm việc này và tự mất khi đóng trình duyệt — không lưu vào máy hay địa chỉ trang.
             </p>
           </section>
         )}
@@ -549,11 +650,13 @@ export default function App(): ReactNode {
             v4Portfolio={v4Portfolio}
             v4Signal={v4Signal}
             scanner={scanner}
+            configSummary={configSummary}
             chartPair={effectivePair}
             activePair={activePair}
             strategyVersion={configSummary.data?.strategyVersion ?? status.data?.strategyVersion ?? null}
             tf={tf}
             nowMs={nowMs}
+            onRefresh={refreshOverview}
             onSelectPair={(p) => {
               setChartPair(p);
             }}
@@ -586,6 +689,7 @@ export default function App(): ReactNode {
               sessionAuth={cookieSession}
               scanner={scanner}
               v4Portfolio={v4Portfolio}
+              network={runtimeNetwork}
               selectedPair={effectivePair}
               activePair={activePair}
               onSelectPair={(p) => {
@@ -677,7 +781,7 @@ export default function App(): ReactNode {
         )}
 
         {/* TAB 2: CHI TIẾT SWAP — Lưới 2 cột 1.5fr : 1fr */}
-        {activeTab === 'swap' && (
+        {authenticated && activeTab === 'swap' && (
           <SwapDetailView
             market={market}
             explorerBase={ledger.data?.explorer ?? null}
@@ -694,7 +798,7 @@ export default function App(): ReactNode {
         )}
 
         {/* TAB 3: KỸ THUẬT / TELEMETRY — gọn theo từng mục có thể mở */}
-        {activeTab === 'telemetry' && (
+        {authenticated && activeTab === 'telemetry' && (
           <>
             <div className="flex items-start justify-between gap-3 flex-wrap min-w-0">
               <div className="min-w-0">
@@ -702,7 +806,7 @@ export default function App(): ReactNode {
                 <p className="s m-0">Số liệu chẩn đoán chi tiết — bấm từng mục để mở. Dữ liệu chỉ đọc từ máy này.</p>
               </div>
               <div className="flex items-center gap-2 flex-wrap">
-                <TelegramWidget token={token} nowMs={nowMs} />
+                <TelegramWidget token={token} sessionAuth={cookieSession} nowMs={nowMs} />
                 <Btn
                   small
                   onClick={() => {
@@ -717,6 +821,7 @@ export default function App(): ReactNode {
             </div>
             <EventLogTicker
               token={token}
+              sessionAuth={cookieSession}
               ledger={ledger}
               status={status}
               alerts={alerts}
@@ -772,12 +877,13 @@ export default function App(): ReactNode {
         )}
 
         {/* TAB 4: MÔ PHỎNG V4 (BACKTEST LỊCH SỬ) */}
-        {activeTab === 'simulator' && (
+        {authenticated && activeTab === 'simulator' && (
           <V4SimulatorView
             token={token}
             sessionAuth={cookieSession}
             defaultPair={activePair}
-            network={status.data?.network ?? configSummary.data?.network ?? null}
+            network={runtimeNetwork}
+            v4Portfolio={v4Portfolio}
             onBack={() => {
               clearUrlHashIfPresent();
               setActiveTab('overview');
@@ -787,13 +893,14 @@ export default function App(): ReactNode {
         )}
 
         {/* TAB 5: DỊCH VỤ & BẢN QUYỀN THƯƠNG MẠI (CLOUD + LOCAL) */}
-        {activeTab === 'service' && (
+        {authenticated && activeTab === 'service' && (
           <ServiceCenterView
             token={token}
             sessionAuth={cookieSession}
             license={license}
             lite={!proMode}
-            network={status.data?.network ?? null}
+            network={runtimeNetwork}
+            v4Portfolio={v4Portfolio}
             onRefreshAll={() => {
               health.refresh();
               status.refresh();

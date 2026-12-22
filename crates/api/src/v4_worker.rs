@@ -30,8 +30,8 @@ use engine::config::{Mode, Network};
 use engine::db::{self, TradeRecord};
 use engine::gates::IntentType;
 use engine::recovery::{
-    persist_recovery_gate, recover_orders_on_startup, OrderRecoveryReport, RecoveryCompliance,
-    RecoveryKind, CODE_RECOVERY_BLOCKED,
+    persist_recovery_gate, recover_orders_on_startup, OrderChainReader, OrderChainStatus,
+    OrderRecoveryReport, RecoveryCompliance, RecoveryKind, CODE_RECOVERY_BLOCKED,
 };
 use engine::v4_basket::AssetSector;
 use engine::v4_features::{CandleBar, V4_WARMUP_BARS};
@@ -263,6 +263,14 @@ pub fn env_or_process(state: &AppState, key: &str) -> Option<String> {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
         })
+}
+
+/// Khóa Solana: ưu tiên `SOLANA_PRIVATE_KEY`, fallback `PRIVATE_KEY` (legacy/hot-switch mạng).
+/// Việc kiểm tra ví vẫn fail-closed qua `assert_matches_wallet` ở caller.
+fn solana_keypair_from_state(state: &AppState) -> Option<SolanaKeypair> {
+    env_or_process(state, "SOLANA_PRIVATE_KEY")
+        .or_else(|| env_or_process(state, "PRIVATE_KEY"))
+        .and_then(|raw| SolanaKeypair::from_str_secret(&raw).ok())
 }
 
 fn worker_interval_secs(state: &AppState) -> u64 {
@@ -596,9 +604,9 @@ pub(crate) fn alert_codes_from_events(rows: &[(String, String)]) -> std::collect
 }
 
 /// Chạy `RecoveryGate` trên bảng `orders` và ghi nhận kết quả `RECOVERY_GATE` vào `events`.
-pub fn run_v4_recovery_gate<T: SolanaTransport>(
+pub fn run_v4_recovery_gate(
     conn: &Connection,
-    chain_reader: &V4OrderChainReader<'_, T>,
+    chain_reader: &dyn OrderChainReader,
     now_ms: i64,
 ) -> Result<OrderRecoveryReport, String> {
     let report = recover_orders_on_startup(conn, chain_reader, now_ms, BREAKER_IDLE)
@@ -643,6 +651,168 @@ pub fn run_v4_recovery_gate<T: SolanaTransport>(
     .map_err(|e| format!("persist_recovery_gate: {e}"))?;
 
     Ok(report)
+}
+
+/// Reader recovery production: chuyển tiếp `inspect_order` sang `V4OrderChainReader` và đồng bộ
+/// `pair_states` từ on-chain khi một order vừa `Confirmed` (trước khi mở `entry_allowed`/chuyển
+/// `Confirmed → Reconciled`).
+struct V4RecoveryChainReader<'a, 'b, T: SolanaTransport> {
+    inner: &'a V4OrderChainReader<'b, T>,
+    state: &'a AppState,
+    sol_client: Option<&'a SolanaChainClient<T>>,
+    wallet: Option<String>,
+}
+
+impl<'a, 'b, T: SolanaTransport> OrderChainReader for V4RecoveryChainReader<'a, 'b, T> {
+    fn inspect_order(&self, order: &db::OrderRow) -> OrderChainStatus {
+        self.inner.inspect_order(order)
+    }
+
+    fn reconcile_confirmed_order(
+        &self,
+        conn: &Connection,
+        order: &db::OrderRow,
+        now_ms: i64,
+    ) -> Result<(), String> {
+        sync_confirmed_order_pair_state(
+            self.state,
+            conn,
+            order,
+            self.sol_client,
+            self.wallet.as_deref(),
+            now_ms,
+        )
+    }
+}
+
+fn sync_confirmed_order_pair_state<T: SolanaTransport>(
+    state: &AppState,
+    conn: &Connection,
+    order: &db::OrderRow,
+    sol_client: Option<&SolanaChainClient<T>>,
+    wallet: Option<&str>,
+    now_ms: i64,
+) -> Result<(), String> {
+    let network = Network::parse(Some(order.network.as_str()), None);
+    let canonical = crate::feeds::normalize_trading_pair(&order.pair).0.to_string();
+    let token_key = chain_token_key_for_pair(network, &canonical)
+        .ok_or_else(|| format!("NO_ONCHAIN_TOKEN_FOR_PAIR: {canonical}"))?;
+    let wallet_raw = wallet
+        .map(str::trim)
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .or_else(|| env_or_process(state, "WALLET_ADDRESS"));
+    let onchain = match network {
+        Network::Solana => {
+            let client = sol_client.ok_or_else(|| "SOLANA_CLIENT_UNAVAILABLE".to_string())?;
+            let allowlist = state
+                .solana_allowlist
+                .as_deref()
+                .ok_or_else(|| "SOLANA_ALLOWLIST_UNAVAILABLE".to_string())?;
+            let owner = wallet_raw.ok_or_else(|| "SOLANA_WALLET_UNAVAILABLE".to_string())?;
+            if engine::chain::solana::validate_solana_address(&owner).is_err() {
+                return Err("SOLANA_WALLET_INVALID".to_string());
+            }
+            let reader = SolanaSplBalanceReader {
+                client,
+                owner,
+                allowlist,
+            };
+            reader.token_balance_units(token_key)?
+        }
+        Network::Arbitrum => {
+            let allowlist = state
+                .arbitrum_allowlist
+                .as_deref()
+                .ok_or_else(|| "ARBITRUM_ALLOWLIST_UNAVAILABLE".to_string())?;
+            let holder = wallet_raw
+                .ok_or_else(|| "ARBITRUM_WALLET_UNAVAILABLE".to_string())?
+                .parse::<Address>()
+                .map_err(|_| "ARBITRUM_WALLET_INVALID".to_string())?;
+            let reader = ArbitrumErc20BalanceReader {
+                reader: state.reader.as_ref(),
+                holder,
+                allowlist,
+            };
+            reader.token_balance_units(token_key)?
+        }
+    };
+    if !onchain.is_finite() || onchain < 0.0 {
+        return Err("INVALID_ONCHAIN_BALANCE".to_string());
+    }
+    // Giá tham chiếu: ưu tiên giá khớp thật của order (amount_in/amount_out + decimals), rồi
+    // consensus mid, rồi cache nến. Không có giá hợp lệ mà on-chain vẫn còn token ⇒ lỗi để order giữ
+    // CONFIRMED và entry_allowed=false thay vì ghi pair_state entry_price/notional = 0.
+    let ref_price = order_fill_reference_price(state, network, order, token_key)
+        .or_else(|| {
+            state
+                .feeds
+                .pair_consensus_mid(
+                    &canonical,
+                    state.max_feed_deviation_bps(100.0),
+                    now_ms,
+                )
+                .price
+                .filter(|p| p.is_finite() && *p > 0.0)
+        })
+        .or_else(|| latest_cached_price_for_pair(conn, network, &canonical));
+    if onchain > 1e-9 && ref_price.is_none() {
+        return Err(format!(
+            "NO_REFERENCE_PRICE_FOR_CONFIRMED_ORDER: {} ({canonical})",
+            order.id
+        ));
+    }
+    apply_onchain_qty_to_pair_state(
+        conn,
+        network,
+        &canonical,
+        onchain,
+        ref_price,
+        &format!("RECOVERY_CONFIRMED_SYNC {}", order.id),
+        now_ms,
+    )?;
+    Ok(())
+}
+
+/// Giá USD/base token suy từ chính order đã khớp (`amount_in`, `amount_out`, decimals allowlist).
+fn order_fill_reference_price(
+    state: &AppState,
+    network: Network,
+    order: &db::OrderRow,
+    token_key: &str,
+) -> Option<f64> {
+    let (base_decimals, quote_decimals) = match network {
+        Network::Solana => {
+            let al = state.solana_allowlist.as_deref()?;
+            let base = al.find_token_by_key(token_key)?;
+            let quote = al.find_token_by_key("USDT")?;
+            (base.decimals, quote.decimals)
+        }
+        Network::Arbitrum => {
+            let al = state.arbitrum_allowlist.as_deref()?;
+            let base = engine::chain::TokenSpec::find_by_key(&al.tokens, token_key)?;
+            let quote = engine::chain::TokenSpec::find_by_key(&al.tokens, "USDT0")
+                .or_else(|| engine::chain::TokenSpec::find_by_key(&al.tokens, "USDT"))?;
+            (base.decimals, quote.decimals)
+        }
+    };
+    let amount_in = order.amount_in.trim().parse::<f64>().ok()?;
+    let amount_out = order.amount_out.as_deref()?.trim().parse::<f64>().ok()?;
+    if !amount_in.is_finite() || !amount_out.is_finite() || amount_in <= 0.0 || amount_out <= 0.0 {
+        return None;
+    }
+    let (base_raw, quote_raw) = match order.side.trim().to_ascii_uppercase().as_str() {
+        "BUY" => (amount_out, amount_in),
+        "SELL" | "EXIT" => (amount_in, amount_out),
+        _ => return None,
+    };
+    let base_units = base_raw / 10f64.powi(i32::from(base_decimals));
+    let quote_units = quote_raw / 10f64.powi(i32::from(quote_decimals));
+    if base_units <= 0.0 || quote_units <= 0.0 {
+        return None;
+    }
+    let price = quote_units / base_units;
+    (price.is_finite() && price > 0.0).then_some(price)
 }
 
 fn sync_supabase_heartbeat(
@@ -802,7 +972,7 @@ fn run_v4_worker_tick_production_for(
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 let lane = lane_guard.get_or_insert_with(|| NonceLane::new(signer.address()));
-                let cap_bps = state.env_f64("MAX_FEED_QUOTE_DEVIATION_BPS").unwrap_or(100.0);
+                let cap_bps = state.max_feed_deviation_bps(100.0);
                 let eth_usd = state
                     .feeds
                     .pair_consensus_mid("ETH-USDT", cap_bps, state.now_ms())
@@ -865,15 +1035,14 @@ fn run_v4_worker_tick_production_for(
                     pair_override,
                 );
             };
-            let kp_opt = env_or_process(state, "SOLANA_PRIVATE_KEY")
-                .and_then(|raw| SolanaKeypair::from_str_secret(&raw).ok());
+            let kp_opt = solana_keypair_from_state(state);
             let wallet_matches = match (&kp_opt, env_or_process(state, "WALLET_ADDRESS")) {
                 (Some(kp), Some(w)) => kp.assert_matches_wallet(&w).is_ok(),
                 _ => false,
             };
             let transport_opt = HttpSolanaTransport::new().ok();
             if let (Some(kp), Some(transport)) = (kp_opt.filter(|_| wallet_matches), transport_opt) {
-                let cap_bps = state.env_f64("MAX_FEED_QUOTE_DEVIATION_BPS").unwrap_or(100.0);
+                let cap_bps = state.max_feed_deviation_bps(100.0);
                 let sol_usd = state
                     .feeds
                     .pair_consensus_mid("SOL-USDT", cap_bps, state.now_ms())
@@ -979,7 +1148,16 @@ pub fn run_v4_worker_tick_with_exec_for<T: SolanaTransport>(
 
     // 1. Run startup/per-tick RecoveryGate across pending orders
     let chain_reader = V4OrderChainReader::new(Some(state.reader.as_ref()), sol_client);
-    let recovery = run_v4_recovery_gate(&conn, &chain_reader, now_ms)?;
+    let recovery_wallet = env_or_process(state, "WALLET_ADDRESS")
+        .filter(|w| !w.trim().is_empty())
+        .or_else(|| exec_ctx.sol.as_ref().map(|s| s.keypair.pubkey_base58()));
+    let recovery_reader = V4RecoveryChainReader {
+        inner: &chain_reader,
+        state,
+        sol_client,
+        wallet: recovery_wallet,
+    };
+    let recovery = run_v4_recovery_gate(&conn, &recovery_reader, now_ms)?;
     let hb_status = if recovery.entry_allowed {
         "RUNNING"
     } else {
@@ -1008,9 +1186,7 @@ pub fn run_v4_worker_tick_with_exec_for<T: SolanaTransport>(
         .map(|s| s.trim().to_ascii_uppercase())
         .filter(|s| matches!(s.as_str(), "1H" | "4H" | "1D"))
         .unwrap_or_else(|| "1H".to_string());
-    let cap_bps = state
-        .env_f64("MAX_FEED_QUOTE_DEVIATION_BPS")
-        .unwrap_or(100.0);
+    let cap_bps = state.max_feed_deviation_bps(100.0);
     // Spec §5.1: ring-buffer nến intraday trong RAM bị chặn trên (`600` nến 1H/4H) — đủ warm-up 505 nến.
     // Ngoài ra phải nạp đủ `LIVE_ROTATION_SOURCE_HOURLY_BARS` (54 ngày) vào cache để rotation live dựng
     // đúng EMA50 ngày + lợi suất 30 ngày; sau khi sort/dedup chỉ giữ `LIVE_INTRADAY_MAX_BARS` cho strategy.
@@ -1116,7 +1292,7 @@ pub fn run_v4_worker_tick_with_exec_for<T: SolanaTransport>(
     pair_state.last_annualized_vol = Some(eval_yz_vol);
 
     // Spec §3.2.2: nếu cặp đang giữ gãy EMA50 ngày (Cash Shield) hoặc rơi khỏi top-K/sector cap
-    // thì BẮT BUỘC thoát về USDC/USDT (kể cả khi tín hiệu V4 1H chỉ Hold/WaitCashShield).
+    // thì BẮT BUỘC thoát về USDT (kể cả khi tín hiệu V4 1H chỉ Hold/WaitCashShield).
     if pair_state.position.is_some() && !matches!(eval.action, V4Action::Exit { .. }) {
         let portfolio_summary = compute_live_portfolio_summary(
             state,
@@ -1389,7 +1565,7 @@ pub fn run_v4_worker_tick_with_exec_for<T: SolanaTransport>(
                                 feed_agreed: !consensus.degraded,
                                 feed_deviation_bps: feed_dev_bps,
                                 max_feed_deviation_bps: max_dev_bps,
-                                deployable_usd: portfolio_summary.cash_usd.max(effective_notional),
+                                deployable_usd: portfolio_summary.cash_usd,
                                 min_order_usd: sizing_cfg.min_order_usd,
                                 min_viable_usd: sizing_cfg.min_order_usd,
                                 daily_loss_breached: false,
@@ -1415,6 +1591,11 @@ pub fn run_v4_worker_tick_with_exec_for<T: SolanaTransport>(
                                 );
                                 pair_state.position = strategy.position().copied();
                                 pair_state.base_qty = outcome.filled_base_qty;
+                                // BUY chịu phí gas từ equity của cặp (nhất quán với rotation/SELL).
+                                pair_state.equity_usd =
+                                    (pair_state.equity_usd - outcome.gas_usd).max(0.0);
+                                pair_state.peak_equity_usd =
+                                    pair_state.peak_equity_usd.max(pair_state.equity_usd);
                                 pair_state.total_gas_usd += outcome.gas_usd;
 
                                 let cycle_id = format!("v4-{net_str}-{canonical_pair}-{last_hour}");
@@ -1640,7 +1821,6 @@ pub fn run_v4_worker_tick_with_exec_for<T: SolanaTransport>(
                 };
                 let _ = db::record_trade(&conn, &trade);
                 let _ = db::set_trade_realized_pnl(&conn, &cid_open, net_pnl_usd);
-                let _ = db::record_equity(&conn, now_ms, pair_state.equity_usd);
                 let _ = db::insert_event(
                     &conn,
                     now_ms,
@@ -1697,8 +1877,13 @@ pub fn run_v4_worker_tick_with_exec_for<T: SolanaTransport>(
     db::save_pair_state(&conn, net_str, canonical_pair, &pair_state, now_ms)
         .map_err(|e| format!("v4_worker_save_pair_state: {e}"))?;
 
-    // Refresh persisted shared portfolio peak after saving updated pair_state
-    let _ = compute_live_portfolio_summary(state, Some(&conn), net_str, canonical_pair, None);
+    // Refresh persisted shared portfolio peak after saving updated pair_state + ghi equity TỔNG
+    // đúng 1 lần cuối tick (không ghi equity riêng từng cặp).
+    if let Ok(summary) =
+        compute_live_portfolio_summary(state, Some(&conn), net_str, canonical_pair, None)
+    {
+        let _ = db::record_equity(&conn, now_ms, summary.portfolio_equity_usd);
+    }
 
     if let Some(ref sb_cfg) = sb {
         if let Ok(val) = serde_json::to_value(&pair_state) {
@@ -2097,9 +2282,7 @@ pub(crate) fn compute_live_portfolio_summary(
         .unwrap_or(DEFAULT_INITIAL_EQUITY_USD);
 
     let now_ms = state.now_ms();
-    let cap_bps = state
-        .env_f64("MAX_FEED_QUOTE_DEVIATION_BPS")
-        .unwrap_or(100.0);
+    let cap_bps = state.max_feed_deviation_bps(100.0);
 
     let mut sum_realized_pnl = 0.0_f64;
     let mut sum_unrealized_pnl = 0.0_f64;
@@ -2130,10 +2313,30 @@ pub(crate) fn compute_live_portfolio_summary(
         };
 
         let (unrealized_usd, unrealized_pct, size_usd) = match (ps.position, mark_price) {
-            (Some(pos), Some(mark)) if pos.entry_price > 0.0 => {
-                let pct = (mark / pos.entry_price - 1.0) * 100.0;
-                let usd = pos.notional_usd * (mark / pos.entry_price - 1.0);
-                (Some(usd), Some(pct), Some(pos.notional_usd))
+            (Some(pos), Some(mark)) if mark.is_finite() && mark > 0.0 => {
+                // Giá trị thị trường nhất quán với `rotation_position_value` /
+                // `expected_cash_usd_for_network`: base_qty × mark, fallback notional × mark / entry.
+                let value = if ps.base_qty.is_finite() && ps.base_qty > 0.0 {
+                    ps.base_qty * mark
+                } else if pos.entry_price.is_finite() && pos.entry_price > 0.0 {
+                    pos.notional_usd * mark / pos.entry_price
+                } else {
+                    pos.notional_usd
+                };
+                let notional = if pos.notional_usd.is_finite() && pos.notional_usd >= 0.0 {
+                    pos.notional_usd
+                } else {
+                    0.0
+                };
+                let usd = value - notional;
+                let pct = if notional > 0.0 {
+                    (value / notional - 1.0) * 100.0
+                } else if pos.entry_price.is_finite() && pos.entry_price > 0.0 {
+                    (mark / pos.entry_price - 1.0) * 100.0
+                } else {
+                    0.0
+                };
+                (Some(usd), Some(pct), Some(value))
             }
             (Some(pos), None) => (None, None, Some(pos.notional_usd)),
             _ => (Some(0.0), Some(0.0), Some(0.0)),
@@ -2275,6 +2478,7 @@ pub(crate) fn compute_live_portfolio_summary(
     let portfolio_equity_usd = (base_capital_usd + sum_realized_pnl + sum_unrealized_pnl).max(0.0);
 
     let mut port_cfg = engine::v4_portfolio::PortfolioConfig::default();
+    apply_target_vol_pct_to_portfolio_config(state, &mut port_cfg);
     if let Some(k) = env_or_process(state, "V4_MAX_CONCURRENT_PAIRS")
         .and_then(|s| s.parse::<usize>().ok())
     {
@@ -2376,6 +2580,10 @@ pub const PENDING_REBALANCE_DAY_INDEX_KEY: &str = "pending_rebalance_day_index";
 pub const ROTATION_SYMBOLS_ENV: &str = "V4_ROTATION_SYMBOLS";
 /// Override chu kỳ rebalance (ngày), mặc định 14 (V4.2).
 pub const ROTATION_REBALANCE_DAYS_ENV: &str = "V4_REBALANCE_DAYS";
+/// Env target volatility danh mục — phần trăm, mặc định 28 (%).
+pub const TARGET_VOL_PCT_ENV: &str = "V4_TARGET_VOL_PCT";
+/// Target volatility mặc định của V4.2: 28% (0.28).
+pub const DEFAULT_TARGET_VOL_PCT: f64 = 28.0;
 /// Sự kiện ghi khi số dư on-chain lệch > ngưỡng so với `pair_states`.
 pub const RECONCILE_DRIFT_DETECTED: &str = "RECONCILE_DRIFT_DETECTED";
 /// Ngưỡng lệch tương đối tối đa giữa `pair_states` và số dư on-chain (2%).
@@ -2664,11 +2872,60 @@ fn rotation_position_value(ps: &V4PairWorkerState, price: f64) -> f64 {
     }
 }
 
+fn compute_portfolio_equity_usd(
+    pair_states: &BTreeMap<String, V4PairWorkerState>,
+    instruments: &[RotationInstrument],
+    base_capital_usd: f64,
+) -> f64 {
+    let mut sum_realized_pnl = 0.0_f64;
+    let mut sum_unrealized_pnl = 0.0_f64;
+    for (pair, ps) in pair_states {
+        let init_eq = if ps.initial_equity_usd.is_finite() && ps.initial_equity_usd > 0.0 {
+            ps.initial_equity_usd
+        } else {
+            DEFAULT_INITIAL_EQUITY_USD
+        };
+        if ps.equity_usd.is_finite() {
+            sum_realized_pnl += ps.equity_usd - init_eq;
+        }
+        if let Some(pos) = ps.position {
+            let close = instruments
+                .iter()
+                .find(|i| i.exec_pair.as_deref() == Some(pair.as_str()))
+                .map(|i| i.close)
+                .unwrap_or(0.0);
+            if close.is_finite() && close > 0.0 && pos.entry_price.is_finite() && pos.entry_price > 0.0
+            {
+                let value = if ps.base_qty.is_finite() && ps.base_qty > 0.0 {
+                    ps.base_qty * close
+                } else {
+                    pos.notional_usd * close / pos.entry_price
+                };
+                if value.is_finite() {
+                    sum_unrealized_pnl += value - pos.notional_usd;
+                }
+            }
+        }
+    }
+    let base = if base_capital_usd.is_finite() && base_capital_usd > 0.0 {
+        base_capital_usd
+    } else {
+        DEFAULT_INITIAL_EQUITY_USD
+    };
+    (base + sum_realized_pnl + sum_unrealized_pnl).max(0.0)
+}
+
 // ─────────────────────────── Startup Reconciliation (Phase 1.3) ───────────────────────────
 
 /// Nguồn đọc số dư token on-chain (human units) — trừu tượng để mock trong test, không gọi mạng thật.
 pub trait ChainBalanceReader {
     fn token_balance_units(&self, token_key: &str) -> Result<f64, String>;
+
+    /// Fallback CHỈ cho vị thế SOL-USDT legacy đang giữ native SOL (WSOL ATA = 0 nhưng DB ghi có
+    /// vị thế). Mặc định không hỗ trợ để reader khác fail-closed.
+    fn legacy_native_sol_units(&self) -> Result<f64, String> {
+        Err("LEGACY_NATIVE_SOL_UNSUPPORTED".to_string())
+    }
 }
 
 /// Reader rỗng: mọi truy vấn trả lỗi ⇒ reconciliation bỏ qua an toàn (PAPER/DRY_RUN/thiếu client).
@@ -2695,7 +2952,20 @@ impl<T: SolanaTransport> ChainBalanceReader for SolanaSplBalanceReader<'_, T> {
             .find_token_by_key(token_key)
             .ok_or_else(|| format!("TOKEN_NOT_IN_ALLOWLIST: {token_key}"))?;
         let raw = self.client.get_spl_token_balance(&self.owner, &spec.mint)?;
+        // Chỉ đọc SPL ATA. KHÔNG tự cộng native SOL (phí gas) vào WSOL: làm vậy sẽ tạo vị thế ảo
+        // SOL-USDT khi DB không giữ vị thế, hoặc bán lẹm quỹ gas khi đang giữ WSOL ATA.
         Ok(raw as f64 / 10f64.powi(i32::from(spec.decimals)))
+    }
+
+    fn legacy_native_sol_units(&self) -> Result<f64, String> {
+        let spec = self
+            .allowlist
+            .find_token_by_key("WSOL")
+            .ok_or_else(|| "TOKEN_NOT_IN_ALLOWLIST: WSOL".to_string())?;
+        let native_lamports = self.client.get_balance_lamports(&self.owner)?;
+        let reserve = self.allowlist.rent_reserves.min_sol_balance_lamports;
+        let available_native = native_lamports.saturating_sub(reserve);
+        Ok(available_native as f64 / 10f64.powi(i32::from(spec.decimals)))
     }
 }
 
@@ -2772,6 +3042,256 @@ fn balance_drift_ratio(recorded: f64, onchain: f64) -> f64 {
     } else {
         (r - o).abs() / denom
     }
+}
+
+/// Đồng bộ `pair_states` theo số lượng on-chain thực tế. `notional_usd` được đánh lại theo
+/// `onchain_qty × ref_price`; phần unrealized cũ (`qty_cũ × giá - notional_cũ`) được chuyển vào
+/// `equity_usd` một lần duy nhất để tổng vốn không bị double count khi đọc lại portfolio.
+pub(crate) fn apply_onchain_qty_to_pair_state(
+    conn: &Connection,
+    network: Network,
+    canonical: &str,
+    onchain_qty: f64,
+    reference_price: Option<f64>,
+    reason: &str,
+    now_ms: i64,
+) -> Result<V4PairWorkerState, String> {
+    let net_str = network.as_str();
+    let ps = load_v4_pair_state_compat(conn, net_str, canonical)?;
+    let recorded_qty = rotation_position_qty(&ps);
+    let existing = ps.position;
+    // Giá đánh giá hiện tại: ưu tiên giá tham chiếu on-chain/cached, fallback entry_price khi thiếu.
+    let mark_price = reference_price
+        .filter(|p| p.is_finite() && *p > 0.0)
+        .or_else(|| latest_cached_price_for_pair(conn, network, canonical))
+        .or_else(|| {
+            existing
+                .map(|p| p.entry_price)
+                .filter(|p| p.is_finite() && *p > 0.0)
+        })
+        .unwrap_or(0.0);
+    if onchain_qty > 1e-9 && mark_price <= 0.0 {
+        return Err(format!(
+            "NO_REFERENCE_PRICE_FOR_ONCHAIN_QTY: {canonical} (onchain_qty={onchain_qty})"
+        ));
+    }
+    let entry_price = existing
+        .map(|p| p.entry_price)
+        .filter(|p| p.is_finite() && *p > 0.0)
+        .unwrap_or(mark_price);
+    let old_notional = existing
+        .map(|p| p.notional_usd)
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(0.0);
+    let old_unrealized = if existing.is_some() && mark_price > 0.0 && recorded_qty > 0.0 {
+        recorded_qty * mark_price - old_notional
+    } else {
+        0.0
+    };
+
+    let mut updated = ps.clone();
+    if onchain_qty <= 1e-9 {
+        updated.position = None;
+        updated.base_qty = 0.0;
+        if let Some(cid) = updated.open_cycle_id.take() {
+            let _ = db::close_cycle(conn, &cid, now_ms);
+        }
+    } else {
+        let new_notional = onchain_qty * mark_price;
+        let pos = V4PositionState {
+            entry_price,
+            peak_price: existing
+                .map(|p| p.peak_price)
+                .unwrap_or(entry_price)
+                .max(mark_price),
+            hard_sl_bps: existing.map(|p| p.hard_sl_bps).unwrap_or(0.0),
+            hard_sl_price: existing.map(|p| p.hard_sl_price).unwrap_or(0.0),
+            chandelier_stop_price: existing.and_then(|p| p.chandelier_stop_price),
+            tp_price: existing.and_then(|p| p.tp_price),
+            notional_usd: new_notional,
+            is_range_mr: existing.map(|p| p.is_range_mr).unwrap_or(false),
+            entry_regime: existing
+                .map(|p| p.entry_regime)
+                .unwrap_or(engine::v4_regime::V4Regime::TrendUp),
+            hold_bars: existing.map(|p| p.hold_bars).unwrap_or(0),
+        };
+        updated.base_qty = onchain_qty;
+        updated.position = Some(pos);
+    }
+    if old_unrealized.is_finite() {
+        updated.equity_usd = (updated.equity_usd + old_unrealized).max(0.0);
+    }
+    if !updated.equity_usd.is_finite() {
+        updated.equity_usd = 0.0;
+    }
+    if !updated.initial_equity_usd.is_finite() || updated.initial_equity_usd <= 0.0 {
+        updated.initial_equity_usd = DEFAULT_INITIAL_EQUITY_USD;
+    }
+    updated.peak_equity_usd = updated
+        .peak_equity_usd
+        .max(updated.equity_usd)
+        .max(updated.initial_equity_usd);
+    updated.last_action = "RECONCILED_ONCHAIN".to_string();
+    updated.last_reason = reason.to_string();
+    updated.last_updated_ms = now_ms;
+    db::save_pair_state(conn, net_str, canonical, &updated, now_ms)
+        .map_err(|e| format!("reconcile_save_pair_state: {e}"))?;
+    Ok(updated)
+}
+
+/// Tiền mặt kỳ vọng = tổng equity danh mục (vốn gốc + realized + unrealized) − giá trị thị trường
+/// của toàn bộ vị thế đang mở (>= 0). Dùng làm `expected_cash_usd` cho reconciliation.
+pub(crate) fn expected_cash_usd_for_network(
+    state: Option<&AppState>,
+    conn: &Connection,
+    network: Network,
+    reference_prices: &BTreeMap<String, f64>,
+) -> f64 {
+    let net_str = network.as_str();
+    let Ok(rows) = load_v4_portfolio_rows(conn) else {
+        return 0.0;
+    };
+    let pairs: Vec<(String, V4PairWorkerState)> = rows
+        .into_iter()
+        .filter(|(net, _, _)| net.eq_ignore_ascii_case(net_str))
+        .map(|(_, pair, ps)| {
+            (
+                crate::feeds::normalize_trading_pair(&pair).0.to_string(),
+                ps,
+            )
+        })
+        .collect();
+    let stored_init = read_runtime_json::<f64>(conn, "v4_portfolio_initial_equity_usd")
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let env_init = state
+        .and_then(|s| s.env_f64("INITIAL_CAPITAL_USD"))
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let row_init = pairs
+        .iter()
+        .map(|(_, ps)| ps.initial_equity_usd)
+        .find(|v| v.is_finite() && *v > 0.0 && (*v - DEFAULT_INITIAL_EQUITY_USD).abs() > 1e-6);
+    let base_capital_usd = stored_init
+        .or(env_init)
+        .or(row_init)
+        .unwrap_or(DEFAULT_INITIAL_EQUITY_USD);
+    if pairs.is_empty() {
+        // DB mới chưa có pair_states: cash kỳ vọng vẫn là vốn gốc, không phải 0 (tránh drift giả).
+        return base_capital_usd;
+    }
+    let mut sum_realized_pnl = 0.0_f64;
+    let mut sum_unrealized_pnl = 0.0_f64;
+    let mut open_positions_value = 0.0_f64;
+    for (pair, ps) in &pairs {
+        let init_eq = if ps.initial_equity_usd.is_finite() && ps.initial_equity_usd > 0.0 {
+            ps.initial_equity_usd
+        } else {
+            DEFAULT_INITIAL_EQUITY_USD
+        };
+        if ps.equity_usd.is_finite() {
+            sum_realized_pnl += ps.equity_usd - init_eq;
+        }
+        if let Some(pos) = ps.position {
+            let price = reference_prices
+                .get(pair)
+                .copied()
+                .filter(|p| p.is_finite() && *p > 0.0)
+                .or_else(|| {
+                    (pos.entry_price.is_finite() && pos.entry_price > 0.0)
+                        .then_some(pos.entry_price)
+                })
+                .unwrap_or(0.0);
+            let value = if price > 0.0 {
+                if ps.base_qty.is_finite() && ps.base_qty > 0.0 {
+                    ps.base_qty * price
+                } else if pos.entry_price > 0.0 {
+                    pos.notional_usd * price / pos.entry_price
+                } else {
+                    pos.notional_usd
+                }
+            } else {
+                pos.notional_usd
+            };
+            let value = if value.is_finite() && value >= 0.0 {
+                value
+            } else {
+                0.0
+            };
+            let notional = if pos.notional_usd.is_finite() && pos.notional_usd >= 0.0 {
+                pos.notional_usd
+            } else {
+                0.0
+            };
+            open_positions_value += value;
+            sum_unrealized_pnl += value - notional;
+        }
+    }
+    let portfolio_equity_usd = (base_capital_usd + sum_realized_pnl + sum_unrealized_pnl).max(0.0);
+    (portfolio_equity_usd - open_positions_value).max(0.0)
+}
+
+/// Độ đồng thuận feed thật cho cặp giao dịch rotation: `(feed_agreed, feed_deviation_bps)`.
+///
+/// - CEX consensus 2 nguồn đồng thuận ⇒ dùng deviation thật giữa 2 sàn.
+/// - Cặp DEX-only (Tech xStock không niêm yết trên OKX/Kraken) ⇒ dùng giá DEX thật
+///   (DexScreener) và deviation thật so với `reference_price`; chỉ fail-closed khi không có giá thật.
+/// - Các trường hợp còn lại (CEX thiếu/không đồng thuận) ⇒ `agreed=false`, giữ deviation thật nếu đo được.
+fn rotation_feed_consensus_for_pair(
+    state: &AppState,
+    exec_pair: &str,
+    reference_price: f64,
+    max_feed_deviation_bps: f64,
+    now_ms: i64,
+) -> (bool, f64) {
+    let consensus = state
+        .feeds
+        .pair_consensus_mid(exec_pair, max_feed_deviation_bps, now_ms);
+    let real_deviation = consensus
+        .deviation_bps
+        .filter(|v| v.is_finite() && *v >= 0.0);
+    if consensus.agreed == Some(true) && !consensus.degraded {
+        if let Some(deviation) = real_deviation {
+            return (true, deviation);
+        }
+    }
+    if crate::feeds::is_dex_only_pair(exec_pair) {
+        let dex_price = state
+            .feeds
+            .dexscreener_snapshot_for_pair(exec_pair)
+            .map(|(px, _)| px)
+            .filter(|px| px.is_finite() && *px > 0.0)
+            .or_else(|| {
+                consensus
+                    .ticks
+                    .iter()
+                    .find(|tick| tick.source == "dexscreener")
+                    .map(|tick| tick.price)
+                    .filter(|px| px.is_finite() && *px > 0.0)
+            });
+        if let Some(deviation) = dex_price.and_then(|px| price_deviation_bps(px, reference_price)) {
+            let cap = if max_feed_deviation_bps.is_finite() {
+                max_feed_deviation_bps.max(0.0)
+            } else {
+                0.0
+            };
+            return (deviation <= cap, deviation);
+        }
+    }
+    (false, real_deviation.unwrap_or(0.0))
+}
+
+/// Nối target vol (%) vào `PortfolioConfig.portfolio_target_vol` (tỉ lệ): ưu tiên runtime override
+/// đang sống (hot-config UI/SQLite), fallback env `V4_TARGET_VOL_PCT`, rồi `DEFAULT_TARGET_VOL_PCT`.
+fn apply_target_vol_pct_to_portfolio_config(state: &AppState, port_cfg: &mut PortfolioConfig) {
+    let runtime_pct = snapshot_runtime_overrides(state).target_vol_pct;
+    let pct = if runtime_pct.is_finite() && runtime_pct > 0.0 {
+        runtime_pct
+    } else {
+        env_or_process(state, TARGET_VOL_PCT_ENV)
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(DEFAULT_TARGET_VOL_PCT)
+    };
+    port_cfg.portfolio_target_vol = (pct / 100.0).clamp(0.05, 0.60);
 }
 
 fn latest_cached_price_for_pair(conn: &Connection, network: Network, pair: &str) -> Option<f64> {
@@ -2874,7 +3394,7 @@ pub fn run_startup_reconciliation_with_reader(
             ));
             continue;
         };
-        let onchain = match reader.token_balance_units(token_key) {
+        let mut onchain = match reader.token_balance_units(token_key) {
             Ok(v) if v.is_finite() && v >= 0.0 => v,
             Ok(_) => {
                 report
@@ -2893,58 +3413,51 @@ pub fn run_startup_reconciliation_with_reader(
 
         let ps = load_v4_pair_state_compat(conn, net_str, &canonical)?;
         let recorded = rotation_position_qty(&ps);
+        // Legacy SOL-USDT (mua bằng bản cũ unwrap WSOL thành native SOL): chỉ fallback native SOL
+        // khi DB thực sự đang ghi vị thế VÀ WSOL ATA = 0. Ví chỉ có native SOL phí gas (recorded=0)
+        // tuyệt đối không bị biến thành vị thế ảo; WSOL ATA đã có hàng thì không cộng thêm gas.
+        if network == Network::Solana
+            && token_key.eq_ignore_ascii_case("WSOL")
+            && onchain <= 1e-9
+            && recorded > 1e-9
+        {
+            match reader.legacy_native_sol_units() {
+                Ok(native_units) if native_units.is_finite() && native_units >= 0.0 => {
+                    onchain = native_units;
+                    if native_units > 1e-9 {
+                        report.notes.push(format!(
+                            "{canonical}: dùng native SOL legacy fallback ({native_units:.6} SOL sau reserve)"
+                        ));
+                    }
+                }
+                Ok(_) => {
+                    report
+                        .notes
+                        .push(format!("{canonical}: native SOL legacy fallback không hợp lệ — bỏ qua"));
+                    continue;
+                }
+                Err(err) => {
+                    report.notes.push(format!(
+                        "{canonical}: không đọc được native SOL legacy fallback ({err}) — giữ nguyên state"
+                    ));
+                    continue;
+                }
+            }
+        }
         let drift = balance_drift_ratio(recorded, onchain);
         if drift <= RECONCILE_DRIFT_THRESHOLD {
             continue;
         }
 
-        let mut updated = ps.clone();
-        if onchain <= 1e-9 {
-            updated.position = None;
-            updated.base_qty = 0.0;
-            if let Some(cid) = updated.open_cycle_id.take() {
-                let _ = db::close_cycle(conn, &cid, now_ms);
-            }
-        } else {
-            let existing = updated.position;
-            let ref_price = existing
-                .map(|p| p.entry_price)
-                .filter(|p| p.is_finite() && *p > 0.0)
-                .or_else(|| reference_prices.get(&canonical).copied())
-                .filter(|p| p.is_finite() && *p > 0.0)
-                .or_else(|| latest_cached_price_for_pair(conn, network, &canonical))
-                .unwrap_or(0.0);
-            let pos = V4PositionState {
-                entry_price: ref_price,
-                peak_price: existing
-                    .map(|p| p.peak_price)
-                    .unwrap_or(ref_price)
-                    .max(ref_price),
-                hard_sl_bps: existing.map(|p| p.hard_sl_bps).unwrap_or(0.0),
-                hard_sl_price: existing.map(|p| p.hard_sl_price).unwrap_or(0.0),
-                chandelier_stop_price: existing.and_then(|p| p.chandelier_stop_price),
-                tp_price: existing.and_then(|p| p.tp_price),
-                notional_usd: onchain * ref_price,
-                is_range_mr: existing.map(|p| p.is_range_mr).unwrap_or(false),
-                entry_regime: existing
-                    .map(|p| p.entry_regime)
-                    .unwrap_or(engine::v4_regime::V4Regime::TrendUp),
-                hold_bars: existing.map(|p| p.hold_bars).unwrap_or(0),
-            };
-            updated.base_qty = onchain;
-            updated.position = Some(pos);
-        }
-        if updated.initial_equity_usd <= 0.0 {
-            updated.initial_equity_usd = DEFAULT_INITIAL_EQUITY_USD;
-        }
-        if updated.peak_equity_usd <= 0.0 {
-            updated.peak_equity_usd = updated.equity_usd.max(updated.initial_equity_usd);
-        }
-        updated.last_action = "RECONCILED_ONCHAIN".to_string();
-        updated.last_reason = format!("{RECONCILE_DRIFT_DETECTED} {:.2}%", drift * 100.0);
-        updated.last_updated_ms = now_ms;
-        db::save_pair_state(conn, net_str, &canonical, &updated, now_ms)
-            .map_err(|e| format!("reconcile_save_pair_state: {e}"))?;
+        apply_onchain_qty_to_pair_state(
+            conn,
+            network,
+            &canonical,
+            onchain,
+            reference_prices.get(&canonical).copied(),
+            &format!("{RECONCILE_DRIFT_DETECTED} {:.2}%", drift * 100.0),
+            now_ms,
+        )?;
         let payload = json!({
             "network": net_str,
             "pair": canonical,
@@ -3045,9 +3558,7 @@ pub fn run_startup_reconciliation_once_with(
             let owner = wallet
                 .filter(|w| !w.trim().is_empty())
                 .or_else(|| {
-                    env_or_process(state, "SOLANA_PRIVATE_KEY")
-                        .and_then(|raw| SolanaKeypair::from_str_secret(&raw).ok())
-                        .map(|kp| kp.pubkey_base58())
+                    solana_keypair_from_state(state).map(|kp| kp.pubkey_base58())
                 })
                 .unwrap_or_default();
             if engine::chain::solana::validate_solana_address(&owner).is_err() {
@@ -3061,13 +3572,19 @@ pub fn run_startup_reconciliation_once_with(
                 owner,
                 allowlist,
             };
+            let expected_cash = expected_cash_usd_for_network(
+                Some(state),
+                &conn,
+                network,
+                &reference_prices,
+            );
             run_startup_reconciliation_with_reader(
                 &conn,
                 network,
                 &enabled_pairs,
                 &reader,
                 &reference_prices,
-                None,
+                Some(expected_cash),
                 now_ms,
             )
         }
@@ -3095,13 +3612,19 @@ pub fn run_startup_reconciliation_once_with(
                 holder,
                 allowlist,
             };
+            let expected_cash = expected_cash_usd_for_network(
+                Some(state),
+                &conn,
+                network,
+                &reference_prices,
+            );
             run_startup_reconciliation_with_reader(
                 &conn,
                 network,
                 &enabled_pairs,
                 &reader,
                 &reference_prices,
-                None,
+                Some(expected_cash),
                 now_ms,
             )
         }
@@ -3136,6 +3659,8 @@ fn maybe_reconcile_live_rotation<T: SolanaTransport>(
         return None;
     }
     let reference_prices = build_reference_prices(conn, network, enabled_pairs);
+    let expected_cash_usd =
+        expected_cash_usd_for_network(Some(state), conn, network, &reference_prices);
     match network {
         Network::Solana => {
             let sol = exec_ctx.sol.as_ref()?;
@@ -3156,7 +3681,7 @@ fn maybe_reconcile_live_rotation<T: SolanaTransport>(
                 enabled_pairs,
                 &reader,
                 &reference_prices,
-                None,
+                Some(expected_cash_usd),
                 now_ms,
             )
             .ok()
@@ -3178,7 +3703,7 @@ fn maybe_reconcile_live_rotation<T: SolanaTransport>(
                 enabled_pairs,
                 &reader,
                 &reference_prices,
-                None,
+                Some(expected_cash_usd),
                 now_ms,
             )
             .ok()
@@ -3299,9 +3824,7 @@ fn rotation_execute_buy<T: SolanaTransport>(
     // ⇒ từ chối MỞ MỚI Tech nếu lệch > MAX_DEX_REF_DEVIATION_BPS (mặc định 300 bps). Bán/thoát Cash
     // Shield không đi qua đây nên vẫn được phép.
     if network.is_solana() && sector == AssetSector::Tech && !is_us_market_open {
-        let cap_bps = state
-            .env_f64("MAX_FEED_QUOTE_DEVIATION_BPS")
-            .unwrap_or(100.0);
+        let cap_bps = state.max_feed_deviation_bps(100.0);
         let dex_price = rotation_dex_price_for_pair(state, exec_pair, cap_bps, now_ms);
         let max_bps = max_dex_ref_deviation_bps(state);
         if let Some(deviation_bps) = weekend_tech_open_should_reject(
@@ -3450,12 +3973,16 @@ fn rotation_execute_buy<T: SolanaTransport>(
     } else {
         0.0
     };
-    let deployable_usd = pair_state
-        .equity_usd
-        .max(DEFAULT_INITIAL_EQUITY_USD)
-        .max(notional);
+    // Dùng đúng vốn của cặp (không sàn $1,000 / không kẹp theo notional).
+    let deployable_usd = if pair_state.equity_usd.is_finite() {
+        pair_state.equity_usd.max(0.0)
+    } else {
+        0.0
+    };
+    let (feed_agreed, feed_deviation_bps) =
+        rotation_feed_consensus_for_pair(state, exec_pair, price, max_feed_deviation_bps, now_ms);
 
-    let cid = format!("v4-rot-{net_str}-{exec_pair}-{day_index}-BUY");
+    let cid = format!("v4-rot-{net_str}-{exec_pair}-{day_index}-BUY-{now_ms}");
     let req = OrderExecRequest {
         network,
         pair: exec_pair.to_string(),
@@ -3469,8 +3996,8 @@ fn rotation_execute_buy<T: SolanaTransport>(
         planned_tp_bps: 400.0,
         max_slippage_bps: 50.0,
         max_gas_usd,
-        feed_agreed: true,
-        feed_deviation_bps: 0.0,
+        feed_agreed,
+        feed_deviation_bps,
         max_feed_deviation_bps,
         deployable_usd,
         min_order_usd,
@@ -3522,6 +4049,9 @@ fn rotation_execute_buy<T: SolanaTransport>(
             hold_bars: 0,
         });
         pair_state.base_qty = new_qty;
+        // BUY chịu phí gas từ equity của cặp (nhất quán với SELL cũng trừ gas).
+        pair_state.equity_usd = (pair_state.equity_usd - outcome.gas_usd).max(0.0);
+        pair_state.peak_equity_usd = pair_state.peak_equity_usd.max(pair_state.equity_usd);
         pair_state.total_gas_usd += outcome.gas_usd;
         pair_state.last_action = "ROTATION_BUY".to_string();
         pair_state.last_reason = format!("V4.2_ROTATION_BUY {signal}");
@@ -3677,6 +4207,8 @@ fn rotation_execute_sell<T: SolanaTransport>(
         return RotationActionOutcome::skipped("EXIT_FAILED", "NO_REFERENCE_PRICE");
     }
     let full_exit = qty >= held_qty * (1.0 - 1e-9);
+    let (feed_agreed, feed_deviation_bps) =
+        rotation_feed_consensus_for_pair(state, exec_pair, price, max_feed_deviation_bps, now_ms);
     let req = OrderExecRequest {
         network,
         pair: exec_pair.to_string(),
@@ -3690,10 +4222,14 @@ fn rotation_execute_sell<T: SolanaTransport>(
         planned_tp_bps: 0.0,
         max_slippage_bps: 50.0,
         max_gas_usd,
-        feed_agreed: true,
-        feed_deviation_bps: 0.0,
+        feed_agreed,
+        feed_deviation_bps,
         max_feed_deviation_bps,
-        deployable_usd: pair_state.equity_usd,
+        deployable_usd: if pair_state.equity_usd.is_finite() {
+            pair_state.equity_usd.max(0.0)
+        } else {
+            0.0
+        },
         min_order_usd: 1.0,
         min_viable_usd: 1.0,
         daily_loss_breached: false,
@@ -3822,7 +4358,6 @@ fn rotation_execute_sell<T: SolanaTransport>(
     if let Some(cid) = cycle_for_trade.as_deref() {
         let _ = db::set_trade_realized_pnl(conn, cid, net_pnl_usd);
     }
-    let _ = db::record_equity(conn, now_ms, pair_state.equity_usd);
     let _ = db::insert_event(
         conn,
         now_ms,
@@ -3969,9 +4504,7 @@ pub fn run_v4_rotation_tick_at<T: SolanaTransport>(
     let exec_mode = resolve_exec_mode(state);
     let sb = SupabaseConfig::from_env_map(&state.env);
     let heartbeat_path = state.heartbeat_file();
-    let cap_bps = state
-        .env_f64("MAX_FEED_QUOTE_DEVIATION_BPS")
-        .unwrap_or(100.0);
+    let cap_bps = state.max_feed_deviation_bps(100.0);
 
     // Cổng allowlist: cặp đang chọn (tradingPair) phải thuộc allowlist của mạng runtime.
     if crate::app::canonical_pair_for_network(net_str, &rt.trading_pair).is_err() {
@@ -4007,7 +4540,16 @@ pub fn run_v4_rotation_tick_at<T: SolanaTransport>(
 
     // RecoveryGate chạy mỗi tick — chặn BUY mới khi còn order UNKNOWN/BROADCAST/SIGNED chưa đối soát.
     let chain_reader = V4OrderChainReader::new(Some(state.reader.as_ref()), sol_client);
-    let recovery = run_v4_recovery_gate(&conn, &chain_reader, now_ms)?;
+    let recovery_wallet = env_or_process(state, "WALLET_ADDRESS")
+        .filter(|w| !w.trim().is_empty())
+        .or_else(|| exec_ctx.sol.as_ref().map(|s| s.keypair.pubkey_base58()));
+    let recovery_reader = V4RecoveryChainReader {
+        inner: &chain_reader,
+        state,
+        sol_client,
+        wallet: recovery_wallet,
+    };
+    let recovery = run_v4_recovery_gate(&conn, &recovery_reader, now_ms)?;
     let hb_status = if recovery.entry_allowed {
         "RUNNING"
     } else {
@@ -4032,6 +4574,7 @@ pub fn run_v4_rotation_tick_at<T: SolanaTransport>(
     // ── Cấu hình V4.2 (mặc định: rebalance 14 ngày, sector caps Crypto=1/Tech=3, min_weight_delta=0.05,
     // không dd_budget_scale, không halt 23%). ──
     let mut port_cfg = PortfolioConfig::default();
+    apply_target_vol_pct_to_portfolio_config(state, &mut port_cfg);
     if let Some(k) = env_or_process(state, "V4_MAX_CONCURRENT_PAIRS")
         .and_then(|s| s.parse::<usize>().ok())
     {
@@ -4292,32 +4835,8 @@ pub fn run_v4_rotation_tick_at<T: SolanaTransport>(
         .or(env_init)
         .or(row_init)
         .unwrap_or(DEFAULT_INITIAL_EQUITY_USD);
-    let mut sum_realized_pnl = 0.0_f64;
-    let mut sum_unrealized_pnl = 0.0_f64;
-    for (pair, ps) in &pair_states {
-        let init_eq = if ps.initial_equity_usd > 0.0 {
-            ps.initial_equity_usd
-        } else {
-            DEFAULT_INITIAL_EQUITY_USD
-        };
-        sum_realized_pnl += ps.equity_usd - init_eq;
-        if let Some(pos) = ps.position {
-            let close = instruments
-                .iter()
-                .find(|i| i.exec_pair.as_deref() == Some(pair.as_str()))
-                .map(|i| i.close)
-                .unwrap_or(0.0);
-            if close > 0.0 && pos.entry_price > 0.0 {
-                let value = if ps.base_qty > 0.0 {
-                    ps.base_qty * close
-                } else {
-                    pos.notional_usd * close / pos.entry_price
-                };
-                sum_unrealized_pnl += value - pos.notional_usd;
-            }
-        }
-    }
-    let portfolio_equity_usd = (base_capital_usd + sum_realized_pnl + sum_unrealized_pnl).max(0.0);
+    let portfolio_equity_usd =
+        compute_portfolio_equity_usd(&pair_states, &instruments, base_capital_usd);
     let stored_peak = db::get_runtime_config(&conn, PORTFOLIO_PEAK_KEY)
         .ok()
         .flatten()
@@ -4364,7 +4883,8 @@ pub fn run_v4_rotation_tick_at<T: SolanaTransport>(
         // Chỉ đánh dấu kỳ rebalance hoàn tất khi MỌI chân lệnh cần thực thi đều khớp; chân bị từ chối/
         // lỗi sẽ được retry ở tick kế tiếp trong cùng ngày/chu kỳ (không đợi 14 ngày sau).
         let mut rebalance_all_legs_ok = true;
-        for info in &instruments {
+        let mut planned_actions: Vec<(usize, String, RotationWeightAction)> = Vec::new();
+        for (idx, info) in instruments.iter().enumerate() {
             let target_w = plan
                 .allocations
                 .iter()
@@ -4406,7 +4926,7 @@ pub fn run_v4_rotation_tick_at<T: SolanaTransport>(
                 continue;
             };
             let key = exec_pair.to_ascii_uppercase();
-            let ps = pair_states.entry(key.clone()).or_default();
+            let ps = pair_states.entry(key).or_default();
             let current_value = rotation_position_value(ps, info.close);
             let current_w = if portfolio_equity_usd > 0.0 {
                 current_value / portfolio_equity_usd
@@ -4414,87 +4934,37 @@ pub fn run_v4_rotation_tick_at<T: SolanaTransport>(
                 0.0
             };
             let action = rotation_weight_action(target_w, current_w, min_weight_delta);
-            let outcome = match action {
-                RotationWeightAction::Skip => continue,
+            if matches!(action, RotationWeightAction::Skip) {
+                continue;
+            }
+            planned_actions.push((idx, exec_pair, action));
+        }
+
+        // Pha 1: TOÀN BỘ Exit/Sell trước để thu hồi USDT (LIVE không bị thiếu tiền khi mua).
+        for (idx, exec_pair, action) in &planned_actions {
+            let info = &instruments[*idx];
+            let key = exec_pair.to_ascii_uppercase();
+            let ps = pair_states.entry(key).or_default();
+            let price = if info.close > 0.0 {
+                info.close
+            } else {
+                ps.position
+                    .map(|p| p.entry_price)
+                    .filter(|p| p.is_finite() && *p > 0.0)
+                    .unwrap_or(0.0)
+            };
+            let (qty, reason) = match *action {
                 RotationWeightAction::Exit => {
                     let qty = rotation_position_qty(ps);
-                    let price = if info.close > 0.0 {
-                        info.close
-                    } else {
-                        ps.position
-                            .map(|p| p.entry_price)
-                            .filter(|p| p.is_finite() && *p > 0.0)
-                            .unwrap_or(0.0)
-                    };
                     let reason = if info.stale {
                         "STALE_DATA_EXIT"
                     } else {
                         "ROTATION_REBALANCE_EXIT"
                     };
-                    let cid = format!("v4-rot-{net_str}-{exec_pair}-{today}-SELL");
-                    rotation_execute_sell(
-                        state,
-                        &conn,
-                        sb.as_ref(),
-                        network,
-                        net_str,
-                        exec_mode,
-                        exec_ctx,
-                        max_gas_usd,
-                        cap_bps,
-                        now_ms,
-                        &info.signal,
-                        &exec_pair,
-                        ps,
-                        qty,
-                        price,
-                        reason,
-                        cid,
-                    )
-                }
-                RotationWeightAction::Buy(delta_w) => {
-                    let notional = (delta_w * portfolio_equity_usd).max(0.0);
-                    let price = if info.close > 0.0 {
-                        info.close
-                    } else {
-                        ps.position
-                            .map(|p| p.entry_price)
-                            .filter(|p| p.is_finite() && *p > 0.0)
-                            .unwrap_or(0.0)
-                    };
-                    rotation_execute_buy(
-                        state,
-                        &conn,
-                        sb.as_ref(),
-                        network,
-                        net_str,
-                        exec_mode,
-                        exec_ctx,
-                        max_gas_usd,
-                        cap_bps,
-                        now_ms,
-                        today,
-                        &info.signal,
-                        info.sector,
-                        &exec_pair,
-                        ps,
-                        notional,
-                        price,
-                        info.stale,
-                        info.market_open,
-                        recovery.entry_allowed,
-                    )
+                    (qty, reason)
                 }
                 RotationWeightAction::Sell(delta_w) => {
                     let held_qty = rotation_position_qty(ps);
-                    let price = if info.close > 0.0 {
-                        info.close
-                    } else {
-                        ps.position
-                            .map(|p| p.entry_price)
-                            .filter(|p| p.is_finite() && *p > 0.0)
-                            .unwrap_or(0.0)
-                    };
                     let notional_to_sell = (delta_w * portfolio_equity_usd).max(0.0);
                     let qty = if price > 0.0 {
                         (notional_to_sell / price).min(held_qty)
@@ -4506,28 +4976,30 @@ pub fn run_v4_rotation_tick_at<T: SolanaTransport>(
                     } else {
                         "ROTATION_REBALANCE_TRIM"
                     };
-                    let cid = format!("v4-rot-{net_str}-{exec_pair}-{today}-SELL");
-                    rotation_execute_sell(
-                        state,
-                        &conn,
-                        sb.as_ref(),
-                        network,
-                        net_str,
-                        exec_mode,
-                        exec_ctx,
-                        max_gas_usd,
-                        cap_bps,
-                        now_ms,
-                        &info.signal,
-                        &exec_pair,
-                        ps,
-                        qty,
-                        price,
-                        reason,
-                        cid,
-                    )
+                    (qty, reason)
                 }
+                _ => continue,
             };
+            let cid = format!("v4-rot-{net_str}-{exec_pair}-{today}-SELL-{now_ms}");
+            let outcome = rotation_execute_sell(
+                state,
+                &conn,
+                sb.as_ref(),
+                network,
+                net_str,
+                exec_mode,
+                exec_ctx,
+                max_gas_usd,
+                cap_bps,
+                now_ms,
+                &info.signal,
+                exec_pair,
+                ps,
+                qty,
+                price,
+                reason,
+                cid,
+            );
             if outcome.filled {
                 filled_any = true;
             }
@@ -4549,7 +5021,68 @@ pub fn run_v4_rotation_tick_at<T: SolanaTransport>(
                 action_label = outcome.action.clone();
                 reason_label = outcome.reason.clone();
             }
-            db::save_pair_state(&conn, net_str, &exec_pair, ps, now_ms)
+            db::save_pair_state(&conn, net_str, exec_pair, ps, now_ms)
+                .map_err(|e| format!("v4_rotation_save_pair_state: {e}"))?;
+        }
+
+        // Pha 2: chỉ mua sau khi mọi chân bán/exit đã xử lý.
+        for (idx, exec_pair, action) in &planned_actions {
+            let RotationWeightAction::Buy(delta_w) = *action else {
+                continue;
+            };
+            let info = &instruments[*idx];
+            let key = exec_pair.to_ascii_uppercase();
+            let ps = pair_states.entry(key).or_default();
+            let notional = (delta_w * portfolio_equity_usd).max(0.0);
+            let price = if info.close > 0.0 {
+                info.close
+            } else {
+                ps.position
+                    .map(|p| p.entry_price)
+                    .filter(|p| p.is_finite() && *p > 0.0)
+                    .unwrap_or(0.0)
+            };
+            let outcome = rotation_execute_buy(
+                state,
+                &conn,
+                sb.as_ref(),
+                network,
+                net_str,
+                exec_mode,
+                exec_ctx,
+                max_gas_usd,
+                cap_bps,
+                now_ms,
+                today,
+                &info.signal,
+                info.sector,
+                exec_pair,
+                ps,
+                notional,
+                price,
+                info.stale,
+                info.market_open,
+                recovery.entry_allowed,
+            );
+            if outcome.filled {
+                filled_any = true;
+            }
+            if !outcome.filled
+                && !matches!(
+                    outcome.action.as_str(),
+                    "PORTFOLIO_CAP_SKIP" | "NO_POSITION"
+                )
+            {
+                rebalance_all_legs_ok = false;
+            }
+            if outcome.alert.is_some() {
+                alert_msg = outcome.alert.clone();
+            }
+            if action_label.is_empty() || outcome.filled {
+                action_label = outcome.action.clone();
+                reason_label = outcome.reason.clone();
+            }
+            db::save_pair_state(&conn, net_str, exec_pair, ps, now_ms)
                 .map_err(|e| format!("v4_rotation_save_pair_state: {e}"))?;
         }
 
@@ -4572,6 +5105,10 @@ pub fn run_v4_rotation_tick_at<T: SolanaTransport>(
                 );
             }
         } else {
+            // Chân lỗi ⇒ nhớ ngày lịch để retry kể cả khi đã qua 00:00 UTC (hết ngày lịch rebalance).
+            if pending_effective.is_none() {
+                write_runtime_json(&conn, PENDING_REBALANCE_DAY_INDEX_KEY, &today, now_ms);
+            }
             reason_label = if reason_label.is_empty() {
                 "REBALANCE_INCOMPLETE_RETRY_PENDING".to_string()
             } else {
@@ -4672,6 +5209,12 @@ pub fn run_v4_rotation_tick_at<T: SolanaTransport>(
             };
         }
     }
+
+    // Ghi equity tổng danh mục đúng 1 lần cuối tick (rebalance hoặc cash shield), không ghi equity
+    // riêng từng cặp / từng lệnh bán.
+    let final_portfolio_equity_usd =
+        compute_portfolio_equity_usd(&pair_states, &instruments, base_capital_usd);
+    let _ = db::record_equity(&conn, now_ms, final_portfolio_equity_usd);
 
     let active_pair = rt.trading_pair.to_ascii_uppercase();
     let active_state = pair_states.get(&active_pair).cloned().unwrap_or_default();
@@ -4807,7 +5350,7 @@ fn run_v4_rotation_tick_production(
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 let lane = lane_guard.get_or_insert_with(|| NonceLane::new(signer.address()));
-                let cap_bps = state.env_f64("MAX_FEED_QUOTE_DEVIATION_BPS").unwrap_or(100.0);
+                let cap_bps = state.max_feed_deviation_bps(100.0);
                 let eth_usd = state
                     .feeds
                     .pair_consensus_mid("ETH-USDT", cap_bps, now_ms)
@@ -4850,15 +5393,14 @@ fn run_v4_rotation_tick_production(
                 let mut ctx = ExecutionContext::<HttpSolanaTransport>::default();
                 return run_v4_rotation_tick_at(state, state.solana_client.as_deref(), &mut ctx, now_ms);
             };
-            let kp_opt = env_or_process(state, "SOLANA_PRIVATE_KEY")
-                .and_then(|raw| SolanaKeypair::from_str_secret(&raw).ok());
+            let kp_opt = solana_keypair_from_state(state);
             let wallet_matches = match (&kp_opt, env_or_process(state, "WALLET_ADDRESS")) {
                 (Some(kp), Some(w)) => kp.assert_matches_wallet(&w).is_ok(),
                 _ => false,
             };
             let transport_opt = HttpSolanaTransport::new().ok();
             if let (Some(kp), Some(transport)) = (kp_opt.filter(|_| wallet_matches), transport_opt) {
-                let cap_bps = state.env_f64("MAX_FEED_QUOTE_DEVIATION_BPS").unwrap_or(100.0);
+                let cap_bps = state.max_feed_deviation_bps(100.0);
                 let sol_usd = state
                     .feeds
                     .pair_consensus_mid("SOL-USDT", cap_bps, now_ms)
@@ -4908,9 +5450,76 @@ mod tests {
 
     type MockBarSeries = Vec<(i64, f64, f64, f64, f64)>;
 
-    #[derive(Clone, Default)]
+    #[derive(Clone)]
     struct MockServerState {
         candles_by_pair: BTreeMap<String, MockBarSeries>,
+        okx_ticker: f64,
+        kraken_ticker: f64,
+        /// `true` ⇒ mock trả cả Kraken OHLC (consensus 2 nguồn đồng thuận); mặc định tắt như cũ.
+        kraken_candles: bool,
+    }
+
+    impl Default for MockServerState {
+        fn default() -> Self {
+            Self {
+                candles_by_pair: BTreeMap::new(),
+                okx_ticker: 100.0,
+                kraken_ticker: 100.0,
+                kraken_candles: false,
+            }
+        }
+    }
+
+    /// Mock server dùng chung cho các test rotation chỉ cần 2 nguồn feed đồng thuận (OKX + Kraken).
+    /// Chạy nền suốt tiến trình test; các endpoint nến trả JSON rỗng để worker dùng cache SQLite.
+    fn v4_agreed_ticker_base_url() -> &'static str {
+        static URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        URL.get_or_init(|| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else {
+                        break;
+                    };
+                    let mut buf = [0u8; 16384];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        continue;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let target = req
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/");
+                    let body = if target.starts_with("/api/v5/market/ticker") {
+                        json!({
+                            "code": "0",
+                            "msg": "",
+                            "data": [{ "bidPx": "100.0000", "askPx": "100.0000", "ts": "1700000000000" }]
+                        })
+                        .to_string()
+                    } else if target.starts_with("/0/public/Ticker") {
+                        json!({
+                            "error": [],
+                            "result": { "X": { "b": ["100.0000", "1", "0"], "a": ["100.0000", "1", "0"] } }
+                        })
+                        .to_string()
+                    } else {
+                        json!({"code": "1", "msg": "mock-unavailable", "data": []}).to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            });
+            format!("http://{addr}")
+        })
     }
 
     fn spawn_v4_mock_feeds() -> (String, Arc<Mutex<MockServerState>>, std::thread::JoinHandle<()>) {
@@ -4950,7 +5559,35 @@ mod tests {
                     .cloned()
                     .unwrap_or_default();
 
-                let (status, body) = if target.starts_with("/api/v5/market/candles")
+                let (status, body) = if target.starts_with("/api/v5/market/ticker") {
+                    (
+                        "200 OK",
+                        json!({
+                            "code": "0",
+                            "msg": "",
+                            "data": [{
+                                "bidPx": format!("{:.4}", guard.okx_ticker),
+                                "askPx": format!("{:.4}", guard.okx_ticker),
+                                "ts": "1700000000000"
+                            }]
+                        })
+                        .to_string(),
+                    )
+                } else if target.starts_with("/0/public/Ticker") {
+                    (
+                        "200 OK",
+                        json!({
+                            "error": [],
+                            "result": {
+                                "X": {
+                                    "b": [format!("{:.4}", guard.kraken_ticker), "1", "0"],
+                                    "a": [format!("{:.4}", guard.kraken_ticker), "1", "0"]
+                                }
+                            }
+                        })
+                        .to_string(),
+                    )
+                } else if target.starts_with("/api/v5/market/candles")
                     || target.starts_with("/api/v5/market/history-candles")
                 {
                     let after_ts = target
@@ -4986,7 +5623,26 @@ mod tests {
                     rows.truncate(limit);
                     ("200 OK", json!({"code": "0", "msg": "", "data": rows}).to_string())
                 } else if target.starts_with("/0/public/OHLC") {
-                    ("200 OK", json!({"error": ["EQuery:Unavailable"]}).to_string())
+                    if guard.kraken_candles {
+                        let rows: Vec<Value> = series
+                            .iter()
+                            .map(|(ts, o, h, l, c)| {
+                                json!([
+                                    (ts / 1000).to_string(),
+                                    format!("{o:.4}"),
+                                    format!("{h:.4}"),
+                                    format!("{l:.4}"),
+                                    format!("{c:.4}"),
+                                    format!("{:.4}", (o + c) / 2.0),
+                                    "150.0",
+                                    "0"
+                                ])
+                            })
+                            .collect();
+                        ("200 OK", json!({"error": [], "result": {"SOLUSDT": rows}}).to_string())
+                    } else {
+                        ("200 OK", json!({"error": ["EQuery:Unavailable"]}).to_string())
+                    }
                 } else {
                     ("404 Not Found", "{}".to_string())
                 };
@@ -5053,6 +5709,7 @@ mod tests {
             security: Arc::new(std::sync::RwLock::new(crate::security::SecurityStatus::default())),
             auth: Arc::new(std::sync::Mutex::new(crate::auth::AuthState::default())),
             mutation_rate: Arc::new(std::sync::Mutex::new(crate::app::MutationRateLimiter::default())),
+            auth_exchange_rate: Arc::new(std::sync::Mutex::new(crate::app::MutationRateLimiter::default())),
         }
     }
 
@@ -5484,11 +6141,15 @@ mod tests {
             assert!(sol.iter().any(|p| p == pair), "missing {pair}");
             assert_eq!(
                 parse_enabled_pairs_raw(Some(pair), "SOL-USDT", "arbitrum"),
-                vec!["SOL-USDT".to_string()],
-                "{pair} must be rejected/filtered on Arbitrum"
+                vec!["ETH-USDT".to_string()],
+                "{pair} must be rejected/filtered on Arbitrum (fallback SOL-USDT invalid => default ETH-USDT)"
             );
         }
-        assert_eq!(crate::app::ARBITRUM_ALLOWED_PAIRS.len(), 5);
+        assert_eq!(crate::app::ARBITRUM_ALLOWED_PAIRS.len(), 2);
+        assert_eq!(
+            crate::app::ARBITRUM_ALLOWED_PAIRS,
+            &["ETH-USDT", "BTC-USDT"]
+        );
     }
 
     #[test]
@@ -5510,7 +6171,7 @@ mod tests {
             ]
         );
 
-        // Arbitrum: chỉ giữ cặp Arbitrum; CBBTC/NVDAX/SPCX/ANT/AAPLX/TSLAX/DOGE bị bỏ qua.
+        // Arbitrum: chỉ giữ ETH-USDT/BTC-USDT; các cặp không có token allowlist bị lọc.
         let arb = parse_enabled_pairs_raw(
             Some("ETH-USDT,BTC-USDT,SOL-USDT,ARB-USDT,LINK-USDT,CBBTC-USDT,NVDAX-USDT,SPCX-USDT,ANT-USDT,AAPLX-USDT,TSLAX-USDT,DOGE-USDT,SOL-USDT"),
             "ETH-USDT",
@@ -5518,13 +6179,7 @@ mod tests {
         );
         assert_eq!(
             arb,
-            vec![
-                "ETH-USDT".to_string(),
-                "BTC-USDT".to_string(),
-                "SOL-USDT".to_string(),
-                "ARB-USDT".to_string(),
-                "LINK-USDT".to_string(),
-            ]
+            vec!["ETH-USDT".to_string(), "BTC-USDT".to_string()]
         );
 
         // Fallback: rỗng sau lọc => fallback hợp lệ theo mạng, hoặc mặc định của mạng.
@@ -5558,12 +6213,12 @@ mod tests {
         assert_eq!(sol.len(), 5);
 
         let arb = parse_enabled_pairs_raw(
-            Some("ETH-USDT,BTC-USDT"),
-            "LINK-USDT",
+            Some("ETH-USDT"),
+            "BTC-USDT",
             "arbitrum",
         );
-        assert_eq!(arb.first().map(String::as_str), Some("LINK-USDT"));
-        assert_eq!(arb.len(), 3);
+        assert_eq!(arb.first().map(String::as_str), Some("BTC-USDT"));
+        assert_eq!(arb.len(), 2);
 
         // Cặp chọn không hợp lệ không được thêm; giữ danh sách đã lọc.
         let bad = parse_enabled_pairs_raw(Some("CBBTC-USDT"), "DOGE-USDT", "solana");
@@ -6295,6 +6950,8 @@ mod tests {
         last_out_amount: Mutex<u64>,
         /// `slippageBps` của MỖI lần gọi quote Jupiter (để kiểm tra chuỗi leo thang).
         quote_slippage_bps: Mutex<Vec<u32>>,
+        /// `wrapAndUnwrapSol` của mỗi lần gọi /v6/swap.
+        swap_wrap_flags: Mutex<Vec<bool>>,
     }
 
     #[derive(Clone, Default)]
@@ -6375,6 +7032,11 @@ mod tests {
                 body: json!({ "jsonrpc": "2.0", "id": 1, "result": result }).to_string(),
             };
             if url.contains("/v6/swap") {
+                st.swap_wrap_flags.lock().unwrap().push(
+                    body.get("wrapAndUnwrapSol")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                );
                 let payer = test_worker_keypair().pubkey_bytes();
                 let jupiter = include_str!("../../../config/allowlist.solana.json");
                 let program = engine::chain::allowlist::parse_solana_allowlist_json(jupiter)
@@ -6705,7 +7367,7 @@ mod tests {
             }
         }
 
-        // (1) Hai lần đầu revert do trượt giá, lần 3 (200 bps) khớp ⇒ đã thoát về USDC.
+        // (1) Hai lần đầu revert do trượt giá, lần 3 (200 bps) khớp ⇒ đã thoát về USDT.
         let fills = run(2, "third-fills");
         assert!(
             matches!(fills.outcome, V4TickOutcome::Evaluated { filled: true, .. }),
@@ -6998,7 +7660,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("data")).unwrap();
         let state = build_v4_test_state(
             &dir,
-            "http://127.0.0.1:9",
+            v4_agreed_ticker_base_url(),
             &[
                 ("NETWORK", "solana"),
                 ("V4_REBALANCE_DAYS", "1"),
@@ -7074,7 +7736,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("data")).unwrap();
         let state = build_v4_test_state(
             &dir,
-            "http://127.0.0.1:9",
+            v4_agreed_ticker_base_url(),
             &[("NETWORK", "solana"), ("V4_ROTATION_SYMBOLS", "BTC-USDT")],
         );
         let conn = db::open_file(&state.db_path()).unwrap();
@@ -7139,7 +7801,7 @@ mod tests {
         let now1 = test_day_noon_ms(TEST_REBALANCE_DAY);
         let state = build_v4_test_state(
             &dir,
-            "http://127.0.0.1:9",
+            v4_agreed_ticker_base_url(),
             &[
                 ("NETWORK", "solana"),
                 ("V4_ROTATION_SYMBOLS", "BTC-USDT,SOL-USDT,NVDA"),
@@ -7199,6 +7861,22 @@ mod tests {
         assert!(btc_ps.position.is_some() && btc_ps.base_qty > 0.0);
         assert!(nvda_ps.position.is_some() && nvda_ps.base_qty > 0.0);
         assert!(sol_ps.position.is_none(), "SOL bị sector cap crypto=1 loại");
+        // BUY trừ gas vào equity cặp (PAPER Solana gas = $0.01) và equity tổng ghi đúng 1 lần cuối tick.
+        assert!(
+            (btc_ps.equity_usd - (DEFAULT_INITIAL_EQUITY_USD - 0.01)).abs() < 1e-9,
+            "equity BTC phải trừ gas BUY: {}",
+            btc_ps.equity_usd
+        );
+        assert!((btc_ps.total_gas_usd - 0.01).abs() < 1e-9);
+        let (_, eq_after_buy) = db::latest_equity(&conn).unwrap().expect("equity row");
+        assert!(
+            eq_after_buy < DEFAULT_INITIAL_EQUITY_USD && eq_after_buy > 999.5,
+            "equity tổng portfolio sau BUY phải ~999.98 (không phải equity 1 cặp), got {eq_after_buy}"
+        );
+        let equity_rows_after_buy: i64 = conn
+            .query_row("SELECT COUNT(*) FROM equity", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(equity_rows_after_buy, 1, "chỉ ghi equity tổng đúng 1 lần/tick");
 
         // Idempotency: chạy lại cùng ngày UTC ⇒ không rebalance lần 2, không thêm lệnh.
         let (outcome2, _) =
@@ -7247,6 +7925,13 @@ mod tests {
             && p["reason"] == "CASH_SHIELD_EXIT"));
         let last_after: i64 = read_runtime_json(&conn, LAST_REBALANCE_DAY_INDEX_KEY).unwrap();
         assert_eq!(last_after, TEST_REBALANCE_DAY, "ngày thường không đổi last_rebalance");
+        let equity_rows_after_sell: i64 = conn
+            .query_row("SELECT COUNT(*) FROM equity", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            equity_rows_after_sell, 2,
+            "sell không được ghi equity riêng; mỗi tick chỉ 1 dòng equity tổng"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -7263,7 +7948,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("data")).unwrap();
         let state = build_v4_test_state(
             &dir,
-            "http://127.0.0.1:9",
+            v4_agreed_ticker_base_url(),
             &[
                 ("NETWORK", "solana"),
                 ("V4_REBALANCE_DAYS", "4"),
@@ -7329,7 +8014,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("data")).unwrap();
         let state = build_v4_test_state(
             &dir,
-            "http://127.0.0.1:9",
+            v4_agreed_ticker_base_url(),
             &[
                 ("NETWORK", "arbitrum"),
                 ("V4_ROTATION_SYMBOLS", "BTC-USDT,NVDA"),
@@ -7381,7 +8066,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("data")).unwrap();
         let state = build_v4_test_state(
             &dir,
-            "http://127.0.0.1:9",
+            v4_agreed_ticker_base_url(),
             &[
                 ("NETWORK", "solana"),
                 ("V4_ROTATION_SYMBOLS", "BTC-USDT,NVDA"),
@@ -7425,7 +8110,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("data")).unwrap();
         let state = build_v4_test_state(
             &dir,
-            "http://127.0.0.1:9",
+            v4_agreed_ticker_base_url(),
             &[
                 ("NETWORK", "arbitrum"),
                 ("V4_ROTATION_SYMBOLS", "BTC-USDT"),
@@ -7931,6 +8616,105 @@ mod tests {
     }
 
     #[test]
+    fn legacy_intraday_buy_deducts_gas_and_records_total_portfolio_equity_once() {
+        let dir = std::env::temp_dir().join(format!(
+            "ath-v4-legacy-gas-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        let (mock_url, ctrl, handle) = spawn_v4_mock_feeds();
+        let mut buy_bars: Vec<(i64, f64, f64, f64, f64)> = Vec::with_capacity(520);
+        let hour_ms = 3_600_000_i64;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let last_ts = ((now_ms / hour_ms) - 1) * hour_ms;
+        let first_ts = last_ts - 519 * hour_ms;
+        let mut px = 2000.0_f64;
+        for i in 0..420usize {
+            let ts = first_ts + i as i64 * hour_ms;
+            let step = if i % 7 == 5 { -0.4 } else { 0.8 };
+            let open = px;
+            px = (px + step).max(10.0);
+            buy_bars.push((ts, open, open.max(px) + 1.2, open.min(px) - 0.8, px));
+        }
+        // Pullback chậm ~99 nến về sát EMA168 (không tạo -DI áp đảo), rồi nến xanh hồi cuối.
+        for i in 420..519usize {
+            let ts = first_ts + i as i64 * hour_ms;
+            let open = px;
+            let close = (open - 0.35).max(10.0);
+            buy_bars.push((ts, open, open + 0.1, close - 0.1, close));
+            px = close;
+        }
+        let ts = first_ts + 519 * hour_ms;
+        let open = px;
+        let close = open + 1.0;
+        buy_bars.push((ts, open, close + 15.0, open - 0.5, close));
+        {
+            let mut g = ctrl.lock().unwrap();
+            g.kraken_candles = true;
+            g.candles_by_pair.insert("ETH-USDT".to_string(), buy_bars);
+        }
+
+        let state = build_v4_test_state(
+            &dir,
+            &mock_url,
+            &[("NETWORK", "arbitrum"), ("V4_INTRADAY_LEGACY", "1")],
+        );
+        let conn = db::open_file(&state.db_path()).unwrap();
+        db::migrate(&conn).unwrap();
+
+        let rt = state.runtime_v3.blocking_read().clone();
+        let mut ctx = ExecutionContext::<HttpSolanaTransport>::default();
+        let (outcome, _) = run_v4_worker_tick_with_exec_for(
+            &state,
+            None,
+            &mut ctx,
+            None,
+        )
+        .unwrap();
+        let ps: V4PairWorkerState =
+            db::load_pair_state(&conn, "arbitrum", &rt.trading_pair).unwrap_or_default();
+        assert!(
+            matches!(outcome, V4TickOutcome::Evaluated { filled: true, .. }),
+            "legacy tick phải mở BUY PAPER: {outcome:?}, last_reason={}",
+            ps.last_reason
+        );
+        assert!(ps.position.is_some());
+        assert!(
+            (ps.equity_usd - (DEFAULT_INITIAL_EQUITY_USD - FALLBACK_ARB_GAS_USD)).abs() < 1e-9,
+            "BUY legacy phải trừ gas khỏi equity_usd, got {}",
+            ps.equity_usd
+        );
+        let (recorded_at, recorded_equity) =
+            db::latest_equity(&conn).unwrap().expect("phải ghi equity tổng cuối tick legacy");
+        assert!(recorded_at > 0);
+        let summary = compute_live_portfolio_summary(
+            &state,
+            Some(&conn),
+            "arbitrum",
+            &rt.trading_pair,
+            None,
+        )
+        .unwrap();
+        assert!(
+            (recorded_equity - summary.portfolio_equity_usd).abs() < 1e-6,
+            "equity ghi phải là equity TỔNG danh mục ({}) không phải equity từng cặp ({})",
+            summary.portfolio_equity_usd,
+            ps.equity_usd
+        );
+        if let Ok(mut s) = std::net::TcpStream::connect(mock_url.trim_start_matches("http://")) {
+            let _ = s.write_all(
+                b"GET /__stop HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            );
+        }
+        let _ = handle.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn rotation_cash_shield_exit_escalates_slippage_50_100_200_on_solana() {
         struct RunOut {
             filled: bool,
@@ -8271,7 +9055,16 @@ mod tests {
                     })
                     .to_string()
                 } else if target.starts_with("/0/public/Ticker") {
-                    json!({"error": ["EQuery:Unknown asset pair"], "result": {}}).to_string()
+                    json!({
+                        "error": [],
+                        "result": {
+                            "X": {
+                                "b": [format!("{price:.4}"), "1", "0"],
+                                "a": [format!("{price:.4}"), "1", "0"]
+                            }
+                        }
+                    })
+                    .to_string()
                 } else {
                     json!({"code": "1", "msg": "unknown", "data": []}).to_string()
                 };
@@ -8387,6 +9180,1224 @@ mod tests {
         assert_eq!(count_orders(&conn), 1);
 
         stop_mock(&mock_url, handle);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotation_rebalance_sells_before_buys_and_appends_attempt_suffix_to_client_order_id() {
+        let dir = std::env::temp_dir().join(format!(
+            "ath-v4-rot-sell-first-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        let state = build_v4_test_state(
+            &dir,
+            v4_agreed_ticker_base_url(),
+            &[
+                ("NETWORK", "solana"),
+                ("V4_ROTATION_SYMBOLS", "BTC-USDT,SOL-USDT,NVDA"),
+            ],
+        );
+        let conn = db::open_file(&state.db_path()).unwrap();
+        db::migrate(&conn).unwrap();
+        seed_daily_series(&conn, "BTC-USDT", TEST_REBALANCE_DAY - 1, 200, 100.0, 0.012, 0.010);
+        seed_daily_series(&conn, "SOL-USDT", TEST_REBALANCE_DAY - 1, 200, 50.0, -0.005, 0.010);
+        seed_daily_series(&conn, "NVDA", TEST_REBALANCE_DAY - 1, 200, 80.0, 0.010, 0.015);
+        let sol_last = db::load_daily_candles_cache(&conn, "SOL-USDT", 1)
+            .unwrap()
+            .last()
+            .unwrap()
+            .close;
+        db::save_pair_state(
+            &conn,
+            "solana",
+            "SOL-USDT",
+            &open_position_state(2.0, sol_last),
+            1_000,
+        )
+        .unwrap();
+        let now1 = test_day_noon_ms(TEST_REBALANCE_DAY);
+        let mut ctx = ExecutionContext::<HttpSolanaTransport>::default();
+        let (outcome, _) =
+            run_v4_rotation_tick_at::<HttpSolanaTransport>(&state, None, &mut ctx, now1).unwrap();
+        assert!(
+            matches!(outcome, V4TickOutcome::Evaluated { filled: true, .. }),
+            "rebalance phải bán SOL yếu rồi mua BTC/NVDA: {outcome:?}"
+        );
+
+        let mut stmt = conn
+            .prepare("SELECT pair, side, client_order_id FROM orders ORDER BY rowid")
+            .unwrap();
+        let seq: Vec<(String, String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(seq.len(), 3, "1 SELL + 2 BUY: {seq:?}");
+        assert_eq!(seq[0].0, "SOL-USDT", "SELL/EXIT phải chạy trước mọi BUY");
+        assert_eq!(seq[0].1, "SELL");
+        assert!(
+            seq[0].2.ends_with(&format!("-SELL-{now1}")),
+            "client_order_id rebalance SELL phải có suffix attempt: {}",
+            seq[0].2
+        );
+        assert!(
+            seq[1..].iter().all(|(_, side, _)| side == "BUY"),
+            "sau SELL mới đến lượt BUY: {seq:?}"
+        );
+        for (_, _, cid) in &seq[1..] {
+            assert!(
+                cid.ends_with(&format!("-BUY-{now1}")),
+                "client_order_id rebalance BUY phải có suffix attempt: {cid}"
+            );
+        }
+        let sol_ps: V4PairWorkerState = db::load_pair_state(&conn, "solana", "SOL-USDT").unwrap();
+        assert!(sol_ps.position.is_none(), "SOL không được chọn ⇒ phải thoát về USDT");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotation_failed_rebalance_persists_pending_and_retries_next_utc_day_without_duplicate_cid() {
+        let dir = std::env::temp_dir().join(format!(
+            "ath-v4-rot-pending-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        let state = build_v4_test_state(
+            &dir,
+            v4_agreed_ticker_base_url(),
+            &[
+                ("NETWORK", "solana"),
+                ("V4_ROTATION_SYMBOLS", "BTC-USDT,NVDA"),
+            ],
+        );
+        let conn = db::open_file(&state.db_path()).unwrap();
+        db::migrate(&conn).unwrap();
+        seed_daily_series(&conn, "BTC-USDT", TEST_REBALANCE_DAY - 1, 200, 100.0, 0.012, 0.010);
+        seed_daily_series(&conn, "NVDA", TEST_REBALANCE_DAY - 1, 200, 80.0, 0.010, 0.015);
+        let now1 = test_day_noon_ms(TEST_REBALANCE_DAY);
+        let mut ctx = ExecutionContext::<HttpSolanaTransport>::default();
+
+        // Cổng Recovery chặn BUY ⇒ chân lệnh lỗi ⇒ phải ghi pending=today để retry cả khi qua 00:00 UTC.
+        db::insert_order(
+            &conn,
+            &db::OrderRow {
+                id: "rot-unknown-pending".to_string(),
+                client_order_id: "rot-cid-unknown-pending".to_string(),
+                network: "solana".to_string(),
+                pair: "SOL-USDT".to_string(),
+                side: "BUY".to_string(),
+                status: "UNKNOWN".to_string(),
+                amount_in: "100".to_string(),
+                min_amount_out: "1".to_string(),
+                amount_out: None,
+                tx_hash: Some("sig-unknown-pending".to_string()),
+                fee_tier: None,
+                nonce: None,
+                last_valid_block_height: None,
+                error_code: None,
+                error_message: None,
+                created_ms: 1_000,
+                updated_ms: 1_000,
+            },
+        )
+        .unwrap();
+        let (out1, _) =
+            run_v4_rotation_tick_at::<HttpSolanaTransport>(&state, None, &mut ctx, now1).unwrap();
+        assert!(matches!(out1, V4TickOutcome::Evaluated { filled: false, .. }));
+        assert_eq!(
+            read_runtime_json::<i64>(&conn, LAST_REBALANCE_DAY_INDEX_KEY),
+            None
+        );
+        assert_eq!(
+            read_runtime_json::<i64>(&conn, PENDING_REBALANCE_DAY_INDEX_KEY),
+            Some(TEST_REBALANCE_DAY),
+            "rebalance lỗi phải ghi pending=today"
+        );
+
+        // Gỡ order UNKNOWN + giả lập một order terminal cũ theo format cũ (không suffix) cho ngày kế tiếp.
+        conn.execute("DELETE FROM orders WHERE id = 'rot-unknown-pending'", [])
+            .unwrap();
+        let next_day = TEST_REBALANCE_DAY + 1;
+        db::insert_order(
+            &conn,
+            &db::OrderRow {
+                id: "ord-v4-rot-solana-CBBTC-USDT-next-BUY".to_string(),
+                client_order_id: format!("v4-rot-solana-CBBTC-USDT-{next_day}-BUY"),
+                network: "solana".to_string(),
+                pair: "CBBTC-USDT".to_string(),
+                side: "BUY".to_string(),
+                status: "FAILED".to_string(),
+                amount_in: "100".to_string(),
+                min_amount_out: "1".to_string(),
+                amount_out: None,
+                tx_hash: None,
+                fee_tier: None,
+                nonce: None,
+                last_valid_block_height: None,
+                error_code: Some("SOLANA_TX_FAILED".to_string()),
+                error_message: Some("old terminal attempt".to_string()),
+                created_ms: now1,
+                updated_ms: now1,
+            },
+        )
+        .unwrap();
+
+        let btc_last = db::load_daily_candles_cache(&conn, "BTC-USDT", 1)
+            .unwrap()
+            .last()
+            .unwrap()
+            .close;
+        append_daily_bar(&conn, "BTC-USDT", TEST_REBALANCE_DAY, btc_last * 1.01);
+        let nvda_last = db::load_daily_candles_cache(&conn, "NVDA", 1)
+            .unwrap()
+            .last()
+            .unwrap()
+            .close;
+        append_daily_bar(&conn, "NVDA", TEST_REBALANCE_DAY, nvda_last * 1.01);
+
+        let now2 = test_day_noon_ms(next_day);
+        let (out2, _) =
+            run_v4_rotation_tick_at::<HttpSolanaTransport>(&state, None, &mut ctx, now2).unwrap();
+        assert!(
+            matches!(out2, V4TickOutcome::Evaluated { filled: true, .. }),
+            "ngày UTC kế tiếp phải retry nhờ pending: {out2:?}"
+        );
+        assert_eq!(
+            read_runtime_json::<i64>(&conn, LAST_REBALANCE_DAY_INDEX_KEY),
+            Some(next_day)
+        );
+        assert_eq!(
+            read_runtime_json::<i64>(&conn, PENDING_REBALANCE_DAY_INDEX_KEY),
+            None
+        );
+        let mut stmt = conn
+            .prepare("SELECT pair, client_order_id FROM orders WHERE status != 'FAILED' ORDER BY rowid")
+            .unwrap();
+        let fresh: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(fresh.len(), 2, "phải mua BTC + NVDA: {fresh:?}");
+        for (_, cid) in &fresh {
+            assert!(
+                cid.ends_with(&format!("-BUY-{now2}")),
+                "attempt mới phải có suffix now_ms khác order terminal cũ: {cid}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotation_buy_uses_exact_deployable_equity_and_deducts_gas_from_equity() {
+        let dir = std::env::temp_dir().join(format!(
+            "ath-v4-rot-cap-gas-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        let state = build_v4_test_state(
+            &dir,
+            v4_agreed_ticker_base_url(),
+            &[("NETWORK", "arbitrum")],
+        );
+        let conn = db::open_file(&state.db_path()).unwrap();
+        db::migrate(&conn).unwrap();
+        let mut ctx = ExecutionContext::<HttpSolanaTransport>::default();
+        let network = Network::Arbitrum;
+        let now_ms = test_day_noon_ms(TEST_REBALANCE_DAY);
+
+        // Không còn sàn deployable_usd $1,000 / .max(notional): equity 5 < min_viable 10 ⇒ CAPITAL_TOO_LOW.
+        let mut poor = V4PairWorkerState::default();
+        poor.equity_usd = 5.0;
+        let out_poor = rotation_execute_buy(
+            &state,
+            &conn,
+            None,
+            network,
+            "arbitrum",
+            Mode::Paper,
+            &mut ctx,
+            0.05,
+            100.0,
+            now_ms,
+            TEST_REBALANCE_DAY,
+            "BTC-USDT",
+            AssetSector::Crypto,
+            "BTC-USDT",
+            &mut poor,
+            100.0,
+            100.0,
+            false,
+            true,
+            true,
+        );
+        assert!(!out_poor.filled, "phải bị cổng vốn chặn");
+        assert_eq!(out_poor.action, "CAPITAL_TOO_LOW", "{:?}", out_poor);
+        assert_eq!(count_orders(&conn), 0);
+
+        // Đủ vốn: BUY trừ gas vào equity_usd (PAPER Arbitrum gas = $0.05).
+        let mut ok = V4PairWorkerState::default();
+        let out_ok = rotation_execute_buy(
+            &state,
+            &conn,
+            None,
+            network,
+            "arbitrum",
+            Mode::Paper,
+            &mut ctx,
+            0.05,
+            100.0,
+            now_ms + 1_000,
+            TEST_REBALANCE_DAY,
+            "BTC-USDT",
+            AssetSector::Crypto,
+            "BTC-USDT",
+            &mut ok,
+            100.0,
+            100.0,
+            false,
+            true,
+            true,
+        );
+        assert!(out_ok.filled, "PAPER BUY phải khớp: {:?}", out_ok);
+        assert!(
+            (ok.equity_usd - (DEFAULT_INITIAL_EQUITY_USD - 0.05)).abs() < 1e-9,
+            "BUY phải trừ gas vào equity_usd, got {}",
+            ok.equity_usd
+        );
+        assert!((ok.total_gas_usd - 0.05).abs() < 1e-9);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotation_feed_consensus_deviation_is_real_and_blocks_buy_and_sell() {
+        let dir = std::env::temp_dir().join(format!(
+            "ath-v4-rot-feed-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        let (mock_url, ctrl, handle) = spawn_v4_mock_feeds();
+        {
+            let mut g = ctrl.lock().unwrap();
+            g.okx_ticker = 100.0;
+            g.kraken_ticker = 105.0; // lệch 500 bps > trần 100 bps
+        }
+        let state = build_v4_test_state(&dir, &mock_url, &[("NETWORK", "solana")]);
+        let conn = db::open_file(&state.db_path()).unwrap();
+        db::migrate(&conn).unwrap();
+        let mut ctx = ExecutionContext::<HttpSolanaTransport>::default();
+        let now_ms = test_day_noon_ms(TEST_REBALANCE_DAY);
+
+        let mut ps_buy = V4PairWorkerState::default();
+        let out_buy = rotation_execute_buy(
+            &state,
+            &conn,
+            None,
+            Network::Solana,
+            "solana",
+            Mode::Paper,
+            &mut ctx,
+            0.05,
+            100.0,
+            now_ms,
+            TEST_REBALANCE_DAY,
+            "SOL-USDT",
+            AssetSector::Crypto,
+            "SOL-USDT",
+            &mut ps_buy,
+            100.0,
+            100.0,
+            false,
+            true,
+            true,
+        );
+        assert!(!out_buy.filled);
+        assert_eq!(out_buy.action, "FEED_QUOTE_DEVIATION", "{:?}", out_buy);
+
+        let mut ps_sell = open_position_state(1.0, 100.0);
+        let out_sell = rotation_execute_sell(
+            &state,
+            &conn,
+            None,
+            Network::Solana,
+            "solana",
+            Mode::Paper,
+            &mut ctx,
+            0.05,
+            100.0,
+            now_ms,
+            "SOL-USDT",
+            "SOL-USDT",
+            &mut ps_sell,
+            1.0,
+            100.0,
+            "ROTATION_REBALANCE_EXIT",
+            "rot-feed-sell-cid".to_string(),
+        );
+        assert!(!out_sell.filled);
+        assert_eq!(out_sell.action, "FEED_QUOTE_DEVIATION", "{:?}", out_sell);
+
+        // Hai nguồn đồng thuận ⇒ BUY đi qua cổng feed thật.
+        {
+            let mut g = ctrl.lock().unwrap();
+            g.okx_ticker = 100.0;
+            g.kraken_ticker = 100.0;
+        }
+        let mut ps_ok = V4PairWorkerState::default();
+        let out_ok = rotation_execute_buy(
+            &state,
+            &conn,
+            None,
+            Network::Solana,
+            "solana",
+            Mode::Paper,
+            &mut ctx,
+            0.05,
+            100.0,
+            now_ms + 1_000,
+            TEST_REBALANCE_DAY,
+            "SOL-USDT",
+            AssetSector::Crypto,
+            "SOL-USDT",
+            &mut ps_ok,
+            100.0,
+            100.0,
+            false,
+            true,
+            true,
+        );
+        assert!(out_ok.filled, "feed đồng thuận phải cho mua: {:?}", out_ok);
+        stop_mock(&mock_url, handle, &dir);
+    }
+
+    #[test]
+    fn rotation_dex_only_tech_uses_real_dex_price_deviation_vs_reference() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || loop {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                continue;
+            }
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let target = req
+                .lines()
+                .next()
+                .unwrap_or("")
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("/");
+            if target == "/__stop" {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+                break;
+            }
+            let (status, body) = if target.starts_with("/latest/dex/tokens/") {
+                (
+                    "200 OK",
+                    json!({
+                        "pairs": [{
+                            "chainId": "solana",
+                            "priceUsd": "100.4000",
+                            "liquidity": { "usd": 500_000.0 },
+                            "priceChange": { "h24": 0.4 }
+                        }]
+                    })
+                    .to_string(),
+                )
+            } else {
+                // OKX/Kraken không niêm yết xStock (DEX-only) ⇒ 404.
+                ("404 Not Found", "{}".to_string())
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+        let mock_url = format!("http://{addr}");
+        let dir = std::env::temp_dir().join(format!(
+            "ath-v4-rot-dex-only-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        let state = build_v4_test_state(
+            &dir,
+            &mock_url,
+            &[("NETWORK", "solana"), ("DEXSCREENER_API_BASE", &mock_url)],
+        );
+        let conn = db::open_file(&state.db_path()).unwrap();
+        db::migrate(&conn).unwrap();
+        let mut ctx = ExecutionContext::<HttpSolanaTransport>::default();
+        let now_ms = test_day_noon_ms(TEST_REBALANCE_DAY);
+
+        let mut ps_in_range = V4PairWorkerState::default();
+        let out_ok = rotation_execute_buy(
+            &state,
+            &conn,
+            None,
+            Network::Solana,
+            "solana",
+            Mode::Paper,
+            &mut ctx,
+            0.05,
+            100.0,
+            now_ms,
+            TEST_REBALANCE_DAY,
+            "NVDA",
+            AssetSector::Tech,
+            "NVDAX-USDT",
+            &mut ps_in_range,
+            100.0,
+            100.0,
+            false,
+            true,
+            true,
+        );
+        assert!(
+            out_ok.filled,
+            "DEX-only Tech có giá DexScreener thật trong ngưỡng phải mua được: {:?}",
+            out_ok
+        );
+        assert!(ps_in_range.position.is_some());
+        assert_eq!(count_orders(&conn), 1);
+
+        // Giá DEX lệch thật > trần 100 bps (100.4 vs 120) ⇒ chặn FEED_QUOTE_DEVIATION, không bịa số.
+        let mut ps_far = V4PairWorkerState::default();
+        let out_far = rotation_execute_buy(
+            &state,
+            &conn,
+            None,
+            Network::Solana,
+            "solana",
+            Mode::Paper,
+            &mut ctx,
+            0.05,
+            100.0,
+            now_ms + 1_000,
+            TEST_REBALANCE_DAY,
+            "NVDA",
+            AssetSector::Tech,
+            "NVDAX-USDT",
+            &mut ps_far,
+            100.0,
+            120.0,
+            false,
+            true,
+            true,
+        );
+        assert!(!out_far.filled);
+        assert_eq!(out_far.action, "FEED_QUOTE_DEVIATION", "{:?}", out_far);
+
+        if let Ok(mut s) = std::net::TcpStream::connect(addr) {
+            let _ = s.write_all(
+                b"GET /__stop HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            );
+        }
+        let _ = handle.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotation_target_vol_pct_wires_into_portfolio_config_with_default_28_and_clamp() {
+        let dir = std::env::temp_dir().join(format!(
+            "ath-v4-rot-tvol-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        for (raw, expected) in [
+            (None, 0.28),
+            (Some("35"), 0.35),
+            (Some("1"), 0.05),
+            (Some("100"), 0.60),
+            (Some("abc"), 0.28),
+            (Some("-5"), 0.28),
+        ] {
+            let mut extra: Vec<(&str, &str)> = vec![("NETWORK", "solana")];
+            if let Some(v) = raw {
+                extra.push(("V4_TARGET_VOL_PCT", v));
+            }
+            let state = build_v4_test_state(&dir, v4_agreed_ticker_base_url(), &extra);
+            let mut cfg = PortfolioConfig::default();
+            apply_target_vol_pct_to_portfolio_config(&state, &mut cfg);
+            assert!(
+                (cfg.portfolio_target_vol - expected).abs() < 1e-12,
+                "V4_TARGET_VOL_PCT={raw:?} => {}, expected {expected}",
+                cfg.portfolio_target_vol
+            );
+        }
+        // Hot-update runtime (POST /api/config/runtime cập nhật runtime_v3) phải thắng env cũ.
+        let hot_state = build_v4_test_state(
+            &dir,
+            v4_agreed_ticker_base_url(),
+            &[("NETWORK", "solana")],
+        );
+        let mut rt = hot_state.runtime_v3.blocking_write();
+        rt.target_vol_pct = 42.0;
+        drop(rt);
+        let mut cfg_hot = PortfolioConfig::default();
+        apply_target_vol_pct_to_portfolio_config(&hot_state, &mut cfg_hot);
+        assert!(
+            (cfg_hot.portfolio_target_vol - 0.42).abs() < 1e-12,
+            "hot targetVolPct=42 phải áp vào port_cfg, got {}",
+            cfg_hot.portfolio_target_vol
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconciliation_expected_cash_and_equity_sync_are_consistent_without_double_count() {
+        let dir = std::env::temp_dir().join(format!(
+            "ath-v4-reconcile-eq-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        let state = build_v4_test_state(&dir, "http://127.0.0.1:9", &[("NETWORK", "solana")]);
+        let conn = db::open_file(&state.db_path()).unwrap();
+        db::migrate(&conn).unwrap();
+
+        db::save_pair_state(
+            &conn,
+            "solana",
+            "SOL-USDT",
+            &open_position_state(1.0, 100.0),
+            1_000,
+        )
+        .unwrap();
+        let mut prices = BTreeMap::new();
+        prices.insert("SOL-USDT".to_string(), 150.0);
+        // base 1000 + unrealized (1×150 - 100 = 50) = 1050; open value 150 ⇒ cash kỳ vọng 900.
+        let expected_before =
+            expected_cash_usd_for_network(Some(&state), &conn, Network::Solana, &prices);
+        assert!(
+            (expected_before - 900.0).abs() < 1e-9,
+            "expected_cash phải = portfolio equity - giá trị vị thế mở: {expected_before}"
+        );
+
+        let reader = TestBalanceReader::new(&[
+            ("WSOL", 2.0),
+            ("USDT", 100.0),
+            ("USDC", 0.0),
+        ]);
+        let report = run_startup_reconciliation_with_reader(
+            &conn,
+            Network::Solana,
+            &[String::from("SOL-USDT")],
+            &reader,
+            &prices,
+            Some(expected_before),
+            5_000,
+        )
+        .unwrap();
+        assert_eq!(report.synced_pairs, 1);
+        assert!(report.stable_drift_recorded, "stablecoin 100 != expected cash 900");
+
+        let ps: V4PairWorkerState = db::load_pair_state(&conn, "solana", "SOL-USDT").unwrap();
+        assert_eq!(ps.base_qty, 2.0);
+        let pos = ps.position.expect("vẫn giữ vị thế");
+        assert_eq!(pos.entry_price, 100.0, "giữ entry_price gốc");
+        assert!(
+            (pos.notional_usd - 300.0).abs() < 1e-9,
+            "notional = onchain × mark price = 2×150"
+        );
+        assert!(
+            (ps.equity_usd - 1_050.0).abs() < 1e-9,
+            "unrealized cũ (50) chuyển vào equity đúng một lần, không double count: {}",
+            ps.equity_usd
+        );
+        // Tổng vốn danh mục sau sync = 1000 + (1050-1000) + (giá trị 300 - notional 300) = 1050.
+        let expected_after =
+            expected_cash_usd_for_network(Some(&state), &conn, Network::Solana, &prices);
+        assert!(
+            (expected_after - 750.0).abs() < 1e-9,
+            "cash sau sync = 1050 - 300 = 750, got {expected_after}"
+        );
+        // Summary phải dùng base_qty × mark - notional (không dùng notional × mark/entry cũ ⇒ 1200).
+        db::upsert_candles_cache(
+            &conn,
+            "solana:SOL-USDT",
+            "1H",
+            &[db::CachedCandle {
+                ts: 4_000,
+                open: 150.0,
+                high: 150.0,
+                low: 150.0,
+                close: 150.0,
+                volume: 1.0,
+            }],
+        )
+        .unwrap();
+        let summary = compute_live_portfolio_summary(
+            &state,
+            Some(&conn),
+            "solana",
+            "SOL-USDT",
+            None,
+        )
+        .unwrap();
+        assert!(
+            (summary.portfolio_equity_usd - 1_050.0).abs() < 1e-6,
+            "summary equity phải = 1050, got {}",
+            summary.portfolio_equity_usd
+        );
+        assert!(
+            (summary.deployed_usd - 300.0).abs() < 1e-6,
+            "summary deployed phải = 300, got {}",
+            summary.deployed_usd
+        );
+        assert!(
+            (summary.portfolio_equity_usd - (expected_after + summary.deployed_usd)).abs() < 1e-6,
+            "equity summary phải = expected_cash + giá trị vị thế mở"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn solana_wsol_reader_and_reconcile_preserve_sol_position() {
+        let allowlist = engine::chain::allowlist::parse_solana_allowlist_json(include_str!(
+            "../../../config/allowlist.solana.json"
+        ))
+        .unwrap();
+        let wsol = allowlist.find_token_by_key("WSOL").unwrap().mint.clone();
+        let usdt = allowlist.find_token_by_key("USDT").unwrap().mint.clone();
+        let mock = WorkerSolMock::new(&wsol, &usdt);
+        *mock.0.wsol.lock().unwrap() = 3_000_000_000;
+        // Native SOL chỉ còn đúng rent/fee reserve ⇒ vị thế 3.0 SOL nằm hoàn toàn trong WSOL ATA.
+        *mock.0.lamports.lock().unwrap() = Some(10_000_000);
+        *mock.0.usdt.lock().unwrap() = 550_000_000;
+        let client = SolanaChainClient::new(
+            vec![engine::chain::solana::SolanaRpcEndpoint {
+                label: "mock".to_string(),
+                url: "https://mock-solana-rpc.local".to_string(),
+            }],
+            mock.clone(),
+        )
+        .unwrap();
+        let reader = SolanaSplBalanceReader {
+            client: &client,
+            owner: test_worker_keypair().pubkey_base58(),
+            allowlist: &allowlist,
+        };
+        assert!(
+            (reader.token_balance_units("WSOL").unwrap() - 3.0).abs() < 1e-9,
+            "reader phải đọc WSOL từ SPL ATA"
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "ath-v4-reconcile-sol-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        let state = build_v4_test_state(&dir, "http://127.0.0.1:9", &[("NETWORK", "solana")]);
+        let conn = db::open_file(&state.db_path()).unwrap();
+        db::migrate(&conn).unwrap();
+        db::save_pair_state(
+            &conn,
+            "solana",
+            "SOL-USDT",
+            &open_position_state(3.0, 150.0),
+            1_000,
+        )
+        .unwrap();
+        let mut prices = BTreeMap::new();
+        prices.insert("SOL-USDT".to_string(), 150.0);
+        // equity 1000, open value 450 ⇒ expected cash 550 = đúng USDT on-chain.
+        let report = run_startup_reconciliation_with_reader(
+            &conn,
+            Network::Solana,
+            &[String::from("SOL-USDT")],
+            &reader,
+            &prices,
+            Some(550.0),
+            5_000,
+        )
+        .unwrap();
+        assert_eq!(report.synced_pairs, 0, "WSOL khớp ⇒ không sync/không xóa vị thế");
+        assert!(!report.stable_drift_recorded);
+        let ps: V4PairWorkerState = db::load_pair_state(&conn, "solana", "SOL-USDT").unwrap();
+        assert_eq!(ps.base_qty, 3.0);
+        assert!(ps.position.is_some(), "vị thế SOL thật phải được giữ nguyên");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn solana_wsol_reader_includes_native_sol_and_preserves_legacy_position() {
+        let allowlist = engine::chain::allowlist::parse_solana_allowlist_json(include_str!(
+            "../../../config/allowlist.solana.json"
+        ))
+        .unwrap();
+        let wsol = allowlist.find_token_by_key("WSOL").unwrap().mint.clone();
+        let usdt = allowlist.find_token_by_key("USDT").unwrap().mint.clone();
+        let mock = WorkerSolMock::new(&wsol, &usdt);
+        // Legacy: WSOL ATA = 0, native SOL = 3.0 SOL + 0.01 SOL reserve (minSolBalanceLamports=10M).
+        *mock.0.wsol.lock().unwrap() = 0;
+        *mock.0.lamports.lock().unwrap() = Some(3_010_000_000);
+        *mock.0.usdt.lock().unwrap() = 550_000_000;
+        let client = SolanaChainClient::new(
+            vec![engine::chain::solana::SolanaRpcEndpoint {
+                label: "mock".to_string(),
+                url: "https://mock-solana-rpc.local".to_string(),
+            }],
+            mock.clone(),
+        )
+        .unwrap();
+        let reader = SolanaSplBalanceReader {
+            client: &client,
+            owner: test_worker_keypair().pubkey_base58(),
+            allowlist: &allowlist,
+        };
+        assert!(
+            (reader.token_balance_units("WSOL").unwrap()).abs() < 1e-9,
+            "reader WSOL chỉ đọc SPL ATA (không tự cộng native SOL gas)"
+        );
+        assert!(
+            (reader.legacy_native_sol_units().unwrap() - 3.0).abs() < 1e-9,
+            "legacy fallback đọc native SOL trừ reserve"
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "ath-v4-reconcile-native-sol-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        let state = build_v4_test_state(&dir, "http://127.0.0.1:9", &[("NETWORK", "solana")]);
+        let conn = db::open_file(&state.db_path()).unwrap();
+        db::migrate(&conn).unwrap();
+        db::save_pair_state(
+            &conn,
+            "solana",
+            "SOL-USDT",
+            &open_position_state(3.0, 150.0),
+            1_000,
+        )
+        .unwrap();
+        let mut prices = BTreeMap::new();
+        prices.insert("SOL-USDT".to_string(), 150.0);
+        let report = run_startup_reconciliation_with_reader(
+            &conn,
+            Network::Solana,
+            &[String::from("SOL-USDT")],
+            &reader,
+            &prices,
+            Some(550.0),
+            5_000,
+        )
+        .unwrap();
+        assert_eq!(
+            report.synced_pairs, 0,
+            "native SOL đủ qty ⇒ không xóa vị thế legacy"
+        );
+        let ps: V4PairWorkerState = db::load_pair_state(&conn, "solana", "SOL-USDT").unwrap();
+        assert_eq!(ps.base_qty, 3.0);
+        assert!(ps.position.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn solana_wsol_reader_does_not_turn_gas_native_sol_into_phantom_position() {
+        let allowlist = engine::chain::allowlist::parse_solana_allowlist_json(include_str!(
+            "../../../config/allowlist.solana.json"
+        ))
+        .unwrap();
+        let wsol = allowlist.find_token_by_key("WSOL").unwrap().mint.clone();
+        let usdt = allowlist.find_token_by_key("USDT").unwrap().mint.clone();
+        let mock = WorkerSolMock::new(&wsol, &usdt);
+        // Không có vị thế SOL-USDT; ví chỉ có 1.0 SOL native (trong đó > reserve) để trả phí gas.
+        *mock.0.wsol.lock().unwrap() = 0;
+        *mock.0.lamports.lock().unwrap() = Some(1_010_000_000);
+        *mock.0.usdt.lock().unwrap() = 1_000_000_000;
+        let client = SolanaChainClient::new(
+            vec![engine::chain::solana::SolanaRpcEndpoint {
+                label: "mock".to_string(),
+                url: "https://mock-solana-rpc.local".to_string(),
+            }],
+            mock.clone(),
+        )
+        .unwrap();
+        let reader = SolanaSplBalanceReader {
+            client: &client,
+            owner: test_worker_keypair().pubkey_base58(),
+            allowlist: &allowlist,
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "ath-v4-reconcile-gas-phantom-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        let state = build_v4_test_state(&dir, "http://127.0.0.1:9", &[("NETWORK", "solana")]);
+        let conn = db::open_file(&state.db_path()).unwrap();
+        db::migrate(&conn).unwrap();
+        let mut prices = BTreeMap::new();
+        prices.insert("SOL-USDT".to_string(), 150.0);
+        let report = run_startup_reconciliation_with_reader(
+            &conn,
+            Network::Solana,
+            &[String::from("SOL-USDT")],
+            &reader,
+            &prices,
+            Some(1_000.0),
+            5_000,
+        )
+        .unwrap();
+        assert_eq!(
+            report.synced_pairs, 0,
+            "native SOL phí gas không được tạo vị thế SOL-USDT ảo"
+        );
+        assert!(!report.stable_drift_recorded);
+        let ps = load_v4_pair_state_compat(&conn, "solana", "SOL-USDT").unwrap();
+        assert_eq!(rotation_position_qty(&ps), 0.0);
+        assert!(ps.position.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn solana_keypair_falls_back_to_legacy_private_key_on_runtime_switch() {
+        let dir = std::env::temp_dir().join(format!(
+            "ath-v4-sol-key-fallback-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        let state = build_v4_test_state(
+            &dir,
+            "http://127.0.0.1:9",
+            &[
+                ("NETWORK", "Arbitrum One"),
+                (
+                    "PRIVATE_KEY",
+                    "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+                ),
+            ],
+        );
+        let kp = solana_keypair_from_state(&state).expect("fallback PRIVATE_KEY phải parse được");
+        assert_eq!(kp.pubkey_base58(), test_worker_keypair().pubkey_base58());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotation_sell_legacy_native_sol_position_enables_wrap_and_unwrap() {
+        let dir = std::env::temp_dir().join(format!(
+            "ath-v4-sell-native-sol-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        let state = build_v4_test_state(
+            &dir,
+            v4_agreed_ticker_base_url(),
+            &[
+                ("NETWORK", "solana"),
+                ("MODE", "LIVE"),
+                ("LIVE_CONFIRM", "CONFIRM_LIVE"),
+            ],
+        );
+        let conn = db::open_file(&state.db_path()).unwrap();
+        db::migrate(&conn).unwrap();
+        let live = worker_sol_live_ctx(150.0);
+        *live.mock.0.wsol.lock().unwrap() = 0;
+        *live.mock.0.lamports.lock().unwrap() = Some(3_010_000_000);
+        *live.mock.0.usdt.lock().unwrap() = 550_000_000;
+        let mut ctx = worker_sol_live_context(&live, 150.0);
+        let mut ps = open_position_state(3.0, 150.0);
+        let out = rotation_execute_sell(
+            &state,
+            &conn,
+            None,
+            Network::Solana,
+            "solana",
+            Mode::Live,
+            &mut ctx,
+            0.025,
+            100.0,
+            6_000,
+            "SOL-USDT",
+            "SOL-USDT",
+            &mut ps,
+            3.0,
+            150.0,
+            "ROTATION_REBALANCE_EXIT",
+            "rot-sell-legacy-native-sol".to_string(),
+        );
+        assert!(out.filled, "SELL vị thế legacy native SOL phải khớp: {:?}", out);
+        assert!(ps.position.is_none(), "full exit phải đóng vị thế");
+        assert_eq!(
+            *live.mock.0.swap_wrap_flags.lock().unwrap(),
+            vec![true],
+            "SELL native SOL (WSOL ATA=0) phải bật wrapAndUnwrapSol=true"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovery_blocks_entry_until_confirmed_order_pair_state_is_synced_from_onchain() {
+        let dir = std::env::temp_dir().join(format!(
+            "ath-v4-recovery-sync-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        let live = worker_sol_live_ctx(150.0);
+        let owner = live.keypair.pubkey_base58();
+        *live.mock.0.wsol.lock().unwrap() = 3_000_000_000;
+        *live.mock.0.lamports.lock().unwrap() = Some(10_000_000);
+        *live.mock.0.usdt.lock().unwrap() = 550_000_000;
+        let mut state = build_v4_test_state(
+            &dir,
+            v4_agreed_ticker_base_url(),
+            &[("NETWORK", "solana"), ("WALLET_ADDRESS", owner.as_str())],
+        );
+        let conn = db::open_file(&state.db_path()).unwrap();
+        db::migrate(&conn).unwrap();
+        db::insert_order(
+            &conn,
+            &db::OrderRow {
+                id: "ord-recovery-confirmed-1".to_string(),
+                client_order_id: "cid-recovery-confirmed-1".to_string(),
+                network: "solana".to_string(),
+                pair: "SOL-USDT".to_string(),
+                side: "BUY".to_string(),
+                status: "BROADCAST".to_string(),
+                amount_in: "150000000".to_string(),
+                min_amount_out: "1000000000".to_string(),
+                amount_out: Some("3000000000".to_string()),
+                tx_hash: Some("sig-recovery-confirmed-1".to_string()),
+                fee_tier: None,
+                nonce: None,
+                last_valid_block_height: Some(280_000_100),
+                error_code: None,
+                error_message: None,
+                created_ms: 1_000,
+                updated_ms: 1_000,
+            },
+        )
+        .unwrap();
+
+        // Allowlist chưa nạp ⇒ không sync được pair_states ⇒ order giữ CONFIRMED, entry_allowed=false.
+        state.solana_allowlist = None;
+        let chain_reader = V4OrderChainReader::new(None, Some(&live.client));
+        let reader = V4RecoveryChainReader {
+            inner: &chain_reader,
+            state: &state,
+            sol_client: Some(&live.client),
+            wallet: Some(owner.clone()),
+        };
+        let blocked = run_v4_recovery_gate(&conn, &reader, 2_000).unwrap();
+        assert!(!blocked.entry_allowed, "chưa sync xong ⇒ phải chặn entry");
+        assert_eq!(
+            db::get_order(&conn, "ord-recovery-confirmed-1")
+                .unwrap()
+                .unwrap()
+                .status,
+            "CONFIRMED"
+        );
+        let ps_before: V4PairWorkerState =
+            db::load_pair_state(&conn, "solana", "SOL-USDT").unwrap_or_default();
+        assert!(ps_before.position.is_none());
+
+        // Nạp allowlist ⇒ tick startup kế tiếp retry order CONFIRMED, sync WSOL 3.0 vào pair_states,
+        // chuyển Confirmed -> Reconciled và mở entry_allowed.
+        state.solana_allowlist = Some(Arc::new(live.allowlist.clone()));
+        let reader = V4RecoveryChainReader {
+            inner: &chain_reader,
+            state: &state,
+            sol_client: Some(&live.client),
+            wallet: Some(owner),
+        };
+        let ok = run_v4_recovery_gate(&conn, &reader, 3_000).unwrap();
+        assert!(ok.entry_allowed, "đã sync xong mới được mở entry");
+        assert_eq!(
+            db::get_order(&conn, "ord-recovery-confirmed-1")
+                .unwrap()
+                .unwrap()
+                .status,
+            "RECONCILED"
+        );
+        let ps_after: V4PairWorkerState =
+            db::load_pair_state(&conn, "solana", "SOL-USDT").unwrap();
+        assert_eq!(ps_after.base_qty, 3.0);
+        let pos_after = ps_after.position.expect("phải có vị thế sau sync");
+        assert!(
+            pos_after.entry_price > 0.0,
+            "entry_price phải lấy từ giá fill order (150 USDT / 3 SOL = 50), got {}",
+            pos_after.entry_price
+        );
+        assert!(
+            pos_after.notional_usd > 0.0,
+            "notional_usd phải > 0 sau sync, got {}",
+            pos_after.notional_usd
+        );
+        assert_eq!(ps_after.last_action, "RECONCILED_ONCHAIN");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn confirmed_order_without_reference_price_fails_instead_of_writing_zero_entry() {
+        let dir = std::env::temp_dir().join(format!(
+            "ath-v4-recovery-noref-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        let live = worker_sol_live_ctx(150.0);
+        let owner = live.keypair.pubkey_base58();
+        *live.mock.0.wsol.lock().unwrap() = 3_000_000_000;
+        *live.mock.0.lamports.lock().unwrap() = Some(10_000_000);
+        let mut state = build_v4_test_state(
+            &dir,
+            "http://127.0.0.1:9",
+            &[("NETWORK", "solana"), ("WALLET_ADDRESS", owner.as_str())],
+        );
+        state.solana_allowlist = Some(Arc::new(live.allowlist.clone()));
+        let conn = db::open_file(&state.db_path()).unwrap();
+        db::migrate(&conn).unwrap();
+        let order = db::OrderRow {
+            id: "ord-no-ref".to_string(),
+            client_order_id: "cid-no-ref".to_string(),
+            network: "solana".to_string(),
+            pair: "SOL-USDT".to_string(),
+            side: "BUY".to_string(),
+            status: "CONFIRMED".to_string(),
+            amount_in: "bad".to_string(),
+            min_amount_out: "0".to_string(),
+            amount_out: None,
+            tx_hash: Some("sig-no-ref".to_string()),
+            fee_tier: None,
+            nonce: None,
+            last_valid_block_height: None,
+            error_code: None,
+            error_message: None,
+            created_ms: 1_000,
+            updated_ms: 1_000,
+        };
+        db::insert_order(&conn, &order).unwrap();
+        let err = sync_confirmed_order_pair_state(
+            &state,
+            &conn,
+            &order,
+            Some(&live.client),
+            Some(&owner),
+            2_000,
+        )
+        .unwrap_err();
+        assert!(err.contains("NO_REFERENCE_PRICE"), "{err}");
+        let ps: V4PairWorkerState =
+            db::load_pair_state(&conn, "solana", "SOL-USDT").unwrap_or_default();
+        assert!(
+            ps.position.is_none(),
+            "không được ghi pair_state entry/notional = 0 khi thiếu giá tham chiếu"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expected_cash_empty_pair_states_returns_base_capital_no_false_drift() {
+        let dir = std::env::temp_dir().join(format!(
+            "ath-v4-reconcile-empty-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        let state = build_v4_test_state(&dir, "http://127.0.0.1:9", &[("NETWORK", "solana")]);
+        let conn = db::open_file(&state.db_path()).unwrap();
+        db::migrate(&conn).unwrap();
+        let prices = BTreeMap::new();
+        let expected =
+            expected_cash_usd_for_network(Some(&state), &conn, Network::Solana, &prices);
+        assert!(
+            (expected - DEFAULT_INITIAL_EQUITY_USD).abs() < 1e-9,
+            "DB chưa có pair_states ⇒ expected cash = vốn gốc {DEFAULT_INITIAL_EQUITY_USD}, got {expected}"
+        );
+        let reader = TestBalanceReader::new(&[("USDT", 1_000.0), ("USDC", 0.0)]);
+        let report = run_startup_reconciliation_with_reader(
+            &conn,
+            Network::Solana,
+            &[],
+            &reader,
+            &prices,
+            Some(expected),
+            5_000,
+        )
+        .unwrap();
+        assert!(report.stable_checked);
+        assert!(
+            !report.stable_drift_recorded,
+            "ví đúng vốn gốc ⇒ không được ghi RECONCILE_DRIFT_DETECTED giả"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_pre_rebalance_reconciliation_passes_real_expected_cash_usd() {
+        let dir = std::env::temp_dir().join(format!(
+            "ath-v4-reconcile-live-cash-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        let state = build_v4_test_state(
+            &dir,
+            v4_agreed_ticker_base_url(),
+            &[("NETWORK", "solana")],
+        );
+        let conn = db::open_file(&state.db_path()).unwrap();
+        db::migrate(&conn).unwrap();
+        db::save_pair_state(
+            &conn,
+            "solana",
+            "SOL-USDT",
+            &open_position_state(3.0, 150.0),
+            1_000,
+        )
+        .unwrap();
+        let live = worker_sol_live_ctx(150.0);
+        *live.mock.0.wsol.lock().unwrap() = 3_000_000_000;
+        *live.mock.0.lamports.lock().unwrap() = Some(10_000_000);
+        *live.mock.0.usdt.lock().unwrap() = 100_000_000; // 100 USDT, expected cash 550
+        let mut ctx = worker_sol_live_context(&live, 150.0);
+        let report = maybe_reconcile_live_rotation(
+            &state,
+            &conn,
+            Network::Solana,
+            &[String::from("SOL-USDT")],
+            Mode::Live,
+            &mut ctx,
+            5_000,
+        )
+        .expect("reconciliation result");
+        assert_eq!(report.synced_pairs, 0, "WSOL khớp 3.0");
+        assert!(
+            report.stable_drift_recorded,
+            "phải phát drift vì expected cash 550 != on-chain 100"
+        );
+        let events = list_events(&conn);
+        let drift = events
+            .iter()
+            .find(|(e, p)| e == RECONCILE_DRIFT_DETECTED && p["asset"] == "USDT+USDC")
+            .expect("stable drift event");
+        let recorded = drift.1["recordedUsd"].as_f64().unwrap();
+        assert!(
+            (recorded - 550.0).abs() < 1e-6,
+            "expected_cash_usd thật phải = 1000 - 3×150 = 550, got {recorded}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

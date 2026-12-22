@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from 'react';
 import { describeFailure, toFailure, updateRuntimeConfig } from '../api';
 import { regimeShort } from '../labels';
-import { PAIR_CATALOG, type CatalogPair } from '../pairMeta';
+import { PAIR_CATALOG, pairsForNetwork, type CatalogPair } from '../pairMeta';
 import type { Poll } from '../poll';
 import type { MarketScannerPayload, ScannerPairItem, V4PortfolioPayload } from '../types';
 import { Btn, Pill, type PillTone } from './ui';
@@ -15,17 +15,26 @@ export interface MarketScannerBarProps {
   readonly sessionAuth?: boolean;
   readonly scanner: Poll<MarketScannerPayload>;
   readonly v4Portfolio?: Poll<V4PortfolioPayload>;
+  /** Mạng runtime (`/api/status` / `/api/config/summary`) để lọc cặp hiển thị theo mạng. */
+  readonly network?: string | null;
   readonly selectedPair: SupportedTradingPair;
   readonly activePair: string;
   readonly onSelectPair: (pair: SupportedTradingPair) => void;
   readonly onActivated: (pair: SupportedTradingPair) => void;
 }
 
-const FALLBACK_PAIRS: readonly ScannerPairItem[] = [
-  { pair: 'ETH-USDT', priceUsd: null, change24hPct: null, high24h: null, low24h: null, regime: '—', active: true },
-  { pair: 'BTC-USDT', priceUsd: null, change24hPct: null, high24h: null, low24h: null, regime: '—', active: false },
-  { pair: 'SOL-USDT', priceUsd: null, change24hPct: null, high24h: null, low24h: null, regime: '—', active: false }
-];
+/** Placeholder khi chưa có scanner — chỉ gồm cặp hợp lệ của mạng hiện tại (không hardcode cặp chéo mạng). */
+function fallbackScannerPairs(network: string | null | undefined, activePair: string): readonly ScannerPairItem[] {
+  return pairsForNetwork(network).map((m) => ({
+    pair: m.pair,
+    priceUsd: null,
+    change24hPct: null,
+    high24h: null,
+    low24h: null,
+    regime: '—',
+    active: m.pair === activePair
+  }));
+}
 
 function regimeTone(regime: string): PillTone {
   const r = regime.toUpperCase();
@@ -57,6 +66,7 @@ export function MarketScannerBar({
   sessionAuth = false,
   scanner,
   v4Portfolio,
+  network = null,
   selectedPair,
   activePair,
   onSelectPair,
@@ -66,7 +76,13 @@ export function MarketScannerBar({
   const [activatingPair, setActivatingPair] = useState<string | null>(null);
   const [actionMsg, setActionMsg] = useState<string | null>(null);
 
-  const items = scanner.data?.pairs && scanner.data.pairs.length > 0 ? scanner.data.pairs : FALLBACK_PAIRS;
+  const effectiveNetwork = v4Portfolio?.data?.network ?? network ?? '';
+  const networkPairs = pairsForNetwork(effectiveNetwork).map((m) => m.pair);
+  const allowedPairs = new Set<string>(networkPairs);
+  const fallbackPairs = fallbackScannerPairs(effectiveNetwork, activePair);
+  const scannerPairs = scanner.data?.pairs ?? [];
+  const scannerAllowed = scannerPairs.filter((item) => allowedPairs.has(item.pair));
+  const items = scannerAllowed.length > 0 ? scannerAllowed : fallbackPairs;
   const portfolioPairs = v4Portfolio?.data?.pairs ?? [];
 
   const handleActivate = async (pair: SupportedTradingPair): Promise<void> => {
@@ -76,10 +92,10 @@ export function MarketScannerBar({
     const ac = new AbortController();
     try {
       await updateRuntimeConfig(token, { tradingPair: pair }, ac.signal);
-      setActionMsg(`Đã chuyển bot sang chạy cặp ${pair}.`);
+      setActionMsg(`Đã chọn ${pair} làm cặp chính (hiển thị) — bot vẫn xoay vòng rổ đa mã.`);
       onActivated(pair);
     } catch (e) {
-      setActionMsg(`Không đổi được cặp: ${describeFailure(toFailure(e))}`);
+      setActionMsg(`Không đổi được cặp chính: ${describeFailure(toFailure(e))}`);
     } finally {
       setActivatingPair(null);
     }
@@ -89,11 +105,15 @@ export function MarketScannerBar({
     <section className="card scanner-card mb-3" aria-label="Bộ quét đa cặp trực tiếp">
       <div className="scanner-head">
         <h2 className="lbl m-0">Cặp thị trường</h2>
-        <span className="src">Bấm một cặp để xem biểu đồ</span>
+        <span className="src">
+          Bấm một cặp để xem biểu đồ · “Xem chính” chỉ đổi mã hiển thị — bot vẫn xoay vòng rổ đa mã
+        </span>
       </div>
       <div className="scanner-grid">
         {items.map((item) => {
-          const pairKey = isSupportedPair(item.pair) ? item.pair : 'ETH-USDT';
+          const pairKey: SupportedTradingPair = isSupportedPair(item.pair)
+            ? item.pair
+            : (networkPairs.find((p): p is SupportedTradingPair => isSupportedPair(p)) ?? selectedPair);
           const isSelected = selectedPair === pairKey;
           const isActive = activePair === item.pair || (scanner.data ? item.active : pairKey === activePair);
           const pState = portfolioPairs.find((p) => p.pair === item.pair) ?? null;
@@ -151,16 +171,18 @@ export function MarketScannerBar({
                       : 'Đang tải dữ liệu 24h…'}
                 </span>
                 {isActive ? (
-                  <Pill tone="ok">Đang giao dịch</Pill>
+                  <Pill tone="ok" title="Cặp đang xem chính — bot vẫn xoay vòng rổ đa mã">
+                    Đang xem chính
+                  </Pill>
                 ) : (
                   <span onClick={(e) => e.stopPropagation()}>
                     <Btn
                       small
                       disabled={!connected || activatingPair !== null}
                       onClick={() => void handleActivate(pairKey)}
-                      title={`Chuyển bot sang giao dịch cặp ${pairKey}`}
+                      title={`Đặt ${pairKey} làm cặp xem chính — bot vẫn xoay vòng rổ đa mã`}
                     >
-                      {activatingPair === pairKey ? 'Đang đổi…' : 'Chọn cặp này'}
+                      {activatingPair === pairKey ? 'Đang đổi…' : 'Xem chính'}
                     </Btn>
                   </span>
                 )}

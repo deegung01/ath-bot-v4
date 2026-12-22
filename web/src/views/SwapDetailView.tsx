@@ -81,7 +81,7 @@ export function SwapDetailView({ market, explorerBase, network, v4Signal = null,
     (pool?.pair !== null && pool?.pair !== undefined && (pool.pair.symbolIn.includes('SOL') || pool.pair.symbolOut.includes('SOL')));
 
   const stratVersion = v4Signal?.strategyVersion ?? configSummary?.strategyVersion ?? 'V4';
-  const targetVolPct = v4Signal?.sizing.targetVolPct ?? configSummary?.targetVolPct ?? 18;
+  const targetVolPct = v4Signal?.sizing.targetVolPct ?? configSummary?.targetVolPct ?? 28;
   const kellyFraction = v4Signal?.sizing.kellyFraction ?? configSummary?.kellyFraction ?? 0.35;
   const jitoEnabled = s?.jitoEnabled ?? configSummary?.solanaJitoEnabled ?? configSummary?.jitoEnabled ?? false;
   const kellySizePct = s?.kellySizePct ?? v4Signal?.sizing.finalSizePct ?? null;
@@ -122,7 +122,7 @@ export function SwapDetailView({ market, explorerBase, network, v4Signal = null,
             {isSolana ? 'Solana Mainnet' : 'Arbitrum One'}
           </span>
           <span className="pill">
-            {stratVersion} · Rủi ro {targetVolPct}% · Kelly {kellyFraction}
+            {stratVersion} · Dao động mục tiêu {targetVolPct}%/năm · Kelly {kellyFraction}
           </span>
           {s?.activeOrderStatus ? (
             <span className={`pill ${s.activeOrderStatus === 'CONFIRMED' ? 'ok' : s.activeOrderStatus === 'FAILED' || s.activeOrderStatus === 'REVERTED' || s.activeOrderStatus === 'EXPIRED' ? 'bad' : 'warn'}`}>
@@ -254,7 +254,7 @@ export function SwapDetailView({ market, explorerBase, network, v4Signal = null,
                       {kellySizePct !== null ? `${kellySizePct.toFixed(1)}%` : '—'}
                       {volTargetMult !== null ? ` · ×${volTargetMult.toFixed(2)}` : ''}
                     </td>
-                    <td className="src">Rủi ro mục tiêu {targetVolPct}% · Kelly {kellyFraction}</td>
+                    <td className="src">Dao động mục tiêu {targetVolPct}%/năm · Kelly {kellyFraction}</td>
                   </tr>
                   {s.activeOrderId || s.activeOrderStatus ? (
                     <tr>

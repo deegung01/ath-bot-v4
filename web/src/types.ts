@@ -956,6 +956,12 @@ export interface V4PortfolioPayload {
   readonly totalPnlUsd: number | null;
   readonly totalPnlPct: number | null;
   readonly pairs: readonly V4PortfolioPairState[];
+  /** Rổ signal mà worker rotation đang theo dõi (`v4_worker::rotation_universe_signals`). */
+  readonly rotationUniverse?: readonly string[];
+  /** Cặp execution khả dụng trên mạng hiện tại cho rổ rotation (đã dedupe, theo allowlist). */
+  readonly rotationExecutionPairs?: readonly string[];
+  /** Id preset mặc định của engine (`v4_basket::default_portfolio_preset().id`). */
+  readonly rotationPreset?: string;
 }
 
 export interface V4BacktestRequest {
@@ -1123,6 +1129,12 @@ export interface V4BacktestPayload {
   readonly yearlyReturns?: readonly V4YearlyReturn[];
   readonly rebalances?: readonly V4RotationRebalance[];
   readonly config?: V4RotationConfigEcho;
+  /** Khoảng dữ liệu 1D đã căn (ms UTC) — từ `matrix.days_ms`. */
+  readonly dataStartMs?: number | null;
+  readonly dataEndMs?: number | null;
+  /** Mốc đầu/cuối của đường cong vốn (ms UTC, sau warm-up) — từ `result.equity_curve`. */
+  readonly firstEquityTs?: number | null;
+  readonly lastEquityTs?: number | null;
 }
 
 /* ══════════════════════════════════════════════════════════════════════════════════════════════

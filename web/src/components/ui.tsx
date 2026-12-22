@@ -134,8 +134,8 @@ export function Section({ id, title, subtitle, right, poll, what = 'khối này'
       {subtitle !== undefined ? <p className="sub">{subtitle}</p> : null}
       {poll !== undefined && !enabled ? (
         <p className="msg warn">
-          cần token — dán DASHBOARD_AUTH_TOKEN vào ô ở đầu trang rồi bấm “Áp dụng”: mọi route /api/** sẽ trả 401 khi thiếu
-          token, nên {what} chưa đọc được.
+          Cần kết nối — bấm “Chép mã kết nối” trong ATH-Bot.exe rồi dán vào ô kết nối ở đầu trang và bấm “Áp dụng”
+          để đọc {what}.
         </p>
       ) : null}
       {enabled && err !== null ? (

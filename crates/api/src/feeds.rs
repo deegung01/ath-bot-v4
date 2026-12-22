@@ -508,6 +508,8 @@ pub struct Feeds {
     kraken_base_override: Option<String>,
     /// Override base Yahoo Finance (`YAHOO_API_BASE` trong `.env`) — dùng cho test/offline fixture.
     yahoo_base_override: Option<String>,
+    /// Override base DexScreener (`DEXSCREENER_API_BASE` trong `.env`) — dùng cho test/offline fixture.
+    dexscreener_base_override: Option<String>,
     /// Client riêng cho nến 1D: timeout 10s + retry 2 lần (spec §4.1), dựng lười như `client`.
     daily_client: std::sync::OnceLock<Result<reqwest::blocking::Client, String>>,
     /// Cache pool address GeckoTerminal/DexScreener theo mint — tránh gọi /pools lặp lại mỗi lần lấy nến.
@@ -551,6 +553,7 @@ impl Feeds {
             okx_base_override: None,
             kraken_base_override: None,
             yahoo_base_override: None,
+            dexscreener_base_override: None,
             daily_client: std::sync::OnceLock::new(),
             gecko_pool_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             gecko_cooldown_until: std::sync::Mutex::new(None),
@@ -570,6 +573,7 @@ impl Feeds {
             okx_base_override: pick("OKX_API_BASE"),
             kraken_base_override: pick("KRAKEN_API_BASE"),
             yahoo_base_override: pick("YAHOO_API_BASE"),
+            dexscreener_base_override: pick("DEXSCREENER_API_BASE"),
             daily_client: std::sync::OnceLock::new(),
             gecko_pool_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             gecko_cooldown_until: std::sync::Mutex::new(None),
@@ -579,6 +583,22 @@ impl Feeds {
 
     fn yahoo_base(&self) -> String {
         resolve_feed_base(self.yahoo_base_override.as_deref(), "YAHOO_API_BASE", YAHOO_BASE)
+    }
+
+    fn dexscreener_base(&self) -> String {
+        resolve_feed_base(
+            self.dexscreener_base_override.as_deref(),
+            "DEXSCREENER_API_BASE",
+            "https://api.dexscreener.com",
+        )
+    }
+
+    /// Chỉ gọi DexScreener khi không phải mock OKX/Kraken, hoặc khi test đã override hẳn base DexScreener.
+    fn dex_lookup_allowed(&self) -> bool {
+        self.dexscreener_base_override.is_some() || {
+            let okx = self.okx_base();
+            !okx.contains("127.0.0.1") && !okx.contains("localhost")
+        }
     }
 
     /// Client dùng chung cho nến 1D (timeout 10s, User-Agent riêng, dựng lười — xem `client`).
@@ -1015,9 +1035,7 @@ impl Feeds {
         if consensus.price.is_some() {
             return consensus;
         }
-        let is_local_mock =
-            self.okx_base().contains("127.0.0.1") || self.okx_base().contains("localhost");
-        if !is_local_mock {
+        if self.dex_lookup_allowed() {
             if let Some(mint) = solana_mint_for_pair(canonical) {
                 if let Ok(px) = self.dexscreener_mid(mint) {
                     return ConsensusMid {
@@ -1041,7 +1059,7 @@ impl Feeds {
     }
 
     fn dexscreener_solana_top_pool(&self, mint: &str) -> Result<String, String> {
-        let url = format!("https://api.dexscreener.com/latest/dex/tokens/{mint}");
+        let url = format!("{}/latest/dex/tokens/{mint}", self.dexscreener_base());
         let v = self.get_json(&url)?;
         let pairs = v["pairs"]
             .as_array()
@@ -1167,7 +1185,7 @@ impl Feeds {
     }
 
     fn dexscreener_snapshot(&self, mint: &str) -> Result<(f64, Option<f64>), String> {
-        let url = format!("https://api.dexscreener.com/latest/dex/tokens/{mint}");
+        let url = format!("{}/latest/dex/tokens/{mint}", self.dexscreener_base());
         let v = self.get_json(&url)?;
         let pairs = v["pairs"]
             .as_array()
@@ -1205,9 +1223,7 @@ impl Feeds {
     pub fn dexscreener_snapshot_for_pair(&self, pair: &str) -> Option<(f64, Option<f64>)> {
         let (canonical, _, _) = normalize_trading_pair(pair);
         let mint = solana_mint_for_pair(canonical)?;
-        let is_local_mock =
-            self.okx_base().contains("127.0.0.1") || self.okx_base().contains("localhost");
-        if is_local_mock {
+        if !self.dex_lookup_allowed() {
             return None;
         }
         self.dexscreener_snapshot(mint).ok()
@@ -1219,13 +1235,11 @@ impl Feeds {
     pub fn solana_pool_liquidity_usd_for_pair(&self, pair: &str) -> Option<f64> {
         let (canonical, _, _) = normalize_trading_pair(pair);
         let mint = solana_mint_for_pair(canonical)?;
-        let is_local_mock =
-            self.okx_base().contains("127.0.0.1") || self.okx_base().contains("localhost");
-        if is_local_mock {
+        if !self.dex_lookup_allowed() {
             return None;
         }
         let body = self
-            .get_json(&format!("https://api.dexscreener.com/latest/dex/tokens/{mint}"))
+            .get_json(&format!("{}/latest/dex/tokens/{mint}", self.dexscreener_base()))
             .ok()?;
         top_solana_pool_liquidity_usd(&body)
     }
@@ -2134,9 +2148,13 @@ pub fn is_us_equity_market_day(ts_ms: i64) -> bool {
 }
 
 /// Parse Yahoo Finance `/v8/finance/chart` → nến 1D đã đóng (cũ → mới). Bỏ phần tử `null` của
-/// `indicators.quote[0]`, ưu tiên `indicators.adjclose[0].adjclose` làm giá đóng cửa (đã điều chỉnh
-/// stock split/cổ tức) nếu hữu hạn và > 0, fallback về `quote[0].close` khi adjclose null/thiếu;
-/// bỏ nến ngày đang chạy, chuẩn hoá `ts` về 00:00 UTC.
+/// `indicators.quote[0]`, dùng `indicators.adjclose[0].adjclose` làm giá đóng cửa (đã điều chỉnh
+/// stock split/cổ tức) khi hữu hạn, > 0 VÀ `quote.close` > 0; khi đó scale **open/high/low** theo
+/// cùng tỷ lệ `adjclose / quote.close` để OHLC nhất quán sau split, rồi ép
+/// `low <= min(open, close)` và `high >= max(open, close)`.
+/// Fallback an toàn: adjclose null/không hợp lệ hoặc quote.close thiếu/≤ 0 ⇒ dùng `quote.close` thô
+/// (không scale); nếu `quote.close` thiếu thì bỏ nến (không trộn OHLC thô với close điều chỉnh).
+/// Bỏ nến ngày đang chạy, chuẩn hoá `ts` về 00:00 UTC.
 pub fn parse_yahoo_chart_json(v: &Value, now_ms: i64) -> Vec<Candle> {
     let Some(result) = v.pointer("/chart/result/0") else {
         return Vec::new();
@@ -2173,16 +2191,61 @@ pub fn parse_yahoo_chart_json(v: &Value, now_ms: i64) -> Vec<Candle> {
             .and_then(|col| col.get(index))
             .and_then(num)
             .filter(|px| px.is_finite() && *px > 0.0);
-        let close = adj_close.or_else(|| price(closes));
-        let (Some(open), Some(high), Some(low), Some(close)) = (
-            price(opens),
-            price(highs),
-            price(lows),
-            close,
-        ) else {
+        let raw_close = price(closes);
+        let (Some(raw_open), Some(raw_high), Some(raw_low)) =
+            (price(opens), price(highs), price(lows))
+        else {
             continue; // `null` (ngày nghỉ / thiếu dữ liệu) ⇒ bỏ
         };
-        if low > high {
+        if raw_low > raw_high {
+            continue;
+        }
+        let mut open = raw_open;
+        let mut high = raw_high;
+        let mut low = raw_low;
+        let close = match (adj_close, raw_close) {
+            // Chỉ dùng adjclose khi tính được tỷ lệ adj/raw > 0 để scale OHLC đồng bộ.
+            (Some(adj), Some(raw)) if raw > 0.0 => {
+                let ratio = adj / raw;
+                if ratio.is_finite() && ratio > 0.0 {
+                    let scaled_open = raw_open * ratio;
+                    let scaled_high = raw_high * ratio;
+                    let scaled_low = raw_low * ratio;
+                    if scaled_open.is_finite()
+                        && scaled_high.is_finite()
+                        && scaled_low.is_finite()
+                        && scaled_open > 0.0
+                        && scaled_high > 0.0
+                        && scaled_low > 0.0
+                    {
+                        open = scaled_open;
+                        high = scaled_high;
+                        low = scaled_low;
+                        adj
+                    } else {
+                        raw // overflow/giá vô lý ⇒ fallback an toàn về giá thô
+                    }
+                } else {
+                    raw
+                }
+            }
+            (_, Some(raw)) => raw,
+            // Có adjclose nhưng thiếu quote.close ⇒ không scale được OHLC ⇒ bỏ nến.
+            (_, None) => continue,
+        };
+        // Bất biến OHLC sau khi scale/làm tròn: low ≤ min(open, close), high ≥ max(open, close).
+        let low = low.min(open).min(close);
+        let high = high.max(open).max(close);
+        if !(open.is_finite()
+            && high.is_finite()
+            && low.is_finite()
+            && close.is_finite()
+            && open > 0.0
+            && high > 0.0
+            && low > 0.0
+            && close > 0.0
+            && low <= high)
+        {
             continue;
         }
         let volume = volumes
@@ -2989,10 +3052,24 @@ mod tests {
         assert_eq!(candles.len(), 4);
         let closes: Vec<f64> = candles.iter().map(|c| c.close).collect();
         assert_eq!(closes, vec![5.25, 11.5, 12.5, 6.75]);
-        // OHLC khác vẫn lấy từ quote (chỉ close dùng adjclose).
-        assert_eq!(candles[0].open, 10.0);
-        assert_eq!(candles[0].high, 15.0);
-        assert_eq!(candles[0].low, 9.0);
+        // OHLC được scale CÙNG tỷ lệ adjclose/quote.close (0.5) khi dùng adjclose.
+        assert_eq!(candles[0].open, 5.0);
+        assert_eq!(candles[0].high, 7.5);
+        assert_eq!(candles[0].low, 4.5);
+        assert_eq!(candles[3].open, 6.5);
+        assert_eq!(candles[3].high, 9.0);
+        assert_eq!(candles[3].low, 6.0);
+        // Fallback quote.close ⇒ OHLC giữ nguyên giá thô.
+        assert_eq!(candles[1].open, 11.0);
+        assert_eq!(candles[1].high, 16.0);
+        assert_eq!(candles[1].low, 10.0);
+        assert_eq!(candles[2].open, 12.0);
+        assert_eq!(candles[2].high, 17.0);
+        assert_eq!(candles[2].low, 11.0);
+        for c in &candles {
+            assert!(c.low <= c.open.min(c.close), "{c:?}");
+            assert!(c.high >= c.open.max(c.close), "{c:?}");
+        }
 
         // Không có khối adjclose ⇒ fallback toàn bộ về quote.close (tương thích dữ liệu cũ).
         let no_adj = json!({
@@ -3007,6 +3084,88 @@ mod tests {
         let fallback = parse_yahoo_chart_json(&no_adj, now_ms);
         assert_eq!(fallback.len(), 1);
         assert_eq!(fallback[0].close, 11.0);
+        assert_eq!(fallback[0].open, 10.0);
+    }
+
+    #[test]
+    fn parse_yahoo_chart_scales_ohlc_on_stock_split_day() {
+        // 2024-01-01 00:00 UTC
+        let d0 = 1_704_067_200_i64;
+        let at_open = |day: i64| (day + 52_200).to_string();
+        let sample = json!({
+            "chart": {
+                "result": [{
+                    "meta": {"symbol": "NVDA"},
+                    "timestamp": [
+                        at_open(d0), at_open(d0 + 86_400), at_open(d0 + 2 * 86_400),
+                        at_open(d0 + 3 * 86_400), at_open(d0 + 4 * 86_400)
+                    ],
+                    "indicators": {
+                        "quote": [{
+                            // Ngày 0: trước split 4:1 (giá thô ~400, adjclose 100 ⇒ tỷ lệ 0.25).
+                            // Ngày 1: ngày split, adjclose = close ⇒ tỷ lệ 1.
+                            // Ngày 2: adjclose null ⇒ fallback giá thô (không scale).
+                            // Ngày 3: có adjclose nhưng quote.close null ⇒ bỏ (không trộn OHLC).
+                            // Ngày 4: adjclose giảm nhẹ (cổ tức) ⇒ scale đều O/H/L.
+                            "open":   [390.0, 101.0, 50.0, 50.0, 100.0],
+                            "high":   [410.0, 104.0, 52.0, 52.0, 101.0],
+                            "low":    [385.0, 99.0, 49.0, 49.0, 99.0],
+                            "close":  [400.0, 103.0, 51.0, null, 100.0],
+                            "volume": [100.0, 110.0, 120.0, 130.0, 140.0]
+                        }],
+                        "adjclose": [{
+                            "adjclose": [100.0, 103.0, null, 25.0, 99.0]
+                        }]
+                    }
+                }],
+                "error": null
+            }
+        });
+        let now_ms = (d0 + 5 * 86_400) * 1_000 + 3_600_000;
+        let candles = parse_yahoo_chart_json(&sample, now_ms);
+        assert_eq!(candles.len(), 4, "ngày thiếu quote.close phải bị bỏ");
+        assert_eq!(
+            candles.iter().map(|c| c.ts_ms).collect::<Vec<_>>(),
+            vec![
+                d0 * 1_000,
+                (d0 + 86_400) * 1_000,
+                (d0 + 2 * 86_400) * 1_000,
+                (d0 + 4 * 86_400) * 1_000,
+            ]
+        );
+
+        // Ngày trước split: toàn bộ OHLC scale ×0.25 — không còn cây nến sập giả 400→100.
+        let pre = candles[0];
+        assert!((pre.close - 100.0).abs() < 1e-9);
+        assert!((pre.open - 97.5).abs() < 1e-9, "{pre:?}");
+        assert!((pre.high - 102.5).abs() < 1e-9, "{pre:?}");
+        assert!((pre.low - 96.25).abs() < 1e-9, "{pre:?}");
+
+        // Ngày split: tỷ lệ 1 ⇒ giữ nguyên.
+        let split = candles[1];
+        assert!((split.open - 101.0).abs() < 1e-9);
+        assert!((split.high - 104.0).abs() < 1e-9);
+        assert!((split.low - 99.0).abs() < 1e-9);
+        assert!((split.close - 103.0).abs() < 1e-9);
+
+        // adjclose null ⇒ fallback giá thô, không scale.
+        let fallback = candles[2];
+        assert_eq!(fallback.open, 50.0);
+        assert_eq!(fallback.high, 52.0);
+        assert_eq!(fallback.low, 49.0);
+        assert_eq!(fallback.close, 51.0);
+
+        // Cổ tức/điều chỉnh nhẹ: adj=99, raw=100 ⇒ tỷ lệ 0.99, OHLC scale đều.
+        let div = candles[3];
+        assert!((div.close - 99.0).abs() < 1e-9);
+        assert!((div.open - 99.0).abs() < 1e-9, "{div:?}");
+        assert!((div.high - 99.99).abs() < 1e-9, "{div:?}");
+        assert!((div.low - 98.01).abs() < 1e-9, "{div:?}");
+
+        for c in &candles {
+            assert!(c.low <= c.open.min(c.close), "low vượt open/close: {c:?}");
+            assert!(c.high >= c.open.max(c.close), "high hụt open/close: {c:?}");
+        }
     }
 
     #[test]
@@ -3464,8 +3623,9 @@ mod tests {
         assert_eq!(nvda_warm.candles.len(), 200, "trả đúng tail `bars`");
         assert_eq!(requests.lock().unwrap().len(), 4, "warm hit không được gọi mạng");
 
-        // STALE (Crypto > 36h): chỉ tải delta 1 trang OKX; Tech vẫn tươi (3 ngày < 5 ngày) ⇒ warm.
-        let now_stale_crypto = now_ms + 3 * DAY_MS;
+        // STALE (Crypto > 36h): chỉ tải delta 1 trang OKX; Tech vẫn tươi (≤ 4 ngày kể cả cuối tuần < 5 ngày) ⇒ warm.
+        // Dùng +2 ngày (49h > 36h: Crypto stale) để không phụ thuộc thứ trong tuần (cuối tuần + 3 ngày có thể > 5 ngày).
+        let now_stale_crypto = now_ms + 2 * DAY_MS;
         let btc_delta = feeds
             .daily_candles_cached(&db_path, "BTC-USDT", DAILY_BARS_5Y, now_stale_crypto)
             .unwrap();

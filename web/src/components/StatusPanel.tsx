@@ -8,6 +8,7 @@ import { useState, type ReactNode } from 'react';
 
 import { usd, value, type Value } from '../format';
 import { regimeShort } from '../labels';
+import { modeLabel } from '../mode';
 import type { Poll } from '../poll';
 import type { AlertsPayload, DashboardStatus, HealthPayload, MarketPayload, V3SignalPayload, V4PortfolioPayload, V4SignalPayload } from '../types';
 import { Btn } from './ui';
@@ -16,9 +17,10 @@ import { Skeleton } from './Skeleton';
 function modeValue(mode: string | null | undefined): Value {
   if (mode === null || mode === undefined || mode === '') return value('—', 'none', 'chưa đọc được chế độ chạy');
   const m = mode.toUpperCase();
-  if (m === 'LIVE') return value('Tiền thật', 'warn', null, 'tiền thật đang được dùng (nhãn cẩn trọng)');
-  if (m === 'PAPER') return value('Thử nghiệm', 'none', null, 'sổ ảo, không phát giao dịch');
-  return value('Chạy thử', 'none', null, 'chạy khô / không phát giao dịch');
+  const label = modeLabel(m) ?? m;
+  if (m === 'LIVE') return value(label, 'warn', null, 'tiền thật đang được dùng (nhãn cẩn trọng)');
+  if (m === 'PAPER') return value(label, 'none', null, 'ví ảo, không phát giao dịch');
+  return value(label, 'none', null, 'chạy khô / không phát giao dịch');
 }
 
 export interface StatusPanelProps {
@@ -115,7 +117,7 @@ export function StatusPanel({ status, health, market, v4Signal, v4Portfolio, v3S
           `Tự động · ${v4.sizing.finalSizePct.toFixed(1)}%`,
           'none',
           null,
-          `Rủi ro mục tiêu ${v4.sizing.targetVolPct}%`
+          `Dao động mục tiêu ${v4.sizing.targetVolPct}%/năm`
         )
       : v3Meta?.capitalTier
         ? value(

@@ -256,6 +256,15 @@ pub fn build_jupiter_quote_url(
     )
 }
 
+/// Ép float -> u64 an toàn cho mô phỏng quote: NaN/∞/vượt MAX ⇒ 0 (không bão hoà thành u64::MAX).
+fn safe_floor_u64(value: f64) -> u64 {
+    if !value.is_finite() || value <= 0.0 || value >= u64::MAX as f64 {
+        0
+    } else {
+        value.floor() as u64
+    }
+}
+
 /// Mô phỏng tính toán hoán đổi (swap quote) Solana phù hợp đặc thù Jupiter v6:
 /// Tính toán đầu ra thực tế dựa trên giá thị trường `sol_usd`, khấu trừ trượt giá và tính phí mạng.
 pub fn simulate_jupiter_quote(
@@ -283,18 +292,26 @@ pub fn simulate_jupiter_quote(
         // Input: USDT (6 decimals) -> Output: SOL (9 decimals)
         let in_usd = in_amount as f64 / 1_000_000.0;
         let effective_usd = in_usd * (1.0 - (pool_fee_bps as f64 / 10_000.0));
-        let sol_amount = (effective_usd / sol_usd).max(0.0);
-        (sol_amount * 1_000_000_000.0) as u64
+        let sol_amount = if sol_usd.is_finite() && sol_usd > 0.0 {
+            (effective_usd / sol_usd).max(0.0)
+        } else {
+            0.0
+        };
+        safe_floor_u64(sol_amount * 1_000_000_000.0)
     } else {
         // Input: SOL (9 decimals) -> Output: USDT (6 decimals)
         let in_sol = in_amount as f64 / 1_000_000_000.0;
         let effective_sol = in_sol * (1.0 - (pool_fee_bps as f64 / 10_000.0));
-        let usd_amount = (effective_sol * sol_usd).max(0.0);
-        (usd_amount * 1_000_000.0) as u64
+        let usd_amount = if sol_usd.is_finite() {
+            (effective_sol * sol_usd).max(0.0)
+        } else {
+            0.0
+        };
+        safe_floor_u64(usd_amount * 1_000_000.0)
     };
 
     let slip_factor = (10_000u64.saturating_sub(slippage_bps as u64)) as f64 / 10_000.0;
-    let other_amount_threshold = ((out_amount as f64) * slip_factor) as u64;
+    let other_amount_threshold = safe_floor_u64(out_amount as f64 * slip_factor);
 
     JupiterQuote {
         input_mint: input_mint.to_string(),
@@ -470,6 +487,31 @@ impl fmt::Debug for SolanaRpcEndpoint {
     }
 }
 
+fn env_declares_solana_network(env: &BTreeMap<String, String>) -> bool {
+    let is_solana = |raw: Option<&String>| {
+        raw.map(|v| v.trim().to_ascii_lowercase())
+            .is_some_and(|v| matches!(v.as_str(), "solana" | "sol" | "solana-mainnet" | "101"))
+    };
+    is_solana(env.get("NETWORK")) || is_solana(env.get("CHAIN_ID"))
+}
+
+fn push_solana_rpc_endpoint(
+    out: &mut Vec<SolanaRpcEndpoint>,
+    seen: &mut std::collections::HashSet<String>,
+    env: &BTreeMap<String, String>,
+    label: &str,
+    key: &str,
+) {
+    if let Some(raw) = env.get(key).map(|v| v.trim()).filter(|v| !v.is_empty()) {
+        if seen.insert(raw.to_string()) {
+            out.push(SolanaRpcEndpoint {
+                label: label.to_string(),
+                url: raw.to_string(),
+            });
+        }
+    }
+}
+
 pub fn resolve_solana_rpc_endpoints(env: &BTreeMap<String, String>) -> Vec<SolanaRpcEndpoint> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -478,26 +520,15 @@ pub fn resolve_solana_rpc_endpoints(env: &BTreeMap<String, String>) -> Vec<Solan
         ("fallback1", "SOLANA_RPC_FALLBACK_1"),
         ("fallback2", "SOLANA_RPC_FALLBACK_2"),
     ] {
-        if let Some(raw) = env.get(key).map(|v| v.trim()).filter(|v| !v.is_empty()) {
-            if seen.insert(raw.to_string()) {
-                out.push(SolanaRpcEndpoint {
-                    label: label.to_string(),
-                    url: raw.to_string(),
-                });
-            }
-        }
+        push_solana_rpc_endpoint(&mut out, &mut seen, env, label, key);
     }
     if out.is_empty() {
-        if let Some(raw) = env
-            .get("SOLANA_RPC_URL")
-            .map(|v| v.trim())
-            .filter(|v| !v.is_empty())
-        {
-            out.push(SolanaRpcEndpoint {
-                label: "primary".to_string(),
-                url: raw.to_string(),
-            });
-        }
+        push_solana_rpc_endpoint(&mut out, &mut seen, env, "primary", "SOLANA_RPC_URL");
+    }
+    // Launcher/legacy cấu hình dùng chung RPC_URL_PRIMARY/RPC_URL_FALLBACK cho mạng Solana.
+    if out.is_empty() && env_declares_solana_network(env) {
+        push_solana_rpc_endpoint(&mut out, &mut seen, env, "primary", "RPC_URL_PRIMARY");
+        push_solana_rpc_endpoint(&mut out, &mut seen, env, "fallback1", "RPC_URL_FALLBACK");
     }
     out
 }
@@ -1177,6 +1208,7 @@ pub fn fetch_jupiter_swap_tx(
     user_pubkey: &str,
     cu_price_micro_lamports: Option<u64>,
     jito_tip_lamports: Option<u64>,
+    wrap_and_unwrap_sol: bool,
 ) -> Result<JupiterSwapResponse, String> {
     validate_solana_address(user_pubkey).map_err(|e| format!("BAD_WALLET_ADDRESS: {e}"))?;
     let base = base_url.trim().trim_end_matches('/');
@@ -1185,7 +1217,9 @@ pub fn fetch_jupiter_swap_tx(
     let mut body = serde_json::json!({
         "quoteResponse": quote.raw,
         "userPublicKey": user_pubkey.trim(),
-        "wrapAndUnwrapSol": true,
+        // BUY và SELL từ WSOL ATA giữ `wrapAndUnwrapSol:false` để WSOL nằm trong SPL ATA, reconciliation
+        // đọc nhất quán; SELL vị thế legacy đang giữ native SOL sẽ bật `true` để Jupiter wrap khi bán.
+        "wrapAndUnwrapSol": wrap_and_unwrap_sol,
         "dynamicComputeUnitLimit": true
     });
     if let Some(cu_price) = cu_price_micro_lamports {
@@ -1784,6 +1818,12 @@ mod tests {
         assert_eq!(quote.other_amount_threshold, 198_502_500);
         assert_eq!(quote.fee_lamports, 15_000);
         assert!((quote.fee_usd - (15_000.0 / 1e9 * 200.0)).abs() < 1e-6);
+        // NaN/∞/vượt MAX không được bão hoà thành u64::MAX.
+        for bad in [f64::NAN, f64::INFINITY, -1.0, 1e300] {
+            assert_eq!(safe_floor_u64(bad), 0);
+        }
+        let bad_quote = simulate_jupiter_quote(SOL_MINT, USDT_MINT, 1_000_000_000, f64::NAN, 50, 50_000);
+        assert_eq!(bad_quote.out_amount, 0);
     }
 
     fn test_solana_allowlist() -> SolanaAllowlist {
@@ -2007,6 +2047,7 @@ mod tests {
             &kp.pubkey_base58(),
             Some(50_000),
             None,
+            false,
         )
         .unwrap();
         assert_eq!(swap.last_valid_block_height, 1000);
@@ -2403,6 +2444,167 @@ mod tests {
             );
         }
         hj.join().unwrap();
+    }
+
+    #[test]
+    fn resolve_solana_rpc_falls_back_to_generic_rpc_when_network_solana() {
+        // SOLANA_RPC_PRIMARY/FALLBACK_1/FALLBACK_2 được ưu tiên tuyệt đối.
+        let mut env = BTreeMap::new();
+        env.insert("NETWORK".into(), "Solana".into());
+        env.insert("SOLANA_RPC_PRIMARY".into(), "https://sol-primary.example".into());
+        env.insert("SOLANA_RPC_FALLBACK_1".into(), "https://sol-fb1.example".into());
+        env.insert("SOLANA_RPC_FALLBACK_2".into(), "https://sol-fb2.example".into());
+        env.insert("RPC_URL_PRIMARY".into(), "https://legacy-rpc.example".into());
+        env.insert("RPC_URL_FALLBACK".into(), "https://legacy-fb.example".into());
+        let eps = resolve_solana_rpc_endpoints(&env);
+        assert_eq!(eps.len(), 3);
+        assert_eq!(eps[0].label, "primary");
+        assert_eq!(eps[0].url, "https://sol-primary.example");
+        assert_eq!(eps[2].label, "fallback2");
+
+        // SOLANA_RPC_* rỗng + network Solana ⇒ fallback RPC_URL_PRIMARY/RPC_URL_FALLBACK.
+        let mut fallback_env = BTreeMap::new();
+        fallback_env.insert("NETWORK".into(), "solana".into());
+        fallback_env.insert("SOLANA_RPC_PRIMARY".into(), "   ".into());
+        fallback_env.insert("RPC_URL_PRIMARY".into(), "https://legacy-rpc.example".into());
+        fallback_env.insert("RPC_URL_FALLBACK".into(), "https://legacy-fb.example".into());
+        let eps = resolve_solana_rpc_endpoints(&fallback_env);
+        assert_eq!(eps.len(), 2);
+        assert_eq!(eps[0].label, "primary");
+        assert_eq!(eps[0].url, "https://legacy-rpc.example");
+        assert_eq!(eps[1].label, "fallback1");
+        assert_eq!(eps[1].url, "https://legacy-fb.example");
+
+        // CHAIN_ID=101 (chain id Solana, khớp Network::parse) cũng phải fallback RPC_URL_*.
+        let mut chain_id_env = BTreeMap::new();
+        chain_id_env.insert("CHAIN_ID".into(), "101".into());
+        chain_id_env.insert("RPC_URL_PRIMARY".into(), "https://legacy-101.example".into());
+        let eps = resolve_solana_rpc_endpoints(&chain_id_env);
+        assert_eq!(eps.len(), 1);
+        assert_eq!(eps[0].url, "https://legacy-101.example");
+
+        // Network không phải Solana ⇒ KHÔNG lấy nhầm RPC_URL_* của Arbitrum.
+        let mut arb_env = BTreeMap::new();
+        arb_env.insert("NETWORK".into(), "arbitrum".into());
+        arb_env.insert("RPC_URL_PRIMARY".into(), "https://arb-rpc.example".into());
+        assert!(resolve_solana_rpc_endpoints(&arb_env).is_empty());
+    }
+
+    #[test]
+    fn jupiter_swap_tx_keeps_wsol_in_spl_ata_for_buy_and_sell() {
+        struct CapturingTransport {
+            bodies: Mutex<Vec<serde_json::Value>>,
+        }
+        impl SolanaTransport for CapturingTransport {
+            fn get_json(&self, url: &str) -> Result<SolanaHttpResponse, String> {
+                let query = |key: &str| -> Option<String> {
+                    url.split_once('?')?
+                        .1
+                        .split('&')
+                        .find_map(|kv| kv.strip_prefix(&format!("{key}=")))
+                        .map(str::to_string)
+                };
+                let input = query("inputMint").ok_or("missing inputMint")?;
+                let output = query("outputMint").ok_or("missing outputMint")?;
+                let amount = query("amount").ok_or("missing amount")?;
+                let out_amount = if input == SOL_MINT {
+                    (amount.parse::<u64>().unwrap_or(0) / 1_000_000_000) * 200_000_000
+                } else {
+                    (amount.parse::<u64>().unwrap_or(0) / 1_000_000) * 5_000_000
+                };
+                Ok(SolanaHttpResponse {
+                    status: 200,
+                    body: serde_json::json!({
+                        "inputMint": input,
+                        "outputMint": output,
+                        "inAmount": amount,
+                        "outAmount": out_amount.max(1).to_string(),
+                        "otherAmountThreshold": out_amount.max(1).to_string(),
+                        "slippageBps": 50,
+                        "priceImpactPct": "0.0001"
+                    })
+                    .to_string(),
+                })
+            }
+
+            fn post_json(
+                &self,
+                _url: &str,
+                body: &serde_json::Value,
+            ) -> Result<SolanaHttpResponse, String> {
+                self.bodies.lock().unwrap().push(body.clone());
+                Ok(SolanaHttpResponse {
+                    status: 200,
+                    body: serde_json::json!({
+                        "swapTransaction": encode_base58(&[7u8; 8]),
+                        "lastValidBlockHeight": 1000
+                    })
+                    .to_string(),
+                })
+            }
+        }
+
+        let allowlist = test_solana_allowlist();
+        let transport = CapturingTransport {
+            bodies: Mutex::new(Vec::new()),
+        };
+        let kp = SolanaKeypair::from_str_secret(&bs58::encode([23u8; 32]).into_string()).unwrap();
+
+        // BUY SOL-USDT: USDT -> WSOL (giữ WSOL ở ATA).
+        let buy_quote = fetch_jupiter_quote(
+            &transport,
+            "https://mock-jup.local",
+            &allowlist,
+            USDT_MINT,
+            SOL_MINT,
+            100_000_000,
+            50,
+            100,
+        )
+        .unwrap();
+        fetch_jupiter_swap_tx(
+            &transport,
+            "https://mock-jup.local",
+            &buy_quote,
+            &kp.pubkey_base58(),
+            Some(50_000),
+            None,
+            false,
+        )
+        .unwrap();
+
+        // SELL SOL-USDT từ WSOL ATA: false; SELL legacy native SOL: true (test ở tầng execution).
+        let sell_quote = fetch_jupiter_quote(
+            &transport,
+            "https://mock-jup.local",
+            &allowlist,
+            SOL_MINT,
+            USDT_MINT,
+            1_000_000_000,
+            50,
+            100,
+        )
+        .unwrap();
+        fetch_jupiter_swap_tx(
+            &transport,
+            "https://mock-jup.local",
+            &sell_quote,
+            &kp.pubkey_base58(),
+            Some(50_000),
+            None,
+            false,
+        )
+        .unwrap();
+
+        let bodies = transport.bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2, "phải gọi /v6/swap cho cả BUY và SELL");
+        for body in bodies.iter() {
+            assert_eq!(
+                body.get("wrapAndUnwrapSol"),
+                Some(&serde_json::json!(false)),
+                "BUY/SELL WSOL ATA phải giữ wrapAndUnwrapSol:false"
+            );
+        }
     }
 
     #[test]

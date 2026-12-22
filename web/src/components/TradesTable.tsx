@@ -303,7 +303,7 @@ export function TradesTable({ poll, orders, range, onRangeChange, nowMs }: Trade
           </div>
 
           {!poll.enabled ? (
-            <p className="s m-0">Nhập API Token ở trên để đọc sổ giao dịch.</p>
+            <p className="s m-0">Dán mã kết nối ở trên để đọc sổ giao dịch.</p>
           ) : poll.error !== null && l === null ? (
             <p className="msg err m-0">Không đọc được /api/ledger: {describeFailure(poll.error)}</p>
           ) : l === null ? (
@@ -422,7 +422,7 @@ export function TradesTable({ poll, orders, range, onRangeChange, nowMs }: Trade
       ) : (
         <>
           {orders === undefined || !orders.enabled ? (
-            <p className="s m-0">Nhập API Token ở trên để đọc sổ lệnh 12-state FSM (/api/orders).</p>
+            <p className="s m-0">Dán mã kết nối ở trên để đọc sổ lệnh 12-state FSM (/api/orders).</p>
           ) : orders.error !== null && ordPayload === null ? (
             <p className="msg err m-0">Không đọc được /api/orders: {describeFailure(orders.error)}</p>
           ) : ordPayload === null ? (

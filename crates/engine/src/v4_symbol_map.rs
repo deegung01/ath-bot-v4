@@ -2,12 +2,13 @@
 //!
 //! - Crypto (OKX pair): `BTC-USDT`, `ETH-USDT`, `SOL-USDT`. Trên Solana, BTC ưu tiên
 //!   `CBBTC-USDT` nếu cặp này có trong allowlist (mặc định), fallback `BTC-USDT` nếu allowlist cấu
-//!   hình cặp đó.
+//!   hình cặp đó. Trên Arbitrum chỉ map 2 cặp execution thực có: `ETH-USDT` (WETH/USDT0) và
+//!   `BTC-USDT` (WBTC/USDT0); `SOL-USDT` KHÔNG có execution pair trên Arbitrum.
 //! - Tech (Yahoo ticker -> Solana xStock): `NVDA <-> NVDAX-USDT`, `GOOGL <-> GOOGLX-USDT`,
 //!   `AAPL <-> AAPLX-USDT`, `MSFT <-> MSFTX-USDT`, `META <-> METAX-USDT`,
 //!   `AMZN <-> AMZNX-USDT`, `AMD <-> AMDX-USDT`, `TSLA <-> TSLAX-USDT`.
 //! - [`resolve_exec_pair`] trả cặp thực thi **khả dụng** theo mạng + allowlist; nếu không có
-//!   (ví dụ Tech trên Arbitrum, hoặc `AMDX-USDT` chưa có trong allowlist) trả lỗi mã
+//!   (ví dụ Tech hoặc `SOL-USDT` trên Arbitrum, hoặc `AMDX-USDT` chưa có trong allowlist) trả lỗi mã
 //!   [`EXEC_PAIR_UNAVAILABLE_ON_NETWORK`] để tầng gọi bỏ qua an toàn, không crash và không đặt
 //!   nhầm mã.
 
@@ -96,7 +97,8 @@ const MAPPINGS: &[SymbolMapping] = &[
         signal_symbol: "SOL-USDT",
         sector: AssetSector::Crypto,
         exec_pairs_solana: &["SOL-USDT"],
-        exec_pairs_arbitrum: &["SOL-USDT"],
+        // Arbitrum execution chỉ hỗ trợ ETH-USDT (WETH/USDT0) và BTC-USDT (WBTC/USDT0).
+        exec_pairs_arbitrum: NO_PAIRS,
     },
     SymbolMapping {
         signal_symbol: "NVDA",
@@ -344,8 +346,11 @@ mod tests {
         "GLDX-USDT",
         "CRCLX-USDT",
     ];
-    /// Khớp `ARBITRUM_ALLOWED_PAIRS` trong `crates/api/src/app.rs`.
-    const ARBITRUM_ALLOWED: [&str; 5] = ["ETH-USDT", "BTC-USDT", "SOL-USDT", "ARB-USDT", "LINK-USDT"];
+    /// Khớp `ARBITRUM_ALLOWED_PAIRS` trong `crates/api/src/app.rs` (v4_symbol_map chỉ map 2 cặp
+    /// execution thực có trên Arbitrum: ETH-USDT, BTC-USDT).
+    const ARBITRUM_ALLOWED: [&str; 2] = ["ETH-USDT", "BTC-USDT"];
+    /// Chỉ 2 execution pair thực sự được v4_symbol_map ánh xạ trên Arbitrum.
+    const ARBITRUM_EXEC_PAIRS: [&str; 2] = ["ETH-USDT", "BTC-USDT"];
 
     #[test]
     fn crypto_signals_map_to_network_exec_pairs() {
@@ -362,12 +367,47 @@ mod tests {
             "ETH-USDT"
         );
         assert_eq!(
-            resolve_exec_pair("SOL-USDT", "arbitrum", &ARBITRUM_ALLOWED).unwrap(),
-            "SOL-USDT"
-        );
-        assert_eq!(
             resolve_exec_pair("SOL-USDT", "solana", &SOLANA_ALLOWED).unwrap(),
             "SOL-USDT"
+        );
+        // SOL-USDT không có execution pair trên Arbitrum — kể cả khi allowlist thô có "SOL-USDT".
+        let err = resolve_exec_pair("SOL-USDT", "arbitrum", &ARBITRUM_ALLOWED).unwrap_err();
+        assert_eq!(err.code, EXEC_PAIR_UNAVAILABLE_ON_NETWORK);
+        assert!(err.is_unavailable_on_network());
+        assert_eq!(err.signal_symbol, "SOL-USDT");
+        assert_eq!(err.network, "arbitrum");
+        assert!(err.detail.contains("SOL-USDT"), "{}", err.detail);
+        assert!(err.detail.contains("arbitrum"), "{}", err.detail);
+        let err = resolve_exec_pair("SOL-USDT", "arbitrum", &["SOL-USDT"]).unwrap_err();
+        assert_eq!(err.code, EXEC_PAIR_UNAVAILABLE_ON_NETWORK);
+        assert_eq!(mapped_exec_pairs("SOL-USDT", "arbitrum"), Some(&[][..]));
+        assert_eq!(signal_symbol_for_exec_pair("SOL-USDT", "arbitrum"), None);
+
+        // Chỉ ánh xạ các cặp execution thực có trên Arbitrum (ETH-USDT, BTC-USDT).
+        for m in all_symbol_mappings() {
+            for pair in m.exec_pairs(Network::Arbitrum) {
+                assert!(
+                    ARBITRUM_EXEC_PAIRS.contains(pair),
+                    "{} maps non-Arbitrum execution pair {pair}",
+                    m.signal_symbol
+                );
+            }
+        }
+        assert_eq!(
+            resolve_exec_pair("ETH-USDT", "arbitrum", &ARBITRUM_EXEC_PAIRS).unwrap(),
+            "ETH-USDT"
+        );
+        assert_eq!(
+            resolve_exec_pair("BTC-USDT", "arbitrum", &ARBITRUM_EXEC_PAIRS).unwrap(),
+            "BTC-USDT"
+        );
+        assert_eq!(
+            signal_symbol_for_exec_pair("ETH-USDT", "arbitrum"),
+            Some("ETH-USDT")
+        );
+        assert_eq!(
+            signal_symbol_for_exec_pair("BTC-USDT", "arbitrum"),
+            Some("BTC-USDT")
         );
 
         // ETH-USDT trên Solana chỉ khả dụng nếu allowlist thực sự có cặp đó.
@@ -577,14 +617,23 @@ mod tests {
                     "Tech {} must not map on Arbitrum",
                     m.signal_symbol
                 );
-                assert!(!m.exec_pairs_solana.is_empty());
+            } else if m.signal_symbol == "SOL-USDT" {
+                assert!(
+                    m.exec_pairs_arbitrum.is_empty(),
+                    "SOL-USDT must not map on Arbitrum"
+                );
             } else {
-                assert!(!m.exec_pairs_arbitrum.is_empty());
-                assert!(!m.exec_pairs_solana.is_empty());
+                assert!(
+                    !m.exec_pairs_arbitrum.is_empty(),
+                    "{} must map an execution pair on Arbitrum",
+                    m.signal_symbol
+                );
             }
+            assert!(!m.exec_pairs_solana.is_empty());
         }
         assert_eq!(mapped_exec_pairs("NVDA", "solana"), Some(&["NVDAX-USDT"][..]));
         assert!(mapped_exec_pairs("NVDA", "arbitrum").is_some_and(|p| p.is_empty()));
+        assert!(mapped_exec_pairs("SOL-USDT", "arbitrum").is_some_and(|p| p.is_empty()));
         assert_eq!(
             mapping_for_signal("NVDAX-USDT").map(|m| m.signal_symbol),
             Some("NVDA")
@@ -597,6 +646,12 @@ mod tests {
         let text = err.to_string();
         assert!(text.contains(EXEC_PAIR_UNAVAILABLE_ON_NETWORK), "{text}");
         assert!(text.contains("NVDA"), "{text}");
+        assert!(text.contains("arbitrum"), "{text}");
+
+        let err = resolve_exec_pair("SOL-USDT", "arbitrum", &ARBITRUM_ALLOWED).unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains(EXEC_PAIR_UNAVAILABLE_ON_NETWORK), "{text}");
+        assert!(text.contains("SOL-USDT"), "{text}");
         assert!(text.contains("arbitrum"), "{text}");
     }
 }

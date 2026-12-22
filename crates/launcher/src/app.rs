@@ -197,7 +197,7 @@ fn handle_ipc(
             if let Ok(st) = state.lock() {
                 match ensure_first_run_env(&st.paths) {
                     Ok(true) => st.process.add_log(
-                        "[OK] Đã tự khởi tạo cấu hình lần đầu (.env + API Token bảo mật 32-hex) — sẵn sàng bấm Khởi động!",
+                        "[OK] Đã tự khởi tạo cấu hình lần đầu (.env + mã kết nối bảo mật 32-hex) — sẵn sàng bấm “Bắt đầu bot”!",
                     ),
                     Ok(false) => {}
                     Err(e) => st
@@ -234,22 +234,24 @@ fn handle_ipc(
             push_state(state, webview, true);
         }
         IpcCommand::OpenDashboard => {
-            let env_path = if let Ok(st) = state.lock() {
-                let _ = ensure_first_run_env(&st.paths);
-                st.paths.env_path.clone()
-            } else {
-                return;
-            };
-            let dto = load_settings_dto(&env_path);
-            if let Ok(json) = serde_json::to_string(&dto.token) {
-                let _ =
-                    webview.evaluate_script(&format!("window.__ATH_ON_COPY_TOKEN__({});", json));
-            }
+            // Không tự chép token vào Clipboard khi mở Dashboard; chỉ nút “Chép mã kết nối” (CopyToken) mới chép.
+            // Bot chưa chạy ⇒ nhắc bấm “Bắt đầu bot” thay vì mở cổng chưa có dịch vụ.
             if let Ok(st) = state.lock() {
-                open_dashboard(&st, proxy);
-                st.process.add_log(
-                    "[OK] Đã tự chép API Token vào Clipboard — có thể dán thủ công vào ô Token nếu Dashboard không tự đăng nhập.",
+                let _ = ensure_first_run_env(&st.paths);
+                let ready = matches!(
+                    st.process.get_status(),
+                    ProcessStatus::Running { .. } | ProcessStatus::Starting
                 );
+                if ready {
+                    open_dashboard(&st, proxy);
+                    st.process.add_log(
+                        "[Vỏ] Đang mở Dashboard — chỉ chép mã kết nối vào Clipboard khi bấm nút “Chép mã kết nối”.",
+                    );
+                } else {
+                    st.process.add_log(
+                        "[CẢNH BÁO] Bot chưa chạy — bấm “Bắt đầu bot” trước khi bấm “Mở Dashboard”.",
+                    );
+                }
             }
             push_state(state, webview, true);
         }
@@ -339,6 +341,20 @@ fn handle_ipc(
     }
 }
 
+/// Có private key đã lưu theo mạng: Solana ưu tiên `SOLANA_PRIVATE_KEY` (fallback `PRIVATE_KEY`).
+fn env_has_private_key(network: &str, env: &EnvFile) -> bool {
+    let non_empty = |key: &str| {
+        env.get(key)
+            .map(|value| !value.trim().is_empty())
+            .unwrap_or(false)
+    };
+    if network.trim().eq_ignore_ascii_case("solana") {
+        non_empty("SOLANA_PRIVATE_KEY") || non_empty("PRIVATE_KEY")
+    } else {
+        non_empty("PRIVATE_KEY")
+    }
+}
+
 fn push_state(state: &Arc<Mutex<AppState>>, webview: &WebView, force: bool) {
     let payload_opt = {
         let mut st = match state.lock() {
@@ -364,17 +380,16 @@ fn push_state(state: &Arc<Mutex<AppState>>, webview: &WebView, force: bool) {
         if force || st.cached_env.is_none() || mtime != st.cached_env_mtime {
             let env = EnvFile::load(&st.paths.env_path)
                 .unwrap_or_else(|_| EnvFile::parse(st.paths.env_path.clone(), ""));
+            let network_label = env.get("NETWORK").unwrap_or("Arbitrum One").to_string();
+            let has_private_key = env_has_private_key(&network_label, &env);
             st.cached_env_mtime = mtime;
             st.cached_env = Some(CachedEnv {
-                network: env.get("NETWORK").unwrap_or("Arbitrum One").to_string(),
+                network: network_label,
                 mode: env.get("MODE").unwrap_or("PAPER").to_string(),
                 host: env.get("DASHBOARD_HOST").unwrap_or("127.0.0.1").to_string(),
                 port: env.get("DASHBOARD_PORT").unwrap_or("8787").to_string(),
                 wallet: env.get("WALLET_ADDRESS").unwrap_or("").to_string(),
-                has_private_key: env
-                    .get("PRIVATE_KEY")
-                    .map(|k| !k.trim().is_empty())
-                    .unwrap_or(false),
+                has_private_key,
             });
         }
         let cenv = st.cached_env.as_ref().unwrap().clone();
@@ -444,7 +459,8 @@ fn start_bot(st: &mut AppState) {
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| st.paths.root_dir.clone());
 
-    if let Err(e) = st.process.start(&core_exe, &work_dir, port) {
+    let env_path = st.paths.env_path.clone();
+    if let Err(e) = st.process.start(&core_exe, &work_dir, &env_path, port) {
         st.process.add_log(&format!("[LỖI] {}", e));
     }
 }
@@ -531,7 +547,7 @@ pub fn request_one_time_auth_code(base_url: &str, bearer_token: &str) -> Result<
         .filter(|code| !code.is_empty())
         .ok_or_else(|| "phản hồi issue-code thiếu code".to_string())?;
     if !is_valid_one_time_code(code) {
-        return Err("mã đăng nhập một lần không hợp lệ".to_string());
+        return Err("mã kết nối một lần không hợp lệ".to_string());
     }
     Ok(code.to_string())
 }
@@ -574,14 +590,14 @@ fn open_dashboard(st: &AppState, proxy: &EventLoopProxy<UserEvent>) {
                 Ok(code) => (
                     dashboard_one_time_url(&base_url, &code),
                     format!(
-                        "[Vỏ] Mở trình duyệt mặc định: {} (đăng nhập bằng mã một lần)",
+                        "[Vỏ] Mở trình duyệt mặc định: {} (đăng nhập bằng mã kết nối một lần)",
                         base_url
                     ),
                 ),
                 Err(err) => (
                     base_url.clone(),
                     format!(
-                        "[CẢNH BÁO] Không xin được mã đăng nhập một lần từ API ({}). Mở Dashboard ở chế độ nhập mã thủ công.",
+                        "[CẢNH BÁO] Không xin được mã kết nối một lần từ API ({}). Mở Dashboard ở chế độ nhập mã kết nối thủ công.",
                         err
                     ),
                 ),
@@ -739,8 +755,36 @@ mod tests {
         assert_eq!(err_401, "API issue-code trả HTTP 401");
         assert!(!err_401.contains("SUPER_SECRET_BEARER"));
         let err_bad = request_one_time_auth_code(&base, "SUPER_SECRET_BEARER").unwrap_err();
-        assert_eq!(err_bad, "mã đăng nhập một lần không hợp lệ");
+        assert_eq!(err_bad, "mã kết nối một lần không hợp lệ");
         assert!(!err_bad.contains("SUPER_SECRET_BEARER"));
         server.join().unwrap();
+    }
+
+    #[test]
+    fn state_private_key_flag_tracks_solana_key_and_falls_back_to_legacy() {
+        let sol_only = EnvFile::parse(
+            std::path::PathBuf::from(".env"),
+            "NETWORK=Solana\r\nSOLANA_PRIVATE_KEY=sol-secret\r\nPRIVATE_KEY=\r\n",
+        );
+        assert!(env_has_private_key("Solana", &sol_only));
+        assert!(
+            !env_has_private_key("Arbitrum One", &sol_only),
+            "Arbitrum chỉ đọc PRIVATE_KEY, không lấy nhầm SOLANA_PRIVATE_KEY"
+        );
+
+        let sol_legacy = EnvFile::parse(
+            std::path::PathBuf::from(".env"),
+            "NETWORK=Solana\r\nPRIVATE_KEY=legacy-secret\r\n",
+        );
+        assert!(env_has_private_key("Solana", &sol_legacy));
+
+        let arb = EnvFile::parse(
+            std::path::PathBuf::from(".env"),
+            "NETWORK=Arbitrum One\r\nPRIVATE_KEY=evm-secret\r\n",
+        );
+        assert!(env_has_private_key("Arbitrum One", &arb));
+
+        let empty = EnvFile::parse(std::path::PathBuf::from(".env"), "NETWORK=Solana\r\n");
+        assert!(!env_has_private_key("Solana", &empty));
     }
 }

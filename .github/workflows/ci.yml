@@ -32,11 +32,42 @@ jobs:
       - name: Install web dependencies
         run: npm ci --prefix web
 
+      - name: Web typecheck (tsc --noEmit)
+        run: npm --prefix web run typecheck
+
       - name: Cargo check workspace
         run: cargo check --workspace
 
       - name: Cargo test workspace
         run: cargo test --workspace
 
+      - name: Golden V4.2 reproducer (offline, assert metrics)
+        shell: pwsh
+        run: |
+          $raw = cargo run -q -p engine --example repro_rotation_5y -- trade_logic/rotation-review/data/rotation_5y_daily_candles.json
+          $raw
+          $text = $raw -join "`n"
+          if ($text -notmatch '"finalUsd":\s*([0-9.]+)') { throw 'Golden V4.2: thiếu finalUsd' }
+          $final = [double]$Matches[1]
+          if ([math]::Abs($final - 4316.329961666003) -gt 1e-6) { throw "Golden V4.2 finalUsd lệch: $final" }
+          if ($text -notmatch '"maxDdPct":\s*([0-9.]+)') { throw 'Golden V4.2: thiếu maxDdPct' }
+          $maxDd = [double]$Matches[1]
+          if ([math]::Abs($maxDd - 15.6625893052874) -gt 1e-6) { throw "Golden V4.2 maxDdPct lệch: $maxDd" }
+          if ($text -notmatch '"tradesCount":\s*(\d+)') { throw 'Golden V4.2: thiếu tradesCount' }
+          if ([int]$Matches[1] -ne 335) { throw "Golden V4.2 tradesCount lệch: $($Matches[1])" }
+          if ($text -notmatch '"rebalanceCount":\s*(\d+)') { throw 'Golden V4.2: thiếu rebalanceCount' }
+          if ([int]$Matches[1] -ne 126) { throw "Golden V4.2 rebalanceCount lệch: $($Matches[1])" }
+
       - name: Build web dashboard
         run: npm --prefix web run build
+
+      - name: Smoke xtask package (Deflated zip, clean-tree guard)
+        shell: pwsh
+        run: |
+          cargo run -p xtask -- package
+          $zip = Get-ChildItem -Path release -Filter 'ATH-Bot-v*-windows-x64.zip' | Select-Object -First 1
+          if (-not $zip) { throw 'xtask package không tạo được zip' }
+          Expand-Archive -LiteralPath $zip.FullName -DestinationPath release/_smoke_extract -Force
+          if (-not (Test-Path 'release/_smoke_extract/ATH-Bot/ath_bot.exe')) { throw 'zip thiếu ATH-Bot/ath_bot.exe' }
+          if (-not (Test-Path 'release/_smoke_extract/ATH-Bot/ATH-Bot.exe')) { throw 'zip thiếu ATH-Bot/ATH-Bot.exe' }
+          if (Test-Path 'release/_smoke_extract/ATH-Bot/.env') { throw 'staging zip không được chứa .env' }
