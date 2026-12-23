@@ -50,6 +50,19 @@ function toSeconds(rawTs: number): number {
   return rawTs > 1e12 ? Math.floor(rawTs / 1000) : Math.floor(rawTs);
 }
 
+/**
+ * Fit toàn bộ dữ liệu nhưng chừa lề trái để nhãn năm đầu (vd "2022") không bị cắt ở mép canvas.
+ * Dùng trực tiếp logical range theo số điểm (không đọc lại ngay sau fitContent vì fitContent xử lý bất đồng bộ).
+ */
+function fitWithLeftLabelPadding(chart: LwcChart, totalPoints: number): void {
+  if (totalPoints <= 0) {
+    chart.timeScale().fitContent();
+    return;
+  }
+  const pad = Math.max(3, Math.round(totalPoints * 0.045));
+  chart.timeScale().setVisibleLogicalRange({ from: -pad, to: totalPoints - 1 });
+}
+
 function fmtUsdValue(v: number): string {
   const abs = Math.abs(v).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   return `${v < 0 ? '-' : ''}$${abs}`;
@@ -353,7 +366,7 @@ export function BacktestEquityChart({
       }
       v4Series.setData([...axisWhitespace, ...sorted.map((p) => ({ time: p.time, value: p.v4EquityUsd }))]);
       bhSeries.setData([...axisWhitespace, ...sorted.map((p) => ({ time: p.time, value: p.buyHoldEquityUsd }))]);
-      chart.timeScale().fitContent();
+      fitWithLeftLabelPadding(chart, axisWhitespace.length + sorted.length);
     }
     const ddChart = ddChartRef.current;
     const ddSeries = ddSeriesRef.current;
@@ -362,7 +375,7 @@ export function BacktestEquityChart({
         ddChart.applyOptions({ width: ddHostRef.current.clientWidth, height: DD_HEIGHT });
       }
       ddSeries.setData([...axisWhitespace, ...sorted.map((p) => ({ time: p.time, value: p.drawdownPct }))]);
-      ddChart.timeScale().fitContent();
+      fitWithLeftLabelPadding(ddChart, axisWhitespace.length + sorted.length);
     }
   }, [sorted, axisWhitespace, lib, showDrawdown, isEmpty]);
 

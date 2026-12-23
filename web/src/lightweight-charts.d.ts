@@ -56,6 +56,11 @@ export interface LwcSeriesDefinition {
   readonly defaultOptions?: Readonly<Record<string, unknown>>;
 }
 
+export interface LwcLogicalRange {
+  readonly from: number;
+  readonly to: number;
+}
+
 export interface LwcChart {
   addSeries(definition: LwcSeriesDefinition, options?: Readonly<Record<string, unknown>>): LwcSeries;
   applyOptions(options: Readonly<Record<string, unknown>>): void;
@@ -63,6 +68,8 @@ export interface LwcChart {
   timeScale(): {
     fitContent(): void;
     applyOptions(options: Readonly<Record<string, unknown>>): void;
+    getVisibleLogicalRange(): LwcLogicalRange | null;
+    setVisibleLogicalRange(range: LwcLogicalRange): void;
   };
   subscribeCrosshairMove(handler: (param: LwcCrosshairParam) => void): void;
 }
