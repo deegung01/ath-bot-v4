@@ -582,7 +582,7 @@ fn open_dashboard(st: &AppState, proxy: &EventLoopProxy<UserEvent>) {
         // Authorization rồi mở `http://loopback:<port>/?auth_code=<code>`.
         let (open_url, log_line) = if auth_token.is_empty() {
             (
-                base_url.clone(),
+                format!("{}?v={}", base_url, env!("CARGO_PKG_VERSION")),
                 format!("[Vỏ] Mở trình duyệt mặc định: {}", base_url),
             )
         } else {

@@ -996,11 +996,33 @@ async fn cloud_cors_middleware(
     response
 }
 
+/// Gắn Cache-Control để bản cập nhật mới không bị WebView2/trình duyệt phục vụ UI cũ:
+/// - `/` và `*.html`: `no-store` để luôn lấy index.html mới (trỏ tới asset hash mới).
+/// - `/assets/*`: asset có hash trong tên nên cache dài hạn an toàn.
+fn apply_static_cache_headers(path: &str, headers: &mut HeaderMap) {
+    use axum::http::header::{HeaderValue, CACHE_CONTROL, PRAGMA};
+    let lower = path.to_ascii_lowercase();
+    let (cache, pragma) = if lower == "/" || lower.ends_with(".html") {
+        ("no-store, no-cache, must-revalidate, max-age=0", Some("no-cache"))
+    } else if lower.starts_with("/assets/") {
+        ("public, max-age=31536000, immutable", None)
+    } else {
+        ("no-cache", None)
+    };
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static(cache));
+    if let Some(value) = pragma {
+        headers.insert(PRAGMA, HeaderValue::from_static(value));
+    }
+}
+
 /// Phục vụ tệp tĩnh nếu có; còn lại trả **404 JSON** `{error, detail}` (route sai phải nói rõ, không im).
 async fn static_or_404(service: ServeDir, request: Request) -> Response {
     let path = request.uri().path().to_string();
     match service.oneshot(request).await {
-        Ok(response) if response.status() != StatusCode::NOT_FOUND => response.into_response(),
+        Ok(mut response) if response.status() != StatusCode::NOT_FOUND => {
+            apply_static_cache_headers(&path, response.headers_mut());
+            response.into_response()
+        }
         _ => (
             StatusCode::NOT_FOUND,
             Json(json!({
@@ -1012,6 +1034,37 @@ async fn static_or_404(service: ServeDir, request: Request) -> Response {
             })),
         )
             .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod cache_header_tests {
+    use super::apply_static_cache_headers;
+    use axum::http::{header, HeaderMap};
+
+    #[test]
+    fn index_is_no_store_and_hashed_assets_are_immutable() {
+        let mut h = HeaderMap::new();
+        apply_static_cache_headers("/", &mut h);
+        assert_eq!(
+            h.get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+            Some("no-store, no-cache, must-revalidate, max-age=0")
+        );
+        assert_eq!(h.get(header::PRAGMA).and_then(|v| v.to_str().ok()), Some("no-cache"));
+
+        let mut a = HeaderMap::new();
+        apply_static_cache_headers("/assets/index-DQuJjhwu.js", &mut a);
+        assert_eq!(
+            a.get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+            Some("public, max-age=31536000, immutable")
+        );
+
+        let mut other = HeaderMap::new();
+        apply_static_cache_headers("/config/allowlist.solana.json", &mut other);
+        assert_eq!(
+            other.get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+            Some("no-cache")
+        );
     }
 }
 

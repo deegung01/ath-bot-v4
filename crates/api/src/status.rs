@@ -115,6 +115,7 @@ pub async fn health_handler(State(state): State<AppState>) -> Response {
     ok_json(json!({
         "ok": true,
         "local": true,
+        "version": env!("CARGO_PKG_VERSION"),
         "strategyVersion": strategy_version,
         "uptimeMs": state.uptime_ms(),
     }))

@@ -24,6 +24,7 @@ export interface HealthPayload {
   readonly ok: boolean;
   readonly local: boolean;
   readonly uptimeMs: number;
+  readonly version?: string;
   readonly strategyVersion?: string;
 }
 

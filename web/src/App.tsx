@@ -922,7 +922,7 @@ export default function App(): ReactNode {
         <footer className="rules">
           {proMode
             ? `Nguyên tắc an toàn: Kết nối ${getApiBase() === '' ? 'loopback 127.0.0.1' : getApiBase()} · Token chỉ ở bộ nhớ phiên (Authorization) hoặc cookie HttpOnly · Không lưu localStorage/URL.`
-            : 'ATH Bot chạy cục bộ trên máy của bạn · Dữ liệu lưu trực tiếp trên máy, không gửi ra ngoài.'}
+            : `ATH Bot v${health.data?.version ?? '—'} chạy cục bộ trên máy của bạn · Dữ liệu lưu trực tiếp trên máy, không gửi ra ngoài.`}
         </footer>
           </main>
         </div>
