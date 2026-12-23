@@ -5,1353 +5,760 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>ATH Bot — Điều khiển</title>
   <style>
-    /* ==========================================================================
-       ATH Bot Launcher — Minimal light UI
-       Canvas #F7F8F7 · white surfaces · hairline borders · single green accent
-       Hardware-friendly for Intel N6000 / 4GB RAM (zero external CDNs)
-       ========================================================================== */
-    :root {
-      color-scheme: light;
+/* ==========================================================================
+   ATH Bot Launcher — v5.2 clean workspace UI
+   Minimal light surfaces · one green accent · explicit 3-step setup
+   Zero external assets; tuned for Intel N6000 / 4GB RAM.
+   ========================================================================== */
+:root {
+  color-scheme: light;
+  --bg-canvas: #f4f6f5;
+  --bg-surface: #ffffff;
+  --bg-elevated: #eef2f0;
+  --bg-hover: #e8efeb;
+  --border-subtle: #e3e9e6;
+  --border-default: #d2dcd7;
+  --border-strong: #b4c1bb;
+  --text-primary: #12201a;
+  --text-secondary: #4d5f57;
+  --text-muted: #65756e;
+  --accent: #0b6b55;
+  --accent-hover: #085544;
+  --accent-fg: #ffffff;
+  --accent-subtle: #e7f2ed;
+  --accent-border: #b8d8cc;
+  --success: #0f7352;
+  --success-subtle: #e6f4ee;
+  --success-border: #b6ddce;
+  --danger: #b93832;
+  --danger-subtle: #fbeeed;
+  --danger-border: #efc1be;
+  --warning: #a9580b;
+  --warning-subtle: #fcf3e6;
+  --warning-border: #edd6b2;
+  --radius-card: 16px;
+  --radius-ctl: 10px;
+  --font-sans: "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, "Roboto", sans-serif;
+  --font-mono: "Cascadia Code", "Consolas", "SFMono-Regular", monospace;
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+::selection { background: #cfe5dd; color: var(--text-primary); }
+html, body {
+  height: 100%;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.5;
+  overflow: hidden;
+  user-select: none;
+  -webkit-font-smoothing: antialiased;
+}
+
+button, input, select { font-family: inherit; }
+button {
+  font-size: 13px;
+  font-weight: 600;
+  border-radius: var(--radius-ctl);
+  padding: 9px 15px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background .12s ease, border-color .12s ease, color .12s ease;
+}
+button:hover:not(:disabled) { background: var(--bg-hover); border-color: var(--border-strong); }
+button:disabled { background: var(--bg-elevated); border-color: var(--border-subtle); color: var(--text-muted); cursor: not-allowed; }
+button:focus-visible, input:focus-visible, select:focus-visible, .pair-card:focus-visible, summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.btn-primary { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); }
+.btn-primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); color: #fff; }
+.btn-primary:disabled { background: var(--bg-elevated); border-color: var(--border-subtle); color: var(--text-muted); }
+.btn-accent { background: var(--accent-subtle); border-color: var(--accent-border); color: var(--accent); }
+.btn-accent:hover:not(:disabled) { border-color: var(--accent); color: var(--accent-hover); }
+.btn-danger { background: var(--bg-surface); border-color: var(--danger-border); color: var(--danger); }
+.btn-danger:hover:not(:disabled) { background: var(--danger-subtle); border-color: var(--danger); }
+.btn-quiet { background: transparent; border-color: transparent; color: var(--text-secondary); font-weight: 500; }
+.btn-quiet:hover:not(:disabled) { background: var(--bg-elevated); border-color: transparent; color: var(--text-primary); }
+.btn-lg { padding: 12px 21px; font-size: 14px; border-radius: 11px; }
+.btn-xl { padding: 13px 24px; font-size: 14.5px; border-radius: 12px; font-weight: 700; min-width: 148px; }
+.btn-sm { padding: 5px 10px; font-size: 12px; font-weight: 500; border-radius: 8px; }
+.btn-sm.copied { background: var(--success-subtle) !important; border-color: var(--success-border) !important; color: var(--success) !important; }
+.link-btn { background: transparent; border: 0; padding: 3px 6px; font-size: 12px; font-weight: 600; color: var(--accent); border-radius: 8px; }
+.link-btn:hover:not(:disabled) { background: var(--accent-subtle); border: 0; color: var(--accent-hover); }
+.btn-link-danger { background: transparent; border-color: transparent; color: var(--text-muted); font-weight: 500; }
+.btn-link-danger:hover:not(:disabled) { background: var(--danger-subtle); border-color: var(--danger-border); color: var(--danger); }
+
+/* ── App shell: left sidebar + workspace ─────────────────────────────── */
+.app {
+  display: grid;
+  grid-template-columns: 216px minmax(0, 1fr);
+  height: 100vh;
+  overflow: hidden;
+  background: var(--bg-canvas);
+}
+.sidebar {
+  background: var(--bg-surface);
+  border-right: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  padding: 22px 14px 16px;
+  min-width: 0;
+  overflow: hidden;
+}
+.brand { display: flex; align-items: center; gap: 11px; padding: 0 6px; min-width: 0; }
+.brand-mark {
+  width: 38px; height: 38px; border-radius: 50%;
+  background: var(--accent); color: #fff;
+  display: grid; place-items: center;
+  font-weight: 800; font-size: 16px; letter-spacing: -0.02em; flex-shrink: 0;
+}
+.brand-title { font-size: 17px; font-weight: 800; letter-spacing: -0.03em; line-height: 1.15; color: var(--text-primary); }
+.brand-sub { font-size: 12px; color: var(--text-muted); margin-top: 2px; }
+
+.tabs { display: flex; flex-direction: column; gap: 4px; }
+.tab-btn {
+  position: relative;
+  width: 100%;
+  justify-content: flex-start;
+  background: transparent;
+  border: 0;
+  border-radius: 10px;
+  color: var(--text-secondary);
+  padding: 10px 12px;
+  font-size: 13.5px;
+  font-weight: 600;
+  text-align: left;
+}
+.tab-btn:hover:not(:disabled) { background: var(--bg-elevated); border-color: transparent; color: var(--text-primary); }
+.tab-btn.active { background: var(--accent-subtle); color: var(--accent-hover); font-weight: 700; }
+.tab-btn.active::before {
+  content: "";
+  position: absolute; left: 0; top: 8px; bottom: 8px; width: 3px;
+  border-radius: 2px; background: var(--accent);
+}
+.tab-ico { width: 17px; height: 17px; flex-shrink: 0; opacity: .85; }
+
+.side-spacer { flex: 1; min-height: 8px; }
+.side-status {
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
+  background: var(--bg-canvas);
+  padding: 12px 12px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.side-label { font-size: 10.5px; font-weight: 700; letter-spacing: .09em; text-transform: uppercase; color: var(--text-muted); }
+#hdr-status {
+  display: inline-flex; align-items: center; gap: 8px;
+  font-size: 13.5px; font-weight: 700; color: var(--text-secondary);
+  min-width: 0;
+}
+#hdr-status.running, #hdr-status.starting { color: var(--success); }
+#hdr-status.error { color: var(--danger); }
+#hdr-status-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; flex-shrink: 0; }
+#hdr-mode {
+  align-self: flex-start;
+  font-size: 11.5px; font-weight: 600;
+  padding: 3px 8px; border-radius: 6px;
+  background: var(--accent-subtle); color: var(--accent);
+  border: 0;
+}
+#hdr-mode.dry_run { background: var(--warning-subtle); color: var(--warning); }
+#hdr-mode.live { background: var(--danger-subtle); color: var(--danger); }
+#hdr-license-tier { font-family: var(--font-mono); font-size: 10.5px; color: var(--text-muted); align-self: flex-start; }
+.sep { display: none; }
+.side-foot {
+  padding: 0 4px;
+  display: flex; align-items: center; justify-content: space-between;
+  font-size: 11.5px; color: var(--text-muted);
+}
+.side-foot strong { color: var(--text-secondary); font-weight: 600; }
+
+.workspace { min-width: 0; height: 100vh; overflow: hidden; display: flex; flex-direction: column; }
+.panel {
+  display: none;
+  flex: 1;
+  min-height: 0;
+  flex-direction: column;
+  gap: 16px;
+  padding: 24px 28px 24px;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+.panel.active { display: flex; }
+
+.page-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; flex-wrap: wrap; min-width: 0; }
+.page-eyebrow { font-size: 10.5px; font-weight: 700; letter-spacing: .1em; text-transform: uppercase; color: var(--text-muted); }
+.page-title { margin-top: 3px; font-size: 25px; line-height: 1.18; font-weight: 800; letter-spacing: -0.035em; color: var(--text-primary); }
+.page-sub { margin-top: 5px; font-size: 13px; color: var(--text-secondary); max-width: 620px; }
+.page-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+/* ── Overview ────────────────────────────────────────────────────────── */
+.hero-card {
+  position: relative;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-card);
+  padding: 24px 26px 22px;
+  display: flex; flex-direction: column; gap: 20px;
+  min-width: 0;
+  overflow: hidden;
+}
+.hero-card::before {
+  content: "";
+  position: absolute; left: 0; top: 20px; bottom: 20px; width: 4px;
+  border-radius: 0 3px 3px 0; background: var(--border-strong);
+}
+.hero-main { display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; flex-wrap: wrap; }
+.status-copy { min-width: 0; }
+.hero-pill {
+  display: inline-flex; align-items: center; gap: 7px;
+  font-size: 12px; font-weight: 600;
+  color: var(--text-secondary); background: var(--bg-elevated);
+  padding: 4px 10px; border-radius: 7px; margin-bottom: 11px;
+}
+.hero-pill.running, .hero-pill.starting { background: var(--success-subtle); color: var(--success); }
+.hero-pill.error { background: var(--danger-subtle); color: var(--danger); }
+.hero-title { font-size: 32px; line-height: 1.14; font-weight: 800; letter-spacing: -0.04em; color: var(--text-primary); }
+.hero-sub { margin-top: 7px; font-size: 14px; color: var(--text-secondary); max-width: 540px; }
+.hero-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.meta-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(148px, 1fr));
+  gap: 9px;
+  min-width: 0;
+}
+.meta-tile {
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+  border-radius: 11px;
+  padding: 11px 13px;
+  min-width: 0;
+  display: flex; flex-direction: column; gap: 4px;
+}
+.meta-tile span { font-size: 10.5px; font-weight: 700; letter-spacing: .07em; text-transform: uppercase; color: var(--text-muted); }
+.meta-tile strong {
+  font-family: var(--font-mono); font-size: 12.5px; font-weight: 700;
+  color: var(--text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+.hero-tip {
+  font-size: 12.5px; color: var(--text-muted);
+  display: flex; align-items: center; gap: 7px; flex-wrap: wrap;
+}
+.hero-tip b { color: var(--text-secondary); font-weight: 600; }
+
+.dash-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-card);
+  padding: 18px 22px;
+  display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap;
+  min-width: 0;
+}
+.dash-copy { min-width: 0; flex: 1 1 240px; }
+.dash-title { font-size: 16px; font-weight: 800; letter-spacing: -0.02em; color: var(--text-primary); }
+.dash-sub { margin-top: 3px; font-size: 12.5px; color: var(--text-secondary); }
+.dash-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.dash-card .help { flex-basis: 100%; margin-top: -6px; }
+
+/* Log is a collapsed drawer by default */
+details.log-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: 14px;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+details.log-card > summary {
+  list-style: none;
+  cursor: pointer;
+  padding: 13px 16px;
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  font-size: 13px; font-weight: 600; color: var(--text-secondary);
+}
+details.log-card > summary::-webkit-details-marker { display: none; }
+details.log-card > summary::after { content: "Mở"; font-size: 12px; font-weight: 600; color: var(--accent); }
+details.log-card[open] > summary { border-bottom: 1px solid var(--border-subtle); color: var(--text-primary); }
+details.log-card[open] > summary::after { content: "Thu gọn"; }
+.log-title { display: flex; align-items: center; gap: 8px; }
+#log-count { font-family: var(--font-mono); font-size: 11px; font-weight: 500; color: var(--text-muted); }
+.log-tools { display: flex; justify-content: flex-end; gap: 2px; padding: 8px 10px 0; }
+.log-tools .btn-sm { background: transparent; border-color: transparent; color: var(--text-muted); }
+.log-tools .btn-sm:hover:not(:disabled) { background: var(--bg-elevated); border-color: transparent; color: var(--text-primary); }
+.log-body {
+  max-height: 250px; min-height: 110px; overflow-y: auto; overflow-x: hidden;
+  padding: 10px 16px 13px;
+  font-family: var(--font-mono); font-size: 11.5px; line-height: 1.65;
+  user-select: text;
+}
+.log-line { white-space: pre-wrap; word-break: break-all; color: var(--text-secondary); padding: 1px 0; }
+.log-tag { font-weight: 700; }
+.log-tag.tag-ok { color: var(--success); }
+.log-tag.tag-err { color: var(--danger); }
+.log-tag.tag-warn { color: var(--warning); }
+.log-empty { color: var(--text-muted); padding: 22px 0; text-align: center; }
+
+/* ── Settings ────────────────────────────────────────────────────────── */
+#panel-settings { overflow: hidden; gap: 12px; }
+.settings-scroll {
+  flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden;
+  padding-right: 5px;
+  display: flex; flex-direction: column; gap: 14px;
+}
+.settings-intro { padding: 0 2px; flex-shrink: 0; }
+.safety-note { margin-top: 4px; font-size: 12.5px; color: var(--text-muted); line-height: 1.45; }
+
+.setup-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-card);
+  padding: 2px 24px 18px;
+  flex-shrink: 0;
+  min-width: 0;
+}
+.setup-step {
+  display: grid;
+  grid-template-columns: 32px minmax(0, 1fr);
+  gap: 14px;
+  padding: 20px 0;
+  border-bottom: 1px solid var(--border-subtle);
+  min-width: 0;
+}
+.step-index {
+  width: 30px; height: 30px; border-radius: 50%;
+  background: var(--accent-subtle); color: var(--accent);
+  display: grid; place-items: center;
+  font-family: var(--font-mono); font-size: 12.5px; font-weight: 700;
+  margin-top: 1px;
+}
+.step { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.step-title { font-size: 15px; font-weight: 800; letter-spacing: -0.02em; color: var(--text-primary); line-height: 1.3; }
+.step-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.help { font-size: 12.5px; color: var(--text-muted); line-height: 1.45; margin: 0; }
+.strategy-note {
+  font-size: 12px; color: var(--text-secondary); line-height: 1.45; margin: 0;
+  padding: 9px 11px; border: 1px solid var(--border-subtle); border-radius: 9px; background: var(--bg-canvas);
+}
+.strategy-note strong { color: var(--text-primary); font-weight: 600; }
+
+/* Choice cards (network / mode) */
+.segmented { display: grid; gap: 10px; }
+.segmented-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.segmented-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.segmented-3 .seg-btn { padding: 12px 9px; }
+.segmented-3 .seg-top { gap: 6px; }
+.segmented-3 .seg-icon { width: 25px; height: 25px; }
+.segmented-3 .seg-title { font-size: 13px; white-space: nowrap; letter-spacing: -0.015em; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.seg-btn {
+  display: flex; flex-direction: column; align-items: stretch; justify-content: center;
+  gap: 5px; padding: 13px 15px;
+  border-radius: 12px; border: 1px solid var(--border-subtle);
+  background: var(--bg-surface); color: var(--text-primary);
+  cursor: pointer; text-align: left; white-space: normal; font-weight: 600;
+  line-height: 1.3; min-width: 0;
+}
+.seg-btn:hover { border-color: var(--border-strong); background: var(--bg-canvas); }
+.seg-btn.active, .seg-btn.active:hover { border-color: var(--accent); background: var(--accent-subtle); color: var(--accent-hover); }
+.seg-top { display: flex; align-items: center; gap: 9px; min-width: 0; width: 100%; }
+.seg-icon {
+  width: 28px; height: 28px; border-radius: 8px; flex-shrink: 0;
+  background: var(--bg-elevated); color: var(--text-secondary);
+  display: grid; place-items: center;
+  font-family: var(--font-mono); font-size: 12px; font-weight: 700;
+}
+.seg-btn.active .seg-icon { background: var(--accent); color: #fff; }
+.seg-title { font-size: 13.5px; font-weight: 700; color: inherit; min-width: 0; }
+.seg-radio {
+  margin-left: auto; width: 16px; height: 16px; border-radius: 50%;
+  border: 1.5px solid var(--border-strong); flex-shrink: 0;
+}
+.seg-btn.active .seg-radio { border-color: var(--accent); background: var(--accent); box-shadow: inset 0 0 0 4px var(--accent-subtle); }
+.seg-sub { font-size: 12px; font-weight: 400; color: var(--text-muted); line-height: 1.4; }
+.seg-btn.active .seg-sub { color: var(--accent); }
+.seg-rec {
+  font-size: 10.5px; font-weight: 700; color: var(--accent);
+  background: var(--bg-surface); border: 1px solid var(--accent-border);
+  border-radius: 5px; padding: 1px 5px; margin-left: auto;
+}
+.seg-btn.active .seg-rec { display: none; }
+.live-confirm { padding: 11px 13px; background: var(--warning-subtle); border: 1px solid var(--warning-border); border-radius: 10px; display: flex; flex-direction: column; gap: 6px; }
+.live-confirm label { color: var(--text-primary); }
+.mono-strong { font-family: var(--font-mono); font-size: 12px; font-weight: 700; color: var(--warning); }
+
+/* Pair picker */
+.pair-block { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.pair-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  min-width: 0;
+  align-content: start;
+}
+.pair-card {
+  display: flex; align-items: center; gap: 9px;
+  width: 100%; min-width: 0; min-height: 50px;
+  padding: 8px 10px;
+  border-radius: 10px; border: 1px solid var(--border-subtle);
+  background: var(--bg-surface); color: var(--text-primary);
+  cursor: pointer; text-align: left;
+  font-family: inherit; font-weight: 500; font-size: 13px;
+  white-space: normal;
+  transition: border-color .12s ease, background .12s ease;
+}
+.pair-card:hover { border-color: var(--border-strong); background: var(--bg-canvas); }
+.pair-card.selected { border-color: var(--accent); background: var(--accent-subtle); }
+.pair-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
+.pair-main { display: flex; flex-direction: column; gap: 1px; min-width: 0; line-height: 1.25; }
+.pair-ticker { font-family: var(--font-mono); font-size: 12.5px; font-weight: 700; color: var(--text-primary); letter-spacing: .01em; }
+.pair-name { font-size: 11.5px; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pair-check { margin-left: auto; color: var(--accent); font-size: 13px; font-weight: 800; opacity: 0; flex-shrink: 0; }
+.pair-card.selected .pair-check { opacity: 1; }
+.pair-summary { font-size: 12.5px; color: var(--text-secondary); line-height: 1.45; padding: 0 1px; min-height: 18px; }
+
+.watch-fold {
+  border: 1px solid var(--border-subtle);
+  border-radius: 11px;
+  background: var(--bg-canvas);
+  padding: 0 14px;
+  min-width: 0;
+}
+.watch-fold > summary {
+  list-style: none; cursor: pointer;
+  padding: 11px 0;
+  font-size: 12.5px; font-weight: 600; color: var(--text-secondary);
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+}
+.watch-fold > summary::-webkit-details-marker { display: none; }
+.watch-fold > summary::after { content: "＋"; color: var(--accent); font-weight: 700; }
+.watch-fold[open] > summary::after { content: "−"; }
+.watch-fold .summary-hint { font-weight: 400; font-size: 12px; color: var(--text-muted); }
+.watch-body { display: flex; flex-direction: column; gap: 8px; padding-bottom: 12px; min-width: 0; }
+.pair-actions { display: inline-flex; gap: 2px; align-self: flex-start; }
+.pair-grid-advanced { grid-template-columns: repeat(2, minmax(0, 1fr)); max-height: 230px; overflow-y: auto; padding-right: 4px; }
+.pair-card-adv {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-areas: "top top" "name rotate";
+  align-items: center; column-gap: 8px; row-gap: 2px;
+  min-height: 0; padding: 7px 9px 6px;
+}
+.pair-top { grid-area: top; display: flex; align-items: center; gap: 6px; min-width: 0; }
+.pair-badge { margin-left: auto; font-size: 10.5px; font-weight: 600; color: var(--accent); white-space: nowrap; }
+.pair-card-adv .pair-name { grid-area: name; }
+.pair-rotate {
+  grid-area: rotate; display: flex; align-items: center; justify-content: flex-end; gap: 5px;
+  font-size: 11.5px; font-weight: 400; color: var(--text-secondary); cursor: pointer; white-space: nowrap;
+}
+.pair-rotate input[type="checkbox"] { width: 14px; height: 14px; margin: 0; padding: 0; accent-color: var(--accent); cursor: pointer; flex-shrink: 0; }
+
+.save-row {
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  padding-top: 18px;
+}
+.save-row .btn-primary { padding: 12px 28px; font-size: 14px; min-width: 168px; border-radius: 11px; }
+.save-bar {
+  flex-shrink: 0;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+}
+.save-hint { font-size: 12px; color: var(--text-muted); }
+
+/* Advanced technical panel (collapsed) */
+details.adv {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-card);
+  padding: 0 22px;
+  flex-shrink: 0;
+}
+details.adv > summary {
+  list-style: none; cursor: pointer;
+  padding: 16px 0;
+  font-size: 13.5px; font-weight: 700; color: var(--text-primary);
+  display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap;
+}
+details.adv > summary::-webkit-details-marker { display: none; }
+details.adv > summary::after { content: "Mở"; margin-left: auto; font-size: 12px; font-weight: 600; color: var(--accent); }
+details.adv[open] > summary { border-bottom: 1px solid var(--border-subtle); }
+details.adv[open] > summary::after { content: "Thu gọn"; }
+details.adv > summary .summary-hint { font-weight: 400; font-size: 12px; color: var(--text-muted); }
+.adv-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 0 28px; padding-bottom: 10px; }
+.adv-col { min-width: 0; display: flex; flex-direction: column; }
+.adv-section { padding: 15px 0; border-bottom: 1px solid var(--border-subtle); display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.adv-section:last-child { border-bottom: 0; }
+.adv-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.adv-title { font-size: 13px; font-weight: 700; color: var(--text-primary); }
+.tag-soft { font-size: 11.5px; font-weight: 400; color: var(--text-muted); }
+
+.field { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.field-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.field-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+label { font-size: 12px; font-weight: 500; color: var(--text-secondary); display: flex; justify-content: space-between; align-items: center; gap: 6px; min-width: 0; }
+label .hint { font-family: var(--font-mono); font-size: 11px; color: var(--text-muted); white-space: nowrap; }
+label .hint-sec { font-size: 11px; font-weight: 500; color: var(--success); white-space: nowrap; }
+.input-wrap { display: flex; gap: 6px; align-items: center; min-width: 0; }
+input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]),
+select:not(.native-hidden) {
+  width: 100%; min-width: 0; height: 36px;
+  background: var(--bg-surface); border: 1px solid var(--border-default);
+  border-radius: 9px; padding: 6px 10px;
+  color: var(--text-primary); font-family: var(--font-mono); font-size: 12px;
+  transition: border-color .12s ease;
+}
+input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):hover,
+select:not(.native-hidden):hover { border-color: var(--border-strong); }
+select:not(.native-hidden) { font-family: var(--font-sans); cursor: pointer; }
+input::placeholder { color: var(--text-muted); }
+input:disabled { background: var(--bg-elevated); color: var(--text-muted); cursor: not-allowed; }
+.native-hidden { position: absolute; width: 1px; height: 1px; opacity: 0; padding: 0; border: 0; pointer-events: none; overflow: hidden; clip: rect(0 0 0 0); }
+
+/* Readiness checklist */
+.checklist { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px 12px; font-size: 12px; }
+.check-item { display: flex; align-items: flex-start; gap: 7px; color: var(--text-secondary); padding: 2px 0; min-width: 0; line-height: 1.4; }
+.check-item.ok { color: var(--text-primary); }
+.check-item.ok .chk-icon { color: var(--success); }
+.check-item.fail .chk-icon { color: var(--warning); }
+.chk-icon { flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center; padding-top: 2px; }
+
+/* Banner */
+.banner {
+  padding: 0 14px; max-height: 0; opacity: 0; overflow: hidden;
+  border-radius: 10px; font-size: 12.5px;
+  display: flex; align-items: center; gap: 10px; flex-shrink: 0;
+  transition: max-height .25s ease, opacity .25s ease, padding .25s ease;
+}
+.banner.show { max-height: 220px; opacity: 1; padding: 10px 14px; }
+#settings-banner-text { min-width: 0; overflow-wrap: anywhere; }
+.banner.ok { background: var(--success-subtle); border: 1px solid var(--success-border); color: var(--success); }
+.banner.err { background: var(--danger-subtle); border: 1px solid var(--danger-border); color: var(--danger); }
+
+/* Connectivity results */
+.conn-list { display: flex; flex-direction: column; min-width: 0; }
+.conn-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 0; border-bottom: 1px solid var(--border-subtle); font-size: 12px; min-width: 0; }
+.conn-item:last-child { border-bottom: 0; }
+.conn-main { display: flex; align-items: center; gap: 7px; min-width: 0; flex: 1; }
+.conn-dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; background: var(--text-muted); }
+.conn-item.ok .conn-dot { background: var(--success); }
+.conn-item.fail .conn-dot { background: var(--danger); }
+.conn-label { font-family: var(--font-mono); font-size: 11px; font-weight: 600; color: var(--text-primary); flex-shrink: 0; }
+.conn-detail { color: var(--text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.conn-meta { display: flex; align-items: center; gap: 6px; flex-shrink: 0; font-family: var(--font-mono); font-size: 11px; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+
+/* Legacy ids kept for JS */
+#hero-title, #hero-sub, #kpi-network, #kpi-mode, #kpi-port, #kpi-wallet { margin: 0; }
+
+/* Responsive */
+@media (max-width: 880px) {
+  .app { grid-template-columns: 184px minmax(0, 1fr); }
+  .panel { padding: 20px 20px 22px; }
+  .sidebar { padding: 18px 10px 14px; gap: 14px; }
+  .pair-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .meta-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .adv-grid { grid-template-columns: minmax(0, 1fr); gap: 0; }
+}
+@media (max-width: 740px) {
+  .pair-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .segmented-3 { grid-template-columns: minmax(0, 1fr); }
+  .field-row, .field-3, .checklist { grid-template-columns: minmax(0, 1fr); }
+  .hero-title { font-size: 27px; }
+  .conn-item { flex-direction: column; align-items: flex-start; }
+  .conn-detail { white-space: normal; word-break: break-word; }
+}
+
+::-webkit-scrollbar { width: 7px; height: 7px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: #c5d0ca; border-radius: 5px; }
+::-webkit-scrollbar-thumb:hover { background: #aab8b1; }
 
-      --bg-canvas: #f7f8f7;
-      --bg-surface: #ffffff;
-      --bg-elevated: #f0f3f1;
-      --bg-hover: #eaf0ed;
-
-      --border-subtle: #e4e9e6;
-      --border-default: #d5ddd8;
-      --border-strong: #b9c5bf;
-
-      --text-primary: #14201b;
-      --text-secondary: #52615a;
-      --text-muted: #5f6c66;
-
-      --accent: #0b6b55;
-      --accent-hover: #095544;
-      --accent-fg: #ffffff;
-      --accent-subtle: #e8f2ee;
-      --accent-border: #b9d8ce;
-
-      --success: #0f7352;
-      --success-subtle: #e7f4ef;
-      --success-border: #b9decf;
-
-      --danger: #be3a34;
-      --danger-subtle: #fbeeed;
-      --danger-border: #efc2bf;
-
-      --warning: #b45309;
-      --warning-subtle: #fcf3e6;
-      --warning-border: #efd7b5;
-
-      --radius-card: 12px;
-      --radius-ctl: 8px;
-
-      --font-sans: "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, "Roboto", sans-serif;
-      --font-mono: "Cascadia Code", "Consolas", "SFMono-Regular", monospace;
-    }
-
-    * { box-sizing: border-box; margin: 0; padding: 0; }
-
-    ::selection {
-      background: #cfe5dd;
-      color: var(--text-primary);
-    }
-
-    html, body {
-      height: 100%;
-      background: var(--bg-canvas);
-      color: var(--text-primary);
-      font-family: var(--font-sans);
-      font-size: 13px;
-      line-height: 1.5;
-      overflow: hidden;
-      user-select: none;
-      -webkit-font-smoothing: antialiased;
-    }
-
-    .app {
-      display: flex;
-      flex-direction: column;
-      height: 100vh;
-      overflow: hidden;
-      padding: 14px 20px 18px;
-      gap: 12px;
-    }
-
-    /* ── Topbar (unboxed, hairline base) ────────────────────────────────── */
-    .topbar {
-      display: grid;
-      grid-template-columns: 1fr auto 1fr;
-      align-items: center;
-      gap: 12px;
-      padding: 2px 0 10px;
-      border-bottom: 1px solid var(--border-subtle);
-      flex-shrink: 0;
-      min-width: 0;
-    }
-
-    .brand {
-      display: flex;
-      align-items: center;
-      gap: 9px;
-      min-width: 0;
-      justify-self: start;
-    }
-
-    .brand-mark {
-      width: 28px;
-      height: 28px;
-      border-radius: 50%;
-      background: var(--accent);
-      color: var(--accent-fg);
-      display: grid;
-      place-items: center;
-      font-weight: 700;
-      font-size: 13px;
-      flex-shrink: 0;
-    }
-
-    .brand-title {
-      font-size: 14px;
-      font-weight: 700;
-      letter-spacing: -0.01em;
-      color: var(--text-primary);
-      line-height: 1.2;
-    }
-
-    .tabs {
-      display: flex;
-      align-items: center;
-      gap: 2px;
-      justify-self: center;
-    }
-
-    .tab-btn {
-      position: relative;
-      background: transparent;
-      border: 0;
-      border-radius: var(--radius-ctl);
-      color: var(--text-secondary);
-      padding: 7px 14px;
-      font-size: 12.5px;
-      font-weight: 600;
-      cursor: pointer;
-    }
-    .tab-btn::after {
-      content: "";
-      position: absolute;
-      left: 14px;
-      right: 14px;
-      bottom: 1px;
-      height: 2px;
-      background: transparent;
-    }
-    button.tab-btn:hover:not(:disabled) {
-      background: transparent;
-      border-color: transparent;
-      color: var(--text-primary);
-    }
-    .tab-btn.active { color: var(--text-primary); }
-    .tab-btn.active::after { background: var(--accent); }
-
-    .topbar-right {
-      display: flex;
-      align-items: center;
-      justify-content: flex-end;
-      gap: 8px;
-      min-width: 0;
-      justify-self: end;
-    }
-
-    .badge {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      font-family: var(--font-sans);
-      font-size: 11.5px;
-      font-weight: 600;
-      color: var(--text-secondary);
-      white-space: nowrap;
-    }
-
-    #hdr-license-tier {
-      font-family: var(--font-mono);
-      font-size: 10.5px;
-      color: var(--text-muted);
-    }
-
-    #hdr-status {
-      max-width: 330px;
-    }
-    #hdr-status.badge {
-      background: transparent;
-      border: 0;
-      padding: 0;
-      color: var(--text-secondary);
-    }
-    #hdr-status.running,
-    #hdr-status.starting { color: var(--success); }
-    #hdr-status.error { color: var(--danger); }
-
-    #hdr-status-text {
-      min-width: 0;
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }
-
-    .dot {
-      width: 6px;
-      height: 6px;
-      border-radius: 50%;
-      background: currentColor;
-      flex-shrink: 0;
-    }
-
-    #hdr-mode.badge {
-      background: transparent;
-      border: 0;
-      padding: 0;
-      font-family: var(--font-mono);
-      font-size: 11px;
-      font-weight: 600;
-      color: var(--text-muted);
-    }
-    #hdr-mode.badge.paper { color: var(--accent); }
-    #hdr-mode.badge.dry_run { color: var(--warning); }
-    #hdr-mode.badge.live { color: var(--danger); }
-
-    .sep { color: var(--text-muted); opacity: 0.75; }
-
-    /* ── Panels ─────────────────────────────────────────────────────────── */
-    .panel {
-      display: none;
-      flex: 1;
-      min-height: 0;
-      flex-direction: column;
-      gap: 12px;
-      overflow: hidden;
-    }
-    .panel.active { display: flex; }
-
-    .btn-group {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      flex-wrap: wrap;
-    }
-
-    button {
-      font-family: var(--font-sans);
-      font-size: 12.5px;
-      font-weight: 600;
-      border-radius: var(--radius-ctl);
-      padding: 8px 14px;
-      border: 1px solid var(--border-default);
-      background: var(--bg-surface);
-      color: var(--text-primary);
-      cursor: pointer;
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      gap: 6px;
-      white-space: nowrap;
-      flex-shrink: 0;
-      transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
-    }
-    button:hover:not(:disabled) {
-      background: var(--bg-hover);
-      border-color: var(--border-strong);
-    }
-    button:disabled {
-      background: var(--bg-elevated);
-      border-color: var(--border-subtle);
-      color: var(--text-muted);
-      cursor: not-allowed;
-    }
-    button:focus-visible,
-    input:focus-visible,
-    select:focus-visible,
-    .pair-card:focus-visible,
-    summary:focus-visible {
-      outline: 2px solid var(--accent);
-      outline-offset: 2px;
-    }
-
-    .btn-primary {
-      background: var(--accent);
-      border-color: var(--accent);
-      color: var(--accent-fg);
-    }
-    .btn-primary:hover:not(:disabled) {
-      background: var(--accent-hover);
-      border-color: var(--accent-hover);
-      color: var(--accent-fg);
-    }
-    .btn-primary:disabled {
-      background: var(--bg-elevated);
-      border-color: var(--border-subtle);
-      color: var(--text-muted);
-    }
-
-    .btn-accent {
-      background: var(--accent-subtle);
-      border-color: var(--accent-border);
-      color: var(--accent);
-    }
-    .btn-accent:hover:not(:disabled) {
-      background: var(--accent-subtle);
-      border-color: var(--accent);
-      color: var(--accent-hover);
-    }
-
-    .btn-danger {
-      background: var(--bg-surface);
-      border-color: var(--danger-border);
-      color: var(--danger);
-    }
-    .btn-danger:hover:not(:disabled) {
-      background: var(--danger-subtle);
-      border-color: var(--danger);
-      color: var(--danger);
-    }
-    .btn-danger:disabled {
-      background: var(--bg-elevated);
-      border-color: var(--border-subtle);
-      color: var(--text-muted);
-    }
-
-    .btn-quiet {
-      background: transparent;
-      border-color: transparent;
-      color: var(--text-secondary);
-      font-weight: 500;
-    }
-    .btn-quiet:hover:not(:disabled) {
-      background: var(--bg-elevated);
-      border-color: transparent;
-      color: var(--text-primary);
-    }
-
-    .btn-lg {
-      padding: 10px 18px;
-      font-size: 13.5px;
-    }
-    .btn-sm {
-      padding: 5px 10px;
-      font-size: 11.5px;
-      font-weight: 500;
-    }
-    .btn-sm.copied {
-      background: var(--success-subtle) !important;
-      border-color: var(--success-border) !important;
-      color: var(--success) !important;
-    }
-
-    .link-btn {
-      background: transparent;
-      border: 0;
-      padding: 3px 6px;
-      font-size: 11.5px;
-      font-weight: 600;
-      color: var(--accent);
-      cursor: pointer;
-      border-radius: var(--radius-ctl);
-    }
-    .link-btn:hover:not(:disabled) {
-      background: var(--accent-subtle);
-      border: 0;
-      color: var(--accent-hover);
-    }
-
-    .btn-link-danger {
-      background: transparent;
-      border-color: transparent;
-      color: var(--text-muted);
-      font-weight: 500;
-    }
-    .btn-link-danger:hover:not(:disabled) {
-      background: var(--danger-subtle);
-      border-color: var(--danger-border);
-      color: var(--danger);
-    }
-
-    /* ── Overview: single status card ───────────────────────────────────── */
-    .status-card {
-      background: var(--bg-surface);
-      border: 1px solid var(--border-subtle);
-      border-radius: var(--radius-card);
-      padding: 18px 22px 16px;
-      flex-shrink: 0;
-      min-width: 0;
-    }
-
-    .status-head {
-      display: flex;
-      align-items: flex-start;
-      justify-content: space-between;
-      gap: 20px;
-    }
-
-    .status-copy { min-width: 0; }
-
-    .hero-title {
-      font-size: 21px;
-      font-weight: 700;
-      letter-spacing: -0.02em;
-      color: var(--text-primary);
-      line-height: 1.2;
-    }
-
-    .hero-sub {
-      margin-top: 5px;
-      font-size: 12.5px;
-      color: var(--text-secondary);
-      max-width: 500px;
-    }
-
-    .quick-steps {
-      list-style: none;
-      display: grid;
-      grid-template-columns: repeat(3, minmax(0, 1fr));
-      gap: 10px;
-      margin-top: 11px;
-      padding: 8px 10px;
-      background: var(--bg-canvas);
-      border: 1px solid var(--border-subtle);
-      border-radius: var(--radius-ctl);
-    }
-    .quick-steps li {
-      display: flex;
-      align-items: flex-start;
-      gap: 7px;
-      font-size: 12px;
-      line-height: 1.4;
-      color: var(--text-secondary);
-      min-width: 0;
-    }
-    .quick-steps li strong { color: var(--text-primary); font-weight: 600; }
-    .quick-step-num {
-      display: inline-grid;
-      place-items: center;
-      width: 17px;
-      height: 17px;
-      border-radius: 50%;
-      background: var(--accent-subtle);
-      color: var(--accent);
-      font-family: var(--font-mono);
-      font-size: 10.5px;
-      font-weight: 700;
-      flex-shrink: 0;
-      margin-top: 1px;
-    }
-
-    .hero-actions {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      flex-wrap: wrap;
-    }
-
-    .status-body {
-      display: grid;
-      grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
-      gap: 28px;
-      align-items: center;
-      margin-top: 16px;
-      padding-top: 14px;
-      border-top: 1px solid var(--border-subtle);
-      min-width: 0;
-    }
-
-    .info-list {
-      display: flex;
-      flex-direction: column;
-      min-width: 0;
-      margin: 0;
-    }
-
-    .info-row {
-      display: grid;
-      grid-template-columns: 88px minmax(0, 1fr);
-      align-items: baseline;
-      gap: 12px;
-      padding: 4px 0;
-      min-width: 0;
-    }
-    .info-row dt {
-      font-size: 11.5px;
-      font-weight: 500;
-      color: var(--text-muted);
-    }
-    .info-row dd {
-      margin: 0;
-      font-family: var(--font-mono);
-      font-size: 12px;
-      font-weight: 600;
-      color: var(--text-primary);
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      font-variant-numeric: tabular-nums;
-    }
-
-    .dash-block {
-      min-width: 0;
-      padding-left: 24px;
-      border-left: 1px solid var(--border-subtle);
-    }
-    .dash-title {
-      font-size: 12.5px;
-      font-weight: 700;
-      color: var(--text-primary);
-    }
-    .dash-sub {
-      margin-top: 2px;
-      font-size: 11.5px;
-      color: var(--text-muted);
-    }
-    .dash-block .hero-actions { margin-top: 10px; }
-
-    /* Logs */
-    .log-card {
-      flex: 1;
-      min-height: 110px;
-      background: var(--bg-surface);
-      border: 1px solid var(--border-subtle);
-      border-radius: var(--radius-card);
-      display: flex;
-      flex-direction: column;
-      overflow: hidden;
-    }
-
-    .log-head {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      padding: 9px 16px;
-      border-bottom: 1px solid var(--border-subtle);
-      flex-shrink: 0;
-    }
-
-    .log-title {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      font-size: 12.5px;
-      font-weight: 700;
-      color: var(--text-primary);
-    }
-    #log-count {
-      font-family: var(--font-mono);
-      font-size: 10.5px;
-      font-weight: 500;
-      color: var(--text-muted);
-    }
-
-    .log-actions {
-      display: flex;
-      align-items: center;
-      gap: 4px;
-    }
-    .log-actions .btn-sm {
-      background: transparent;
-      border-color: transparent;
-      color: var(--text-muted);
-    }
-    .log-actions .btn-sm:hover:not(:disabled) {
-      background: var(--bg-elevated);
-      border-color: transparent;
-      color: var(--text-primary);
-    }
-
-    .log-body {
-      flex: 1;
-      min-height: 0;
-      overflow-y: auto;
-      overflow-x: hidden;
-      padding: 10px 16px 12px;
-      font-family: var(--font-mono);
-      font-size: 11.5px;
-      line-height: 1.65;
-      user-select: text;
-    }
-
-    .log-line {
-      white-space: pre-wrap;
-      word-break: break-all;
-      color: var(--text-secondary);
-      padding: 1px 0;
-    }
-    .log-tag { font-weight: 700; }
-    .log-tag.tag-ok { color: var(--success); }
-    .log-tag.tag-err { color: var(--danger); }
-    .log-tag.tag-warn { color: var(--warning); }
-    .log-empty {
-      color: var(--text-muted);
-      padding: 20px 0;
-      text-align: center;
-    }
-
-    /* ── Settings ───────────────────────────────────────────────────────── */
-    .settings-scroll {
-      flex: 1;
-      min-height: 0;
-      overflow-y: auto;
-      overflow-x: hidden;
-      padding-right: 4px;
-      display: flex;
-      flex-direction: column;
-      gap: 12px;
-    }
-
-    .settings-intro {
-      flex-shrink: 0;
-      padding: 0 2px;
-    }
-    .settings-title {
-      font-size: 18px;
-      font-weight: 700;
-      letter-spacing: -0.02em;
-      color: var(--text-primary);
-      line-height: 1.25;
-    }
-    .safety-note {
-      margin-top: 3px;
-      font-size: 11.5px;
-      color: var(--text-muted);
-      line-height: 1.45;
-    }
-
-    .setup-card {
-      background: var(--bg-surface);
-      border: 1px solid var(--border-subtle);
-      border-radius: var(--radius-card);
-      padding: 4px 20px 16px;
-      flex-shrink: 0;
-      min-width: 0;
-    }
-
-    .step {
-      padding: 13px 0;
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-      min-width: 0;
-    }
-    .step + .step { border-top: 1px solid var(--border-subtle); }
-
-    .step-head {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      flex-wrap: wrap;
-    }
-
-    .step-title {
-      font-size: 13px;
-      font-weight: 700;
-      color: var(--text-primary);
-    }
-
-    .pair-block {
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-      margin-top: 2px;
-      padding-top: 10px;
-      border-top: 1px dashed var(--border-subtle);
-      min-width: 0;
-    }
-
-    .help {
-      font-size: 11.5px;
-      color: var(--text-muted);
-      line-height: 1.45;
-      margin: 0;
-    }
-
-    .strategy-note {
-      font-size: 11.5px;
-      color: var(--text-secondary);
-      line-height: 1.45;
-      margin: 0;
-      padding: 8px 10px;
-      border: 1px solid var(--border-subtle);
-      border-radius: var(--radius-ctl);
-      background: var(--bg-surface);
-    }
-    .strategy-note strong {
-      color: var(--text-primary);
-      font-weight: 600;
-    }
-
-    /* Segmented option buttons */
-    .segmented { display: grid; gap: 8px; }
-    .segmented-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    .segmented-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-
-    .seg-btn {
-      display: flex;
-      flex-direction: column;
-      align-items: flex-start;
-      justify-content: center;
-      gap: 2px;
-      padding: 10px 12px;
-      border-radius: var(--radius-ctl);
-      border: 1px solid var(--border-subtle);
-      background: var(--bg-surface);
-      color: var(--text-primary);
-      cursor: pointer;
-      text-align: left;
-      white-space: normal;
-      font-weight: 600;
-      font-size: 12.5px;
-      line-height: 1.3;
-    }
-    .segmented-2 .seg-btn {
-      padding: 12px 15px;
-      font-size: 13.5px;
-    }
-    .seg-btn:hover {
-      border-color: var(--border-strong);
-      background: var(--bg-hover);
-    }
-    .seg-btn .seg-sub {
-      font-size: 11px;
-      font-weight: 400;
-      color: var(--text-muted);
-      line-height: 1.35;
-    }
-    .seg-btn.active,
-    .seg-btn.active:hover {
-      border-color: var(--accent);
-      background: var(--accent-subtle);
-      color: var(--accent-hover);
-    }
-    .seg-btn.active .seg-sub,
-    .seg-btn.active:hover .seg-sub { color: var(--accent); }
-
-    .live-confirm {
-      margin-top: 2px;
-      padding: 9px 12px;
-      background: var(--warning-subtle);
-      border: 1px solid var(--warning-border);
-      border-radius: var(--radius-ctl);
-    }
-    .live-confirm label { color: var(--text-primary); }
-    .mono-strong {
-      font-family: var(--font-mono);
-      font-size: 11px;
-      font-weight: 700;
-      color: var(--warning);
-    }
-
-    /* Pair picker */
-    .pair-actions { display: inline-flex; gap: 2px; }
-
-    .pair-grid {
-      display: grid;
-      grid-template-columns: repeat(4, minmax(0, 1fr));
-      gap: 6px;
-      min-width: 0;
-      max-height: 360px;
-      overflow-y: auto;
-      overflow-x: hidden;
-      overscroll-behavior: contain;
-      align-content: start;
-      padding-right: 4px;
-      scrollbar-gutter: stable;
-    }
-
-    .pair-scroll-hint {
-      margin: 2px 0 0;
-      font-size: 12px;
-      color: var(--text-muted);
-    }
-
-    .pair-card {
-      display: grid;
-      grid-template-columns: minmax(0, 1fr) auto;
-      grid-template-areas:
-        "top top"
-        "name rotate";
-      align-items: center;
-      column-gap: 8px;
-      row-gap: 3px;
-      padding: 7px 9px 6px;
-      border-radius: var(--radius-ctl);
-      border: 1px solid var(--border-subtle);
-      background: var(--bg-surface);
-      cursor: pointer;
-      min-width: 0;
-      transition: border-color 0.12s ease, background 0.12s ease;
-    }
-    .pair-card:hover {
-      border-color: var(--border-strong);
-      background: var(--bg-canvas);
-    }
-    .pair-card.selected {
-      border-color: var(--accent);
-      background: var(--accent-subtle);
-    }
-
-    .pair-top {
-      grid-area: top;
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      min-width: 0;
-      min-height: 18px;
-    }
-    .pair-ticker {
-      font-family: var(--font-mono);
-      font-size: 13px;
-      font-weight: 700;
-      color: var(--text-primary);
-      letter-spacing: 0.01em;
-    }
-    .pair-badge {
-      margin-left: auto;
-      font-size: 10px;
-      font-weight: 600;
-      color: var(--accent);
-      white-space: nowrap;
-    }
-    .pair-name {
-      grid-area: name;
-      font-size: 11px;
-      line-height: 1.35;
-      color: var(--text-muted);
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      min-height: 16px;
-    }
-    .pair-rotate {
-      grid-area: rotate;
-      display: flex;
-      align-items: center;
-      justify-content: flex-end;
-      gap: 4px;
-      font-size: 11px;
-      line-height: 1.35;
-      font-weight: 400;
-      color: var(--text-secondary);
-      cursor: pointer;
-      white-space: nowrap;
-    }
-    .pair-rotate input[type="checkbox"] {
-      width: 13px;
-      height: 13px;
-      margin: 0;
-      padding: 0;
-      accent-color: var(--accent);
-      cursor: pointer;
-      flex-shrink: 0;
-    }
-
-    .pair-summary {
-      font-size: 12px;
-      color: var(--text-secondary);
-      line-height: 1.45;
-      padding: 0 2px;
-      min-height: 18px;
-    }
-
-    /* Save row */
-    .save-row {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      flex-wrap: wrap;
-      padding-top: 14px;
-      border-top: 1px solid var(--border-subtle);
-    }
-    .save-row .btn-primary {
-      padding: 10px 26px;
-      font-size: 13.5px;
-      min-width: 150px;
-    }
-    .save-hint {
-      font-size: 11px;
-      color: var(--text-muted);
-    }
-
-    /* Advanced details */
-    details.adv {
-      background: var(--bg-surface);
-      border: 1px solid var(--border-subtle);
-      border-radius: var(--radius-card);
-      padding: 0 20px;
-      flex-shrink: 0;
-    }
-    details.adv > summary {
-      cursor: pointer;
-      padding: 13px 0;
-      font-size: 12.5px;
-      font-weight: 600;
-      color: var(--text-primary);
-      user-select: none;
-      border-radius: var(--radius-ctl);
-    }
-    details.adv > summary .summary-hint {
-      font-weight: 400;
-      font-size: 11.5px;
-      color: var(--text-muted);
-    }
-    details.adv[open] > summary { border-bottom: 1px solid var(--border-subtle); }
-
-    .adv-grid {
-      display: grid;
-      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-      gap: 0 28px;
-      padding-bottom: 8px;
-    }
-    .adv-col { min-width: 0; display: flex; flex-direction: column; }
-    .adv-section {
-      padding: 13px 0;
-      border-bottom: 1px solid var(--border-subtle);
-      display: flex;
-      flex-direction: column;
-      gap: 9px;
-      min-width: 0;
-    }
-    .adv-section:last-child { border-bottom: 0; }
-    .adv-head {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      flex-wrap: wrap;
-    }
-    .adv-title {
-      font-size: 12.5px;
-      font-weight: 700;
-      color: var(--text-primary);
-    }
-    .tag-soft {
-      font-size: 10.5px;
-      font-weight: 400;
-      color: var(--text-muted);
-    }
-
-    /* Form controls */
-    .field {
-      display: flex;
-      flex-direction: column;
-      gap: 5px;
-      min-width: 0;
-    }
-    .field-row {
-      display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 10px;
-    }
-    .field-3 {
-      display: grid;
-      grid-template-columns: repeat(3, minmax(0, 1fr));
-      gap: 8px;
-    }
-
-    label {
-      font-size: 11.5px;
-      font-weight: 500;
-      color: var(--text-secondary);
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      gap: 6px;
-      min-width: 0;
-    }
-    label .hint {
-      font-family: var(--font-mono);
-      font-size: 10.5px;
-      color: var(--text-muted);
-      white-space: nowrap;
-    }
-    label .hint-sec {
-      font-size: 10.5px;
-      font-weight: 500;
-      color: var(--success);
-      white-space: nowrap;
-    }
-
-    .input-wrap {
-      display: flex;
-      gap: 6px;
-      align-items: center;
-      min-width: 0;
-    }
-
-    input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]),
-    select:not(.native-hidden) {
-      width: 100%;
-      min-width: 0;
-      height: 34px;
-      background: var(--bg-surface);
-      border: 1px solid var(--border-default);
-      border-radius: var(--radius-ctl);
-      padding: 6px 10px;
-      color: var(--text-primary);
-      font-family: var(--font-mono);
-      font-size: 12px;
-      transition: border-color 0.12s ease;
-    }
-    input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):hover,
-    select:not(.native-hidden):hover {
-      border-color: var(--border-strong);
-    }
-    select:not(.native-hidden) {
-      font-family: var(--font-sans);
-      cursor: pointer;
-    }
-    input::placeholder { color: var(--text-muted); }
-    input:disabled {
-      background: var(--bg-elevated);
-      color: var(--text-muted);
-      cursor: not-allowed;
-    }
-
-    .native-hidden {
-      position: absolute;
-      width: 1px;
-      height: 1px;
-      opacity: 0;
-      padding: 0;
-      border: 0;
-      pointer-events: none;
-      overflow: hidden;
-      clip: rect(0 0 0 0);
-    }
-
-    /* Readiness checklist */
-    .checklist {
-      display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 4px 12px;
-      font-size: 11.5px;
-    }
-    .check-item {
-      display: flex;
-      align-items: flex-start;
-      gap: 7px;
-      color: var(--text-secondary);
-      padding: 2px 0;
-      min-width: 0;
-      line-height: 1.4;
-    }
-    .check-item.ok { color: var(--text-primary); }
-    .check-item.ok .chk-icon { color: var(--success); }
-    .check-item.fail .chk-icon { color: var(--warning); }
-    .chk-icon {
-      flex-shrink: 0;
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      padding-top: 2px;
-    }
-
-    /* Banner */
-    .banner {
-      padding: 0 14px;
-      max-height: 0;
-      opacity: 0;
-      overflow: hidden;
-      border-radius: var(--radius-ctl);
-      font-size: 12px;
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      flex-shrink: 0;
-      transition: max-height 0.25s ease, opacity 0.25s ease, padding 0.25s ease;
-    }
-    .banner.show {
-      max-height: 220px;
-      opacity: 1;
-      padding: 9px 14px;
-    }
-    #settings-banner-text {
-      min-width: 0;
-      overflow-wrap: anywhere;
-    }
-    .banner.ok {
-      background: var(--success-subtle);
-      border: 1px solid var(--success-border);
-      color: var(--success);
-    }
-    .banner.err {
-      background: var(--danger-subtle);
-      border: 1px solid var(--danger-border);
-      color: var(--danger);
-    }
-
-    /* Connectivity results */
-    .conn-list {
-      display: flex;
-      flex-direction: column;
-      min-width: 0;
-    }
-    .conn-item {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      padding: 6px 0;
-      border-bottom: 1px solid var(--border-subtle);
-      font-size: 11.5px;
-      min-width: 0;
-    }
-    .conn-item:last-child { border-bottom: 0; }
-    .conn-main {
-      display: flex;
-      align-items: center;
-      gap: 7px;
-      min-width: 0;
-      flex: 1;
-    }
-    .conn-dot {
-      width: 6px;
-      height: 6px;
-      border-radius: 50%;
-      flex-shrink: 0;
-      background: var(--text-muted);
-    }
-    .conn-item.ok .conn-dot { background: var(--success); }
-    .conn-item.fail .conn-dot { background: var(--danger); }
-    .conn-item.skipped .conn-dot { background: var(--text-muted); }
-    .conn-label {
-      font-family: var(--font-mono);
-      font-size: 10.5px;
-      font-weight: 600;
-      color: var(--text-primary);
-      flex-shrink: 0;
-    }
-    .conn-detail {
-      color: var(--text-secondary);
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-      min-width: 0;
-    }
-    .conn-meta {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      flex-shrink: 0;
-      font-family: var(--font-mono);
-      font-size: 10.5px;
-      color: var(--text-muted);
-      font-variant-numeric: tabular-nums;
-    }
-
-    /* Responsive */
-    @media (max-width: 860px) {
-      .app { padding: 12px 16px 14px; }
-      .status-head { flex-direction: column; gap: 14px; }
-      .status-body {
-        grid-template-columns: minmax(0, 1fr);
-        gap: 14px;
-      }
-      .dash-block {
-        padding-left: 0;
-        padding-top: 12px;
-        border-left: 0;
-        border-top: 1px solid var(--border-subtle);
-      }
-      .pair-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-      .adv-grid { grid-template-columns: minmax(0, 1fr); gap: 0; }
-      .quick-steps { grid-template-columns: minmax(0, 1fr); gap: 6px; }
-    }
-
-    @media (max-width: 620px) {
-      .topbar {
-        grid-template-columns: 1fr auto;
-        row-gap: 8px;
-      }
-      .tabs { grid-column: 1 / -1; justify-self: start; order: 3; }
-      .pair-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-      .field-row, .field-3, .checklist { grid-template-columns: minmax(0, 1fr); }
-      .conn-item { flex-direction: column; align-items: flex-start; }
-      .conn-detail { white-space: normal; word-break: break-word; }
-    }
-
-    ::-webkit-scrollbar { width: 6px; height: 6px; }
-    ::-webkit-scrollbar-track { background: transparent; }
-    ::-webkit-scrollbar-thumb { background: #c9d3ce; border-radius: 4px; }
-    ::-webkit-scrollbar-thumb:hover { background: #aebbb5; }
-    /* Readability floor: caption/help text >= 12px */
-    .badge, #hdr-license-tier, #hdr-mode.badge, .btn-sm, .link-btn, .info-row dt, .dash-sub,
-    #log-count, .log-body, .safety-note, .help, .seg-btn .seg-sub, .mono-strong,
-    .pair-badge, .pair-name, .pair-rotate, .save-hint, details.adv > summary .summary-hint,
-    .tag-soft, label, label .hint, label .hint-sec, .checklist, .conn-item, .conn-label, .conn-meta {
-      font-size: 12px;
-    }
   </style>
 </head>
 <body>
   <div class="app">
-    <!-- TOPBAR -->
-    <header class="topbar">
+    <aside class="sidebar" aria-label="Điều hướng và trạng thái">
       <div class="brand">
         <div class="brand-mark" aria-hidden="true">A</div>
-        <div class="brand-title">ATH Bot</div>
+        <div>
+          <div class="brand-title">ATH Bot</div>
+          <div class="brand-sub">Điều khiển an toàn</div>
+        </div>
       </div>
 
       <nav class="tabs" role="tablist" aria-label="Điều hướng chính">
         <button class="tab-btn active" role="tab" aria-selected="true" data-tab="control" id="tab-control">
-          <span>Tổng quan</span>
+          <svg class="tab-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/></svg><span>Tổng quan</span>
         </button>
         <button class="tab-btn" role="tab" aria-selected="false" data-tab="settings" id="tab-settings">
-          <span>Cài đặt</span>
+          <svg class="tab-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1.1-1.55 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09a1.7 1.7 0 0 0 1.55-1.1 1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34h.01a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.55 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87v.01a1.7 1.7 0 0 0 1.55 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1Z"/></svg><span>Cài đặt</span>
         </button>
       </nav>
 
-      <div class="topbar-right">
-        <span class="badge paper" id="hdr-license-tier" title="Bản đầy đủ" style="display:none">FULL</span>
+      <div class="side-spacer"></div>
+
+      <div class="side-status" aria-label="Trạng thái bot">
+        <div class="side-label">Trạng thái</div>
         <span class="badge stopped" id="hdr-status">
-          <span class="dot"></span>
-          <span class="badge paper" id="hdr-mode" title="Ví ảo, không dùng tiền thật">Mô phỏng (PAPER)</span>
-          <span class="sep" aria-hidden="true">·</span>
+          <span class="dot" aria-hidden="true"></span>
           <span id="hdr-status-text">Đã dừng</span>
         </span>
+        <span class="badge paper" id="hdr-mode" title="Ví ảo, không dùng tiền thật">Mô phỏng (PAPER)</span>
+        <span class="badge paper" id="hdr-license-tier" title="Bản đầy đủ" style="display:none">FULL</span>
       </div>
-    </header>
 
-    <!-- TAB 1: TỔNG QUAN -->
-    <main class="panel active" id="panel-control" role="tabpanel">
-      <section class="status-card" aria-label="Tình trạng bot">
-        <div class="status-head">
-          <div class="status-copy">
-            <h1 class="hero-title" id="hero-title">Bot đã dừng</h1>
-            <p class="hero-sub" id="hero-sub">Bấm “Bắt đầu bot” để chạy. Mặc định ở chế độ Mô phỏng (PAPER) — ví ảo, không dùng tiền thật.</p>
-            <span id="kpi-status" hidden></span>
+      <div class="side-foot"><span>ATH Bot</span><strong>v5.2.0</strong></div>
+    </aside>
+
+    <div class="workspace">
+      <!-- TAB 1: TỔNG QUAN -->
+      <main class="panel active" id="panel-control" role="tabpanel">
+        <div class="page-head">
+          <div>
+            <div class="page-eyebrow">Tổng quan</div>
+            <h1 class="page-title">Trung tâm điều khiển</h1>
           </div>
-          <div class="hero-actions">
-            <button class="btn-primary btn-lg" id="btn-start">Bắt đầu bot</button>
+          <div class="page-actions">
+            <button class="btn-primary btn-xl" id="btn-start">Bắt đầu bot</button>
             <button class="btn-danger" id="btn-stop" disabled>Dừng</button>
-            <button id="btn-restart">Khởi động lại</button>
+            <button class="btn-quiet" id="btn-restart">Khởi động lại</button>
           </div>
         </div>
 
-        <ol class="quick-steps" id="quick-steps" aria-label="Bắt đầu trong 3 bước">
-          <li><span class="quick-step-num" aria-hidden="true">1</span><span><strong>Chọn mạng, cặp &amp; chế độ</strong> ở tab Cài đặt (mặc định Mô phỏng — PAPER: ví ảo, không dùng tiền thật) rồi bấm Lưu thay đổi.</span></li>
-          <li><span class="quick-step-num" aria-hidden="true">2</span><span><strong>Bấm Bắt đầu bot</strong> để khởi động.</span></li>
-          <li><span class="quick-step-num" aria-hidden="true">3</span><span><strong>Bấm Mở Dashboard</strong> — app tự đăng nhập bằng mã kết nối một lần.</span></li>
-        </ol>
-
-        <div class="status-body">
-          <dl class="info-list" aria-label="Thông tin nhanh">
-            <div class="info-row">
-              <dt>Mạng</dt>
-              <dd id="kpi-network">Arbitrum One</dd>
+        <section class="hero-card" aria-label="Tình trạng bot">
+          <div class="hero-main">
+            <div class="status-copy">
+              <div class="hero-pill" id="hero-pill"><span class="dot" aria-hidden="true"></span><span id="hero-pill-text">Sẵn sàng</span></div>
+              <h2 class="hero-title" id="hero-title">Bot đã dừng</h2>
+              <p class="hero-sub" id="hero-sub">Bấm “Bắt đầu bot” để chạy ở chế độ Mô phỏng (PAPER) — ví ảo, không dùng tiền thật.</p>
+              <span id="kpi-status" hidden></span>
             </div>
-            <div class="info-row">
-              <dt>Chế độ</dt>
-              <dd id="kpi-mode" title="Ví ảo, không dùng tiền thật">Mô phỏng (PAPER)</dd>
-            </div>
-            <div class="info-row">
-              <dt>Dashboard</dt>
-              <dd id="kpi-port">127.0.0.1:8787</dd>
-            </div>
-            <div class="info-row">
-              <dt>Ví</dt>
-              <dd id="kpi-wallet" title="">(Chưa cấu hình)</dd>
-            </div>
-          </dl>
-
-          <div class="dash-block">
-            <div class="dash-title">Bảng điều khiển</div>
-            <div class="dash-sub">Tự đăng nhập bằng mã kết nối một lần, không cần dán thủ công.</div>
-            <div class="hero-actions">
-              <button class="btn-accent" id="btn-dashboard" disabled title="Bấm “Bắt đầu bot” trước khi mở Dashboard">Mở Dashboard</button>
-              <button class="btn-sm btn-quiet" id="btn-copy-api-token" disabled title="Bấm “Bắt đầu bot” trước khi chép mã kết nối">Chép mã kết nối</button>
-            </div>
-            <p class="help" id="dash-actions-help">Hai nút này sẽ bật sau khi bot chạy.</p>
           </div>
-        </div>
-      </section>
 
-      <section class="log-card" aria-label="Nhật ký hoạt động">
-        <div class="log-head">
-          <div class="log-title">
-            <span>Nhật ký</span>
-            <span id="log-count">0 / 400</span>
+          <div class="meta-grid" aria-label="Thông tin nhanh">
+            <div class="meta-tile"><span>Mạng</span><strong id="kpi-network">Arbitrum One</strong></div>
+            <div class="meta-tile"><span>Chế độ</span><strong id="kpi-mode" title="Ví ảo, không dùng tiền thật">Mô phỏng (PAPER)</strong></div>
+            <div class="meta-tile"><span>Dashboard</span><strong id="kpi-port">127.0.0.1:8787</strong></div>
+            <div class="meta-tile" id="wallet-tile"><span>Ví</span><strong id="kpi-wallet" title="">(Chưa cấu hình)</strong></div>
           </div>
-          <div class="log-actions">
+
+          <p class="hero-tip">Có thể đổi mạng, chế độ và cặp hiển thị trong tab Cài đặt.</p>
+        </section>
+
+        <section class="dash-card" aria-label="Bảng điều khiển">
+          <div class="dash-copy">
+            <div class="dash-title">Bảng điều khiển phân tích</div>
+            <div class="dash-sub">Tự đăng nhập bằng mã kết nối một lần — xem tài sản, rổ xoay vòng, biểu đồ và kiểm thử lịch sử.</div>
+          </div>
+          <div class="dash-actions">
+            <button class="btn-primary btn-lg" id="btn-dashboard" disabled title="Bấm “Bắt đầu bot” trước khi mở Dashboard">Mở Dashboard</button>
+            <button class="btn-quiet" id="btn-copy-api-token" disabled title="Bấm “Bắt đầu bot” trước khi chép mã kết nối">Chép mã kết nối</button>
+          </div>
+          <p class="help" id="dash-actions-help">Hai nút này sẽ bật sau khi bot chạy.</p>
+        </section>
+
+        <details class="log-card" id="log-details">
+          <summary>
+            <span class="log-title">Nhật ký hoạt động <span id="log-count">0 / 400</span></span>
+          </summary>
+          <div class="log-tools">
             <button class="btn-sm" id="btn-autoscroll" data-on="1">Tự cuộn: Bật</button>
             <button class="btn-sm" id="btn-clear-logs">Xoá màn hình</button>
           </div>
-        </div>
-        <div class="log-body" id="log-container">
-          <div class="log-empty">Chưa có nhật ký. Bấm “Bắt đầu bot” để chạy tiến trình.</div>
-        </div>
-      </section>
-    </main>
+          <div class="log-body" id="log-container">
+            <div class="log-empty">Chưa có nhật ký. Bấm “Bắt đầu bot” để chạy tiến trình.</div>
+          </div>
+        </details>
+      </main>
 
-    <!-- TAB 2: CÀI ĐẶT -->
-    <section class="panel" id="panel-settings" role="tabpanel">
-      <div class="banner" id="settings-banner" role="status">
-        <span id="settings-banner-text"></span>
-      </div>
-
-      <div class="settings-scroll">
-        <div class="settings-intro">
-          <h2 class="settings-title">Cài đặt</h2>
-          <p class="safety-note">Chỉ giao dịch các cặp trong danh sách đã kiểm duyệt. Mặc định chạy Mô phỏng (PAPER) — ví ảo, không dùng tiền thật.</p>
+      <!-- TAB 2: CÀI ĐẶT -->
+      <section class="panel" id="panel-settings" role="tabpanel">
+        <div class="banner" id="settings-banner" role="status">
+          <span id="settings-banner-text"></span>
         </div>
 
-        <!-- MAIN SETUP: 3 bước theo onboarding -->
-        <div class="setup-card">
-          <div class="step">
-            <div class="step-title" id="network-label">1 · Mạng &amp; cặp giao dịch</div>
-            <select id="in-network" class="native-hidden" tabindex="-1" aria-hidden="true">
-              <option value="Solana">Solana</option>
-              <option value="Arbitrum One" selected>Arbitrum One</option>
-            </select>
-            <div class="segmented segmented-2" id="network-buttons" role="radiogroup" aria-labelledby="network-label"></div>
-            <p class="help" id="network-help"></p>
-            <div class="pair-block">
-              <div class="step-head">
-                <div class="step-title" id="pair-label">Cặp chính &amp; cặp theo dõi/đối soát</div>
-                <div class="pair-actions">
-                  <button type="button" class="link-btn" id="pair-all" title="Chọn tất cả cặp trong allowlist của mạng">Chọn tất cả</button>
-                  <button type="button" class="link-btn" id="pair-none" title="Bỏ tick tất cả cặp theo dõi/đối soát">Bỏ chọn hết</button>
+        <div class="settings-scroll">
+          <div class="settings-intro">
+            <div class="page-eyebrow">Cài đặt</div>
+            <h2 class="page-title">Thiết lập trong 3 bước</h2>
+            <p class="safety-note">Mặc định an toàn: Mô phỏng (PAPER) — ví ảo, không dùng tiền thật. Bạn chỉ cần chọn mạng, chế độ rồi chọn cặp hiển thị.</p>
+          </div>
+
+          <div class="setup-card">
+            <div class="setup-step">
+              <div class="step-index" aria-hidden="true">1</div>
+              <div class="step">
+                <div class="step-title" id="network-label">Chọn mạng</div>
+                <select id="in-network" class="native-hidden" tabindex="-1" aria-hidden="true">
+                  <option value="Solana">Solana</option>
+                  <option value="Arbitrum One" selected>Arbitrum One</option>
+                </select>
+                <div class="segmented segmented-2" id="network-buttons" role="radiogroup" aria-labelledby="network-label"></div>
+                <p class="help" id="network-help"></p>
+              </div>
+            </div>
+
+            <div class="setup-step">
+              <div class="step-index" aria-hidden="true">2</div>
+              <div class="step">
+                <div class="step-title" id="mode-label">Chế độ chạy</div>
+                <select id="in-mode" class="native-hidden" tabindex="-1" aria-hidden="true">
+                  <option value="PAPER">Mô phỏng (PAPER) — ví ảo, không dùng tiền thật</option>
+                  <option value="DRY_RUN">Chạy thử (DRY_RUN) — tính toán/không gửi lệnh thật</option>
+                  <option value="LIVE">Tiền thật (LIVE) — cần khoá riêng + xác nhận</option>
+                </select>
+                <div class="segmented segmented-3" id="mode-buttons" role="radiogroup" aria-labelledby="mode-label"></div>
+                <div class="field live-confirm" id="live-confirm-wrap" style="display:none">
+                  <label for="in-confirm">
+                    <span>Xác nhận chạy Tiền thật (LIVE) — gõ <span class="mono-strong">CONFIRM_LIVE</span></span>
+                  </label>
+                  <input id="in-confirm" type="text" placeholder="CONFIRM_LIVE" autocomplete="off" spellcheck="false" />
                 </div>
               </div>
-              <p class="help">Bấm thẻ để chọn <strong>cặp chính</strong> (cặp hiển thị trên biểu đồ). Tick <strong>Theo dõi/đối soát</strong> để chọn các cặp hiển thị/quét/đối soát trên Dashboard — <strong>không phải tất cả đều được vào lệnh</strong>: rổ tín hiệu xoay vòng do chiến lược quyết định (mặc định Gói Crypto + Tech), bot chỉ thực thi các cặp thuộc rổ hiện tại; tín hiệu/cặp còn lại chỉ theo dõi và được bỏ qua an toàn.</p>
-              <div class="pair-grid" id="pair-grid" role="group" aria-labelledby="pair-label"></div>
-              <p class="help pair-scroll-hint" id="pair-grid-hint">Danh sách có thể cuộn để xem đủ các cặp được phép.</p>
-              <div class="pair-summary" id="pair-summary" aria-live="polite"></div>
-              <input id="in-v3-trading-pair" type="hidden" value="ETH-USDT" />
-              <input id="in-enabled-pairs" type="hidden" value="" />
             </div>
-          </div>
 
-          <div class="step">
-            <div class="step-title" id="mode-label">2 · Chế độ chạy</div>
-            <select id="in-mode" class="native-hidden" tabindex="-1" aria-hidden="true">
-              <option value="PAPER">Mô phỏng (PAPER) — ví ảo, không dùng tiền thật</option>
-              <option value="DRY_RUN">Chạy thử (DRY_RUN) — tính toán/không gửi lệnh thật</option>
-              <option value="LIVE">Tiền thật (LIVE) — cần khoá riêng + xác nhận</option>
-            </select>
-            <div class="segmented segmented-3" id="mode-buttons" role="radiogroup" aria-labelledby="mode-label"></div>
-            <div class="field live-confirm" id="live-confirm-wrap" style="display:none">
-              <label for="in-confirm">
-                <span>Xác nhận chạy Tiền thật (LIVE) — gõ <span class="mono-strong">CONFIRM_LIVE</span></span>
-              </label>
-              <input id="in-confirm" type="text" placeholder="CONFIRM_LIVE" autocomplete="off" spellcheck="false" />
+            <div class="setup-step">
+              <div class="step-index" aria-hidden="true">3</div>
+              <div class="step">
+                <div class="step-head">
+                  <div class="step-title" id="pair-label">Cặp hiển thị chính</div>
+                </div>
+                <p class="help">Chỉ là cặp mở đầu trên Dashboard — bot vẫn tự xoay vòng rổ tín hiệu, không cần tự chọn tất cả cặp.</p>
+                <div class="pair-block">
+                  <div class="pair-grid" id="pair-grid" role="group" aria-labelledby="pair-label"></div>
+                  <div class="pair-summary" id="pair-summary" aria-live="polite"></div>
+                  <details class="watch-fold">
+                    <summary>
+                      <span>Tùy chọn nâng cao: cặp theo dõi / đối soát <span class="summary-hint">không bắt buộc</span></span>
+                    </summary>
+                    <div class="watch-body">
+                      <p class="help">Các cặp này chỉ dùng để hiển thị/quét/đối soát trên Dashboard; chiến lược vẫn quyết định rổ vào lệnh thực tế.</p>
+                      <div class="pair-actions">
+                        <button type="button" class="link-btn" id="pair-all" title="Chọn tất cả cặp trong allowlist của mạng">Chọn tất cả</button>
+                        <button type="button" class="link-btn" id="pair-none" title="Bỏ tick tất cả cặp theo dõi/đối soát">Bỏ chọn hết</button>
+                      </div>
+                      <div class="pair-grid pair-grid-advanced" id="pair-grid-advanced" role="group" aria-label="Cặp theo dõi/đối soát"></div>
+                    </div>
+                  </details>
+                  <input id="in-v3-trading-pair" type="hidden" value="ETH-USDT" />
+                  <input id="in-enabled-pairs" type="hidden" value="" />
+                </div>
+              </div>
             </div>
-          </div>
 
-          <div class="save-row">
-            <button type="button" class="btn-primary" id="btn-save-env">Lưu thay đổi</button>
-            <button type="button" class="btn-quiet" id="btn-reload-env">Tải lại</button>
-            <span class="save-hint">Lưu thay đổi → mở tab Tổng quan bấm “Bắt đầu bot” rồi “Mở Dashboard”.</span>
           </div>
-        </div>
 
         <!-- ADVANCED (collapsed by default) -->
         <details class="adv">
@@ -1604,8 +1011,14 @@
             </div>
           </div>
         </details>
-      </div>
-    </section>
+        </div>
+        <div class="save-row save-bar">
+          <button type="button" class="btn-primary" id="btn-save-env">Lưu thay đổi</button>
+          <button type="button" class="btn-quiet" id="btn-reload-env">Tải lại</button>
+          <span class="save-hint" id="save-hint">Sau khi lưu, quay lại Tổng quan bấm “Bắt đầu bot”.</span>
+        </div>
+      </section>
+    </div>
   </div>
   <script>
     const MASK = "••••••••";
@@ -1755,10 +1168,10 @@
     function networkPairModelNote(net) {
       if (net === "Solana") {
         const count = pairCatalogForNetwork(net).length;
-        return `mạng Solana có ${count} cặp trong danh sách được phép, nhưng chiến lược chỉ thực thi các cặp thuộc rổ tín hiệu xoay vòng hiện tại; cặp còn lại chỉ theo dõi/đối soát`;
+        return `${count} cặp được phép, chiến lược chỉ chọn một phần rổ để giao dịch`;
       }
-      const tickers = pairCatalogForNetwork(net).map((p) => p.ticker).join("/");
-      return `trên ${net} chỉ thực thi ${tickers || "các cặp được phép"}; tín hiệu khác được bỏ qua an toàn`;
+      const tickers = pairCatalogForNetwork(net).map((p) => p.ticker).join(" và ");
+      return `chỉ thực thi ${tickers || "các cặp được phép"}`;
     }
 
     function renderNetworkButtons() {
@@ -1767,8 +1180,8 @@
       const solanaCount = pairCatalogForNetwork("Solana").length;
       box.innerHTML = "";
       [
-        { value: "Solana", title: "Solana", sub: `${solanaCount} cặp được phép · rổ tín hiệu tự chọn` },
-        { value: "Arbitrum One", title: "Arbitrum One", sub: "ETH · BTC" }
+        { value: "Solana", icon: "S", title: "Solana", sub: `${solanaCount} cặp được phép · rổ tín hiệu tự chọn` },
+        { value: "Arbitrum One", icon: "A", title: "Arbitrum One", sub: "ETH và BTC · 2 cặp được phép" }
       ].forEach((opt) => {
         const b = document.createElement("button");
         b.type = "button";
@@ -1777,12 +1190,22 @@
         b.setAttribute("aria-checked", opt.value === cur ? "true" : "false");
         b.title = `${opt.title} — ${opt.sub}`;
         b.setAttribute("aria-label", `${opt.title} — ${opt.sub}`);
-        const t = document.createElement("span");
-        t.textContent = opt.title;
-        const s = document.createElement("span");
-        s.className = "seg-sub";
-        s.textContent = opt.sub;
-        b.append(t, s);
+        const top = document.createElement("span");
+        top.className = "seg-top";
+        const icon = document.createElement("span");
+        icon.className = "seg-icon";
+        icon.textContent = opt.icon;
+        const title = document.createElement("span");
+        title.className = "seg-title";
+        title.textContent = opt.title;
+        const radio = document.createElement("span");
+        radio.className = "seg-radio";
+        radio.setAttribute("aria-hidden", "true");
+        top.append(icon, title, radio);
+        const sub = document.createElement("span");
+        sub.className = "seg-sub";
+        sub.textContent = opt.sub;
+        b.append(top, sub);
         b.addEventListener("click", () => {
           if (document.getElementById("in-network").value === opt.value) return;
           document.getElementById("in-network").value = opt.value;
@@ -1794,31 +1217,50 @@
       });
       const help = document.getElementById("network-help");
       if (help) {
-        help.textContent = `Bot chỉ thực thi các cặp được phép — ${networkPairModelNote(cur)}; tín hiệu không có cặp thực thi được bỏ qua an toàn.`;
+        help.textContent = `Bot chỉ vào lệnh các cặp trong rổ tín hiệu — ${networkPairModelNote(cur)}.`;
       }
     }
     function renderModeButtons() {
       const box = document.getElementById("mode-buttons");
       const cur = document.getElementById("in-mode").value;
+      const icons = { PAPER: "P", DRY_RUN: "D", LIVE: "L" };
+      const shortTitle = { PAPER: "Mô phỏng", DRY_RUN: "Chạy thử", LIVE: "Tiền thật" };
+      const shortSub = {
+        PAPER: "PAPER · Ví ảo, không dùng tiền thật",
+        DRY_RUN: "DRY_RUN · Tính toán, không gửi lệnh thật",
+        LIVE: "LIVE · Cần khoá riêng + xác nhận"
+      };
       box.innerHTML = "";
       Object.entries(MODE_META).map(([value, meta]) => ({
         value,
-        title: meta.label,
-        sub: meta.sub
+        icon: icons[value] || "•",
+        title: shortTitle[value] || meta.label,
+        sub: shortSub[value] || meta.sub,
+        fullLabel: meta.label
       })).forEach((opt) => {
         const b = document.createElement("button");
         b.type = "button";
         b.className = "seg-btn" + (opt.value === cur ? " active" : "");
         b.setAttribute("role", "radio");
         b.setAttribute("aria-checked", opt.value === cur ? "true" : "false");
-        b.title = `${opt.title} — ${opt.sub}`;
-        b.setAttribute("aria-label", `${opt.title} — ${opt.sub}`);
-        const t = document.createElement("span");
-        t.textContent = opt.title;
-        const s = document.createElement("span");
-        s.className = "seg-sub";
-        s.textContent = opt.sub;
-        b.append(t, s);
+        b.title = `${opt.fullLabel} — ${opt.sub}`;
+        b.setAttribute("aria-label", `${opt.fullLabel} — ${opt.sub}`);
+        const top = document.createElement("span");
+        top.className = "seg-top";
+        const icon = document.createElement("span");
+        icon.className = "seg-icon";
+        icon.textContent = opt.icon;
+        const title = document.createElement("span");
+        title.className = "seg-title";
+        title.textContent = opt.title;
+        const radio = document.createElement("span");
+        radio.className = "seg-radio";
+        radio.setAttribute("aria-hidden", "true");
+        top.append(icon, title, radio);
+        const sub = document.createElement("span");
+        sub.className = "seg-sub";
+        sub.textContent = opt.sub;
+        b.append(top, sub);
         b.addEventListener("click", () => {
           if (document.getElementById("in-mode").value === opt.value) return;
           document.getElementById("in-mode").value = opt.value;
@@ -1838,47 +1280,73 @@
         return item ? item.ticker : pair.replace("-USDT", "");
       };
       const mainTicker = tickerFor(main);
-      const rotLabels = parseEnabledPairs()
-        .filter((pair) => available.includes(pair))
-        .map(tickerFor);
-      const modelNote = `Rổ tín hiệu xoay vòng do chiến lược quyết định (Gói Crypto + Tech mặc định; ${networkPairModelNote(net)})`;
-      summary.textContent = rotLabels.length > 0
-        ? `Cặp chính: ${mainTicker} · Đang theo dõi/đối soát (${rotLabels.length}): ${rotLabels.join(", ")} · ${modelNote}.`
-        : `Cặp chính: ${mainTicker} · Chưa tick cặp theo dõi/đối soát nào · ${modelNote}.`;
+      summary.textContent = `Cặp hiển thị chính: ${mainTicker}`;
     }
+
     function renderPairPicker() {
       const net = document.getElementById("in-network").value || "Arbitrum One";
       const main = document.getElementById("in-v3-trading-pair").value;
       const enabled = parseEnabledPairs();
       const grid = document.getElementById("pair-grid");
+      const advGrid = document.getElementById("pair-grid-advanced");
       if (!grid) return;
       grid.innerHTML = "";
+      if (advGrid) advGrid.innerHTML = "";
+      const selectMain = (pair) => {
+        document.getElementById("in-v3-trading-pair").value = pair;
+        renderPairPicker();
+        updateChecklist();
+      };
       pairCatalogForNetwork(net).forEach((p) => {
-        const card = document.createElement("div");
-        card.className = "pair-card" + (p.pair === main ? " selected" : "");
-        card.setAttribute("role", "button");
-        card.setAttribute("tabindex", "0");
-        card.setAttribute("aria-pressed", p.pair === main ? "true" : "false");
-        card.setAttribute("aria-label", `${p.ticker} — chọn làm cặp chính (cặp hiển thị)`);
+        const isSelected = p.pair === main;
+        const card = document.createElement("button");
+        card.type = "button";
+        card.className = "pair-card" + (isSelected ? " selected" : "");
+        card.setAttribute("aria-pressed", isSelected ? "true" : "false");
+        card.setAttribute("aria-label", `${p.ticker} — chọn làm cặp hiển thị chính`);
+        card.title = `${p.name} — chọn làm cặp hiển thị chính (bot vẫn xoay vòng rổ tín hiệu)`;
         card.dataset.pair = p.pair;
-
-        const top = document.createElement("div");
-        top.className = "pair-top";
+        const dot = document.createElement("span");
+        dot.className = "pair-dot";
+        dot.style.background = p.color;
+        const mainBox = document.createElement("span");
+        mainBox.className = "pair-main";
         const ticker = document.createElement("span");
         ticker.className = "pair-ticker";
         ticker.textContent = p.ticker;
-        top.appendChild(ticker);
-        if (p.pair === main) {
-          const badge = document.createElement("span");
-          badge.className = "pair-badge";
-          badge.textContent = "Cặp chính";
-          top.appendChild(badge);
-        }
-
-        const name = document.createElement("div");
+        const name = document.createElement("span");
         name.className = "pair-name";
         name.textContent = p.name;
+        mainBox.append(ticker, name);
+        const check = document.createElement("span");
+        check.className = "pair-check";
+        check.textContent = "✓";
+        card.append(dot, mainBox, check);
+        card.addEventListener("click", () => selectMain(p.pair));
+        grid.appendChild(card);
 
+        if (!advGrid) return;
+        const adv = document.createElement("div");
+        adv.className = "pair-card pair-card-adv" + (isSelected ? " selected" : "");
+        adv.setAttribute("role", "button");
+        adv.setAttribute("tabindex", "0");
+        adv.setAttribute("aria-pressed", isSelected ? "true" : "false");
+        adv.setAttribute("aria-label", `${p.ticker} — chọn cặp hiển thị hoặc bật theo dõi/đối soát`);
+        const advTop = document.createElement("div");
+        advTop.className = "pair-top";
+        const advTicker = document.createElement("span");
+        advTicker.className = "pair-ticker";
+        advTicker.textContent = p.ticker;
+        advTop.appendChild(advTicker);
+        if (isSelected) {
+          const badge = document.createElement("span");
+          badge.className = "pair-badge";
+          badge.textContent = "Cặp hiển thị";
+          advTop.appendChild(badge);
+        }
+        const advName = document.createElement("div");
+        advName.className = "pair-name";
+        advName.textContent = p.name;
         const rotate = document.createElement("label");
         rotate.className = "pair-rotate";
         const cb = document.createElement("input");
@@ -1896,26 +1364,19 @@
           updateChecklist();
         });
         const rotateText = document.createElement("span");
-        rotateText.textContent = "Theo dõi/đối soát";
+        rotateText.textContent = "Theo dõi";
         rotate.append(cb, rotateText);
         rotate.addEventListener("click", (e) => e.stopPropagation());
-
-        const selectMain = () => {
-          document.getElementById("in-v3-trading-pair").value = p.pair;
-          renderPairPicker();
-          updateChecklist();
-        };
-        card.addEventListener("click", selectMain);
-        card.addEventListener("keydown", (e) => {
-          if (e.target !== card) return;
+        adv.addEventListener("click", () => selectMain(p.pair));
+        adv.addEventListener("keydown", (e) => {
+          if (e.target !== adv) return;
           if (e.key === "Enter" || e.key === " ") {
             e.preventDefault();
-            selectMain();
+            selectMain(p.pair);
           }
         });
-
-        card.append(top, name, rotate);
-        grid.appendChild(card);
+        adv.append(advTop, advName, rotate);
+        advGrid.appendChild(adv);
       });
       renderPairSummary();
     }
@@ -2367,11 +1828,20 @@
 
       const heroTitle = document.getElementById("hero-title");
       const heroSub = document.getElementById("hero-sub");
+      const heroPill = document.getElementById("hero-pill");
+      const heroPillText = document.getElementById("hero-pill-text");
       if (heroTitle) {
         heroTitle.textContent =
           payload.status === "running" ? "Bot đang chạy" :
           payload.status === "starting" ? "Đang khởi động…" :
           payload.status === "error" ? "Bot gặp lỗi" : "Bot đã dừng";
+      }
+      if (heroPill && heroPillText) {
+        heroPill.className = `hero-pill ${payload.status}`;
+        heroPillText.textContent =
+          payload.status === "running" ? "Đang hoạt động" :
+          payload.status === "starting" ? "Đang khởi động" :
+          payload.status === "error" ? "Cần xử lý" : "Sẵn sàng";
       }
       const meta = modeMeta(payload.mode);
       if (heroSub) {
@@ -2382,12 +1852,16 @@
               ? "Đang Chạy thử (DRY_RUN) — tính toán, không gửi lệnh thật."
               : "Đang chạy Mô phỏng (PAPER) — ví ảo, không dùng tiền thật.";
         heroSub.textContent =
-          payload.status === "running" || payload.status === "starting"
+          payload.status === "running"
             ? modeNote
-            : payload.status === "error"
-              ? "Gặp lỗi — xem nhật ký bên dưới hoặc kiểm tra lại cài đặt."
-              : "Bấm “Bắt đầu bot” để chạy. Mặc định ở chế độ Mô phỏng (PAPER) — ví ảo, không dùng tiền thật.";
+            : payload.status === "starting"
+              ? "Đang khởi động — chờ bot sẵn sàng rồi mở Dashboard."
+              : payload.status === "error"
+                ? "Gặp lỗi — mở “Nhật ký hoạt động” bên dưới hoặc kiểm tra lại cài đặt."
+                : "Bấm “Bắt đầu bot” để chạy ở chế độ Mô phỏng (PAPER) — ví ảo, không dùng tiền thật.";
       }
+      const logDetails = document.getElementById("log-details");
+      if (payload.status === "error" && logDetails && !logDetails.open) logDetails.open = true;
 
       const hdrMode = document.getElementById("hdr-mode");
       hdrMode.className = `badge ${String(payload.mode || "PAPER").toLowerCase()}`;
@@ -2415,29 +1889,42 @@
       const kpiWallet = document.getElementById("kpi-wallet");
       kpiWallet.textContent = shortenWallet(state.wallet);
       kpiWallet.title = state.wallet || "(Chưa cấu hình)";
+      const walletTile = document.getElementById("wallet-tile");
+      if (walletTile) walletTile.style.display = (!state.wallet && payload.mode !== "LIVE") ? "none" : "";
 
-      const isRunningOrStarting = payload.status === "running" || payload.status === "starting";
+      const isRunning = payload.status === "running";
+      const isRunningOrStarting = isRunning || payload.status === "starting";
       document.getElementById("btn-start").disabled = isRunningOrStarting;
       document.getElementById("btn-stop").disabled = !isRunningOrStarting;
       const dashBtn = document.getElementById("btn-dashboard");
       if (dashBtn) {
-        dashBtn.disabled = !isRunningOrStarting;
-        dashBtn.title = isRunningOrStarting
+        dashBtn.disabled = !isRunning;
+        dashBtn.title = isRunning
           ? "Mở Dashboard (tự đăng nhập bằng mã kết nối một lần)"
-          : "Bấm “Bắt đầu bot” trước khi mở Dashboard";
+          : payload.status === "starting"
+            ? "Đang khởi động — chờ sẵn sàng rồi mở Dashboard"
+            : "Bấm “Bắt đầu bot” trước khi mở Dashboard";
       }
       const copyTokenBtn = document.getElementById("btn-copy-api-token");
       if (copyTokenBtn) {
-        copyTokenBtn.disabled = !isRunningOrStarting;
-        copyTokenBtn.title = isRunningOrStarting
+        copyTokenBtn.disabled = !isRunning;
+        copyTokenBtn.title = isRunning
           ? "Sao chép mã kết nối để dán vào Dashboard"
           : "Bấm “Bắt đầu bot” trước khi chép mã kết nối";
       }
       const dashActionsHelp = document.getElementById("dash-actions-help");
       if (dashActionsHelp) {
-        dashActionsHelp.textContent = isRunningOrStarting
+        dashActionsHelp.textContent = isRunning
           ? "Bot đang chạy — bấm “Mở Dashboard” để tự đăng nhập."
-          : "Hai nút này sẽ bật sau khi bot chạy.";
+          : payload.status === "starting"
+            ? "Bot đang khởi động — chờ sẵn sàng rồi mở Dashboard."
+            : "Hai nút này sẽ bật sau khi bot chạy.";
+      }
+      const saveHint = document.getElementById("save-hint");
+      if (saveHint) {
+        saveHint.textContent = isRunningOrStarting
+          ? "Đã lưu? Quay lại Tổng quan bấm “Khởi động lại” để áp dụng."
+          : "Sau khi lưu, quay lại Tổng quan bấm “Bắt đầu bot”.";
       }
 
       if (Array.isArray(payload.logs)) {

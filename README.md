@@ -1,8 +1,13 @@
-# ATH Bot v5.1.2
+# ATH Bot v5.2.0
 
 Local-first quantitative trading desktop app for Windows — **V4.2 Adaptive Multi-Regime Rotation (Crypto + Tech)**, Pair Selection Advisor, hardened Windows security, and one-command reproducible release packaging. Engineered for low-power hardware (**Intel N6000 / 4GB RAM / 120GB SSD**).
 
 > **Safety default:** `MODE=PAPER` when unset; `MODE=LIVE` requires explicit `LIVE_CONFIRM=CONFIRM_LIVE` (fail-closed). Secrets are never logged or exposed in UI/API responses. No `.bat`/`.cmd` files are used anywhere in the build or runtime.
+
+### What's new in v5.2.0
+- **Launcher redesign (the first screen customers actually see):** new sidebar workspace layout, clear status hero + 4 quick-info tiles, primary actions top-right, collapsed log drawer instead of a giant log panel, and a simple 3-step setup (network → mode → primary pair).
+- **Simple settings by default:** the 17-checkbox “Theo dõi/đối soát” grid is removed from the main view and moved into a collapsed advanced fold; only the primary display pair is chosen by simple single-select cards. Wallet/RPC/Supabase/risk thresholds remain inside “Ví, bảo mật & nâng cao” (closed by default).
+- **Visible version:** launcher sidebar shows `ATH Bot v5.2.0`; the release zip and `/health` carry the same version.
 
 ### What's new in v5.1.2
 - **Market scanner covers the full rotation execution set** on the active network (plus `ENABLED_PAIRS`), so Overview/Pro show prices for all executable pairs instead of blank `—` rows (DEX-only pairs use the cached/DexScreener snapshot path).
@@ -120,7 +125,7 @@ cargo run -p xtask -- package
 3. `cargo build --release -p api -p launcher`
 4. clean staging `release/ATH-Bot/`: `ath_bot.exe`, `ATH-Bot.exe`, `dashboard/dist/`, `config/`, `.env.example`, `LICENSE` (never `.env`)
 5. sync binary root copies `ATH-Bot.exe` / `ath_bot.exe` and verify their SHA-256 matches the staged binaries
-6. create `release/ATH-Bot-v5.1.2-windows-x64.zip` with every entry compressed using ZIP **Deflated** (method 8, not STORE)
+6. create `release/ATH-Bot-v5.2.0-windows-x64.zip` with every entry compressed using ZIP **Deflated** (method 8, not STORE)
 7. write `release/SHA256SUMS.txt` and `release/BUILD_INFO.txt` (version, `git rev-parse --short HEAD`, UTC build time, target, zip name)
 
 CI: `.github/workflows/ci.yml` (windows-latest, Node 22, Rust stable) runs `npm ci --prefix web`, `npm --prefix web run typecheck` (`tsc --noEmit`), `cargo check --workspace`, `cargo test --workspace`, the offline Golden V4.2 reproducer with metric assertions (`finalUsd`, `maxDdPct`, `tradesCount`, `rebalanceCount`), `npm --prefix web run build`, and a `cargo run -p xtask -- package` smoke that extracts the zip and checks binaries/absence of `.env`.

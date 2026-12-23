@@ -31,3 +31,11 @@
 - **Config sync**: `.env.example` and `release/ATH-Bot/.env` must share the same key set and runtime profile (Arbitrum One / V3 / ETH-USDT / `allowlist.arbitrum.json`, `ENABLED_PAIRS`, `MIN_ORDER_USD`, Solana RPC keys). Delete stale release zips; zip must contain `.env.example` only (never `.env`).
 - **Pro Overview minimal**: map internal backend codes to friendly Vietnamese via `web/src/labels.ts`; keep technical indicators in closed `<details>`; minimum text 13px; flat single-card hero/scanner; no truncation/clipping at 1024/1280; tables must fit their card at 1024 without hidden columns.
 - **Launcher network switch**: switching network must reset RPC to the target network default when the current RPC belongs to the old network, clear incompatible wallet/private-key fields in UI, and validate wallet/RPC per network in both the UI checklist and Rust save validation.
+
+## Root Cause — customer still rated UX 3/10 after v5.1.2 (2026-12-23)
+- **Symptom:** customer screenshots showed the launcher (Control Center): status hero + long 3-step text + giant log pane + Settings with 17 checkboxes labelled “Theo dõi/đối soát” + dense technical form; rating stayed **3/10** even after dashboard fixes and label tweaks.
+- **Root cause:** the dashboard was polished while the **launcher — literally the first screen customers open — kept its old form-style layout**. Adding explanatory microcopy and new labels is not a visible redesign; it added density without removing friction. UX was validated mainly on dashboard screenshots, not the launcher first-run/settings screen.
+- **Rule for future UI changes:**
+  1. Treat the launcher as the product face: status/CTA first, logs collapsed, settings limited to 3 plain steps (Mạng → Chế độ → Cặp hiển thị chính); move watch-pair checkboxes and technical fields into collapsed advanced folds.
+  2. Never put 17 checkboxes or a persistent log pane on the default path.
+  3. Before reporting a UX improvement, capture the **real launcher** via WebView2/CDP (overview stopped/running, settings top/bottom, advanced) and get an independent visual review (Helium) — do not call microcopy edits a redesign and do not self-score.
