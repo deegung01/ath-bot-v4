@@ -430,6 +430,8 @@ export function ServiceCenterView({
   // Mô hình xoay vòng thật từ `/api/v4/portfolio` (rổ tín hiệu, cặp thực thi, mạng, preset).
   const rotationModel = rotationModelFrom(v4Portfolio?.data ?? null, configSummary?.network ?? network ?? null);
   const rotationNote = rotationExplanation(rotationModel);
+  const execPairSet = new Set(rotationModel.execPairs.map((p) => p.toUpperCase()));
+  const rotationModelReady = rotationModel.execKnown && rotationModel.universe.length > 0;
   const currentBase = getApiBase();
   const healthTarget = `${currentBase === '' ? 'https://<ten-service>.onrender.com' : currentBase}/health`;
   const renderEnvSnippet = [
@@ -520,9 +522,16 @@ export function ServiceCenterView({
   );
 
   const sizeField = (
-    <label className="svc-field">
+    <label
+      className="svc-field"
+      title={
+        hotCapMode === 'MANUAL'
+          ? 'Tỷ lệ tối đa cho một lệnh khi bạn tự chọn tỷ lệ'
+          : 'Trần tối đa cho một lệnh khi Quản lý vốn = Tự động. Tỷ trọng thực tế từng lệnh (vd 0.5% ở Tổng quan Pro) do tín hiệu và dao động quyết định, thường thấp hơn trần này.'
+      }
+    >
       <span className="svc-field-label">
-        {hotCapMode === 'MANUAL' ? 'Cỡ lệnh (%) (5–95)' : 'Cỡ lệnh hiện tại'}
+        {hotCapMode === 'MANUAL' ? 'Cỡ lệnh (%) (5–95)' : 'Trần cỡ lệnh tối đa (AUTO)'}
       </span>
       {hotCapMode === 'MANUAL' ? (
         <input
@@ -540,10 +549,15 @@ export function ServiceCenterView({
       ) : (
         <div className="input svc-readonly">
           {configSummary?.effectiveOrderSizePct !== undefined
-            ? `Tự động (${configSummary.effectiveOrderSizePct.toFixed(0)}%)`
+            ? `Tự động · tối đa ${configSummary.effectiveOrderSizePct.toFixed(0)}%`
             : 'Tự động'}
         </div>
       )}
+      {hotCapMode === 'AUTO' ? (
+        <span className="svc-hint">
+          Đây là trần tối đa; tỷ trọng thực tế từng lệnh (vd 0.5% ở Tổng quan Pro) thường thấp hơn tùy tín hiệu.
+        </span>
+      ) : null}
     </label>
   );
 
@@ -554,6 +568,7 @@ export function ServiceCenterView({
       <div className="pair-option-grid" role="group" aria-label="Chọn cặp chính hiển thị">
         {pairOptions.map((m) => {
           const selected = effectiveHotPair === m.pair;
+          const watchOnly = rotationModelReady && !execPairSet.has(m.pair.toUpperCase());
           return (
             <button
               key={m.pair}
@@ -561,8 +576,13 @@ export function ServiceCenterView({
               onClick={() => {
                 if (isSupportedPair(m.pair)) setHotPair(m.pair);
               }}
-              className={`pair-option${selected ? ' selected' : ''}`}
+              className={`pair-option${selected ? ' selected' : ''}${watchOnly ? ' is-watch-only' : ''}`}
               aria-pressed={selected}
+              title={
+                watchOnly
+                  ? `${m.pair} nằm ngoài rổ thực thi hiện tại — chỉ theo dõi/đối soát, không vào lệnh`
+                  : `Chọn ${m.pair} làm cặp chính hiển thị`
+              }
             >
               <span className="pair-option-dot" style={{ background: m.color }} />
               <span className="pair-option-body">
@@ -570,6 +590,7 @@ export function ServiceCenterView({
                   {m.ticker} <SectorTag sector={classifySector(m.pair)} label={sectorDisplayLabel(m.pair)} />
                 </strong>
                 <span>{m.name}</span>
+                {watchOnly ? <span className="pair-watch-only">Chỉ theo dõi</span> : null}
               </span>
               {selected ? <span className="pair-option-check">✓</span> : null}
             </button>
@@ -580,6 +601,9 @@ export function ServiceCenterView({
         {effectiveHotPair === null
           ? 'Chưa chọn cặp chính — hãy chọn một cặp (hoặc bấm “Đọc lại” nếu cấu hình chưa tải được).'
           : 'Cặp chính chỉ đổi mã xem trên biểu đồ/tín hiệu — bot vẫn xoay vòng rổ đa mã. Bấm “Áp dụng ngay” để lưu.'}
+        {rotationModelReady
+          ? ` Danh sách gồm ${pairOptions.length} cặp được phép trên mạng; rổ hiện tại thực thi ${rotationModel.execPairs.length} cặp, các cặp gắn “Chỉ theo dõi” không vào lệnh.`
+          : ''}
       </span>
     </div>
   );
@@ -1023,7 +1047,7 @@ export function ServiceCenterView({
               </p>
             </div>
             <Btn kind="normal" onClick={() => void copySnippet('sql', SUPABASE_SQL_SNIPPET)}>
-              {copiedKey === 'sql' ? 'Đã Copy SQL!' : 'Copy SQL Schema'}
+              {copiedKey === 'sql' ? 'Đã chép SQL!' : 'Chép mẫu SQL'}
             </Btn>
           </div>
 
@@ -1035,7 +1059,7 @@ export function ServiceCenterView({
               </p>
             </div>
             <Btn kind="normal" onClick={() => void copySnippet('env', renderEnvSnippet)}>
-              {copiedKey === 'env' ? 'Đã Copy Env!' : 'Copy Env Render'}
+              {copiedKey === 'env' ? 'Đã chép cấu hình!' : 'Chép cấu hình Render'}
             </Btn>
           </div>
 
@@ -1047,7 +1071,7 @@ export function ServiceCenterView({
               </p>
             </div>
             <Btn kind="normal" onClick={() => void copySnippet('health', healthTarget)}>
-              {copiedKey === 'health' ? 'Đã Copy Link!' : 'Copy link /health'}
+              {copiedKey === 'health' ? 'Đã chép link!' : 'Chép link /health'}
             </Btn>
           </div>
 
@@ -1059,7 +1083,7 @@ export function ServiceCenterView({
               </p>
             </div>
             <Btn kind="normal" onClick={() => void copySnippet('vercel', 'web')}>
-              {copiedKey === 'vercel' ? 'Đã Copy Path!' : 'Copy Root Dir'}
+              {copiedKey === 'vercel' ? 'Đã chép đường dẫn!' : 'Chép thư mục web'}
             </Btn>
           </div>
         </div>

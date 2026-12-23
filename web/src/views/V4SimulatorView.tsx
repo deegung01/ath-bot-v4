@@ -775,7 +775,7 @@ export function V4SimulatorView({ token, sessionAuth = false, onBack, network = 
                 />
               </div>
               <span className="s">
-                V4.2 Adaptive: rebalance {rotConfig.rebalanceDays} ngày · top K {rotConfig.topK} · buffer {rotConfig.bufferK} ·
+                V4.2 Adaptive (tên kỹ thuật của chiến lược V4 hiện tại): rebalance {rotConfig.rebalanceDays} ngày · top K {rotConfig.topK} · buffer {rotConfig.bufferK} ·
                 Crypto ≤{rotConfig.cryptoMaxSlots} slot · Tech ≤{rotConfig.techMaxSlots} slot · σ*{' '}
                 {fracPct(rotConfig.portfolioTargetVol)} · min Δ {fracPct(rotConfig.minWeightDelta)} (bỏ qua chỉnh tỷ
                 trọng ≤ vùng đệm; thoát về 0 luôn thực thi ngay).

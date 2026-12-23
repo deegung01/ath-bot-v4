@@ -117,7 +117,7 @@ export function StatusPanel({ status, health, market, v4Signal, v4Portfolio, v3S
           `Tự động · ${v4.sizing.finalSizePct.toFixed(1)}%`,
           'none',
           null,
-          `Dao động mục tiêu ${v4.sizing.targetVolPct}%/năm`
+          `Tỷ trọng thực tế cho tín hiệu hiện tại (dao động mục tiêu ${v4.sizing.targetVolPct}%/năm) — không phải trần cỡ lệnh AUTO ở Cài đặt`
         )
       : v3Meta?.capitalTier
         ? value(
@@ -214,7 +214,7 @@ export function StatusPanel({ status, health, market, v4Signal, v4Portfolio, v3S
             <span className={`kv-v ${toneCls(equity)}`}>{equity.text}</span>
           </div>
           <div className="kv-row" title={tier.reason ?? undefined}>
-            <span className="kv-k">Bậc vốn</span>
+            <span className="kv-k">Tỷ trọng vốn (hiện tại)</span>
             <span className="kv-v">{tier.text}</span>
           </div>
           <div className="kv-row">

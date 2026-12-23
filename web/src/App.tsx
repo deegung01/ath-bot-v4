@@ -463,7 +463,7 @@ export default function App(): ReactNode {
                   window.scrollTo({ top: 0, behavior: 'smooth' });
                 }}
               >
-                <span>Chi tiết Swap</span>
+                <span>Chi tiết giao dịch</span>
               </button>
               <button
                 type="button"
@@ -475,7 +475,7 @@ export default function App(): ReactNode {
                   window.scrollTo({ top: 0, behavior: 'smooth' });
                 }}
               >
-                <span>Kỹ thuật (Telemetry)</span>
+                <span>Kỹ thuật (chẩn đoán)</span>
               </button>
             </>
           ) : null}
@@ -802,7 +802,7 @@ export default function App(): ReactNode {
           <>
             <div className="flex items-start justify-between gap-3 flex-wrap min-w-0">
               <div className="min-w-0">
-                <h2 className="appendix-title m-0 p-0 border-0">Kỹ thuật (Telemetry)</h2>
+                <h2 className="appendix-title m-0 p-0 border-0">Kỹ thuật (chẩn đoán)</h2>
                 <p className="s m-0">Số liệu chẩn đoán chi tiết — bấm từng mục để mở. Dữ liệu chỉ đọc từ máy này.</p>
               </div>
               <div className="flex items-center gap-2 flex-wrap">

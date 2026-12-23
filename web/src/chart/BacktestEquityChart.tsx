@@ -55,7 +55,7 @@ function fmtUsdValue(v: number): string {
   return `${v < 0 ? '-' : ''}$${abs}`;
 }
 
-/** Trục thời gian: năm đầy đủ `YYYY`, tháng tiếng Việt `Thg 7`, ngày `18/12`. */
+/** Trục thời gian: năm `YYYY` (đồng nhất, không bị cắt nhãn ở mép trái), tháng `Thg 7`, ngày `18/12`. */
 function yearTickFormatter(time: unknown, tickMarkType: number): string | null {
   const dt = typeof time === 'number'
     ? new Date(time * 1000)
@@ -67,7 +67,7 @@ function yearTickFormatter(time: unknown, tickMarkType: number): string | null {
         })()
       : null;
   if (dt === null || Number.isNaN(dt.getTime())) return null;
-  if (tickMarkType === 0) return `Năm ${dt.getUTCFullYear()}`;
+  if (tickMarkType === 0) return `${dt.getUTCFullYear()}`;
   if (tickMarkType === 1) return `Thg ${dt.getUTCMonth() + 1}`;
   if (tickMarkType === 2) return `${dt.getUTCDate()}/${dt.getUTCMonth() + 1}`;
   return `${dt.getUTCHours()}h`;
@@ -148,7 +148,7 @@ export function BacktestEquityChart({
 
   /**
    * Mốc năm đầu tiên (vd 2022) thường bị thiếu vì đường vốn bắt đầu SAU warm-up (giữa năm), trong khi
-   * dữ liệu vẫn phủ ngày 01/01. Chèn 2 điểm trắng (31/12 năm trước + 01/01 năm đầu) để trục thời gian
+   * dữ liệu vẫn phủ ngày 01/01. Chèn 2 điểm trắng (trước 01/01 năm đầu + đúng 01/01) để trục thời gian
    * có tick năm đó mà không bịa giá trị vốn.
    */
   const axisWhitespace = useMemo((): readonly { readonly time: number }[] => {
@@ -199,11 +199,17 @@ export function BacktestEquityChart({
       height: EQUITY_HEIGHT
     });
 
+    const usdFormat = {
+      type: 'custom' as const,
+      minMove: 0.01,
+      formatter: (price: number) => fmtUsdValue(Number(price))
+    };
     const v4Series = chart.addSeries(lib.LineSeries, {
       color: tok.v4,
       lineWidth: 2,
       priceLineVisible: false,
       lastValueVisible: true,
+      priceFormat: usdFormat,
       title: 'V4'
     });
     const bhSeries = chart.addSeries(lib.LineSeries, {
@@ -212,6 +218,7 @@ export function BacktestEquityChart({
       lineStyle: lib.LineStyle?.Dashed ?? 2,
       priceLineVisible: false,
       lastValueVisible: true,
+      priceFormat: usdFormat,
       title: buyHoldLabelRef.current
     });
 

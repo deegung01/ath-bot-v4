@@ -763,6 +763,13 @@
       overscroll-behavior: contain;
       align-content: start;
       padding-right: 4px;
+      scrollbar-gutter: stable;
+    }
+
+    .pair-scroll-hint {
+      margin: 2px 0 0;
+      font-size: 12px;
+      color: var(--text-muted);
     }
 
     .pair-card {
@@ -1262,6 +1269,7 @@
               <button class="btn-accent" id="btn-dashboard" disabled title="Bấm “Bắt đầu bot” trước khi mở Dashboard">Mở Dashboard</button>
               <button class="btn-sm btn-quiet" id="btn-copy-api-token" disabled title="Bấm “Bắt đầu bot” trước khi chép mã kết nối">Chép mã kết nối</button>
             </div>
+            <p class="help" id="dash-actions-help">Hai nút này sẽ bật sau khi bot chạy.</p>
           </div>
         </div>
       </section>
@@ -1313,8 +1321,9 @@
                   <button type="button" class="link-btn" id="pair-none" title="Bỏ tick tất cả cặp theo dõi/đối soát">Bỏ chọn hết</button>
                 </div>
               </div>
-              <p class="help">Bấm thẻ để chọn <strong>cặp chính</strong> (cặp hiển thị trên biểu đồ). Tick <strong>Theo dõi/đối soát</strong> để chọn các cặp hiển thị/quét/đối soát trên Dashboard — rổ tín hiệu xoay vòng do chiến lược quyết định (mặc định Gói Crypto + Tech), không đổi theo tick này. Bot chỉ thực thi các cặp được phép trên mạng đã chọn; tín hiệu khác được bỏ qua an toàn.</p>
+              <p class="help">Bấm thẻ để chọn <strong>cặp chính</strong> (cặp hiển thị trên biểu đồ). Tick <strong>Theo dõi/đối soát</strong> để chọn các cặp hiển thị/quét/đối soát trên Dashboard — <strong>không phải tất cả đều được vào lệnh</strong>: rổ tín hiệu xoay vòng do chiến lược quyết định (mặc định Gói Crypto + Tech), bot chỉ thực thi các cặp thuộc rổ hiện tại; tín hiệu/cặp còn lại chỉ theo dõi và được bỏ qua an toàn.</p>
               <div class="pair-grid" id="pair-grid" role="group" aria-labelledby="pair-label"></div>
+              <p class="help pair-scroll-hint" id="pair-grid-hint">Danh sách có thể cuộn để xem đủ các cặp được phép.</p>
               <div class="pair-summary" id="pair-summary" aria-live="polite"></div>
               <input id="in-v3-trading-pair" type="hidden" value="ETH-USDT" />
               <input id="in-enabled-pairs" type="hidden" value="" />
@@ -1360,7 +1369,7 @@
                   <div class="input-wrap">
                     <input id="in-wallet" type="text" placeholder="Địa chỉ ví Solana hoặc Arbitrum" autocomplete="off" spellcheck="false" />
                     <button type="button" class="btn-sm" id="btn-toggle-wallet" title="Ẩn/Hiện địa chỉ ví">Ẩn</button>
-                    <button type="button" class="btn-sm" id="btn-copy-wallet" title="Sao chép địa chỉ ví">Copy</button>
+                    <button type="button" class="btn-sm" id="btn-copy-wallet" title="Sao chép địa chỉ ví">Chép</button>
                   </div>
                 </div>
                 <div class="field">
@@ -1746,10 +1755,10 @@
     function networkPairModelNote(net) {
       if (net === "Solana") {
         const count = pairCatalogForNetwork(net).length;
-        return `trên mạng Solana chỉ thực thi ${count} cặp trong danh sách cặp được phép`;
+        return `mạng Solana có ${count} cặp trong danh sách được phép, nhưng chiến lược chỉ thực thi các cặp thuộc rổ tín hiệu xoay vòng hiện tại; cặp còn lại chỉ theo dõi/đối soát`;
       }
       const tickers = pairCatalogForNetwork(net).map((p) => p.ticker).join("/");
-      return `trên ${net} chỉ thực thi ${tickers || "các cặp được phép"}`;
+      return `trên ${net} chỉ thực thi ${tickers || "các cặp được phép"}; tín hiệu khác được bỏ qua an toàn`;
     }
 
     function renderNetworkButtons() {
@@ -1758,7 +1767,7 @@
       const solanaCount = pairCatalogForNetwork("Solana").length;
       box.innerHTML = "";
       [
-        { value: "Solana", title: "Solana", sub: `${solanaCount} cặp USDT · CBBTC · NVDAX · SPCX · …` },
+        { value: "Solana", title: "Solana", sub: `${solanaCount} cặp được phép · rổ tín hiệu tự chọn` },
         { value: "Arbitrum One", title: "Arbitrum One", sub: "ETH · BTC" }
       ].forEach((opt) => {
         const b = document.createElement("button");
@@ -2423,6 +2432,12 @@
         copyTokenBtn.title = isRunningOrStarting
           ? "Sao chép mã kết nối để dán vào Dashboard"
           : "Bấm “Bắt đầu bot” trước khi chép mã kết nối";
+      }
+      const dashActionsHelp = document.getElementById("dash-actions-help");
+      if (dashActionsHelp) {
+        dashActionsHelp.textContent = isRunningOrStarting
+          ? "Bot đang chạy — bấm “Mở Dashboard” để tự đăng nhập."
+          : "Hai nút này sẽ bật sau khi bot chạy.";
       }
 
       if (Array.isArray(payload.logs)) {

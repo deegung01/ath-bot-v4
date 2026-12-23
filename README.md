@@ -1,8 +1,15 @@
-# ATH Bot v5.1.1
+# ATH Bot v5.1.2
 
 Local-first quantitative trading desktop app for Windows — **V4.2 Adaptive Multi-Regime Rotation (Crypto + Tech)**, Pair Selection Advisor, hardened Windows security, and one-command reproducible release packaging. Engineered for low-power hardware (**Intel N6000 / 4GB RAM / 120GB SSD**).
 
 > **Safety default:** `MODE=PAPER` when unset; `MODE=LIVE` requires explicit `LIVE_CONFIRM=CONFIRM_LIVE` (fail-closed). Secrets are never logged or exposed in UI/API responses. No `.bat`/`.cmd` files are used anywhere in the build or runtime.
+
+### What's new in v5.1.2
+- **Market scanner covers the full rotation execution set** on the active network (plus `ENABLED_PAIRS`), so Overview/Pro show prices for all executable pairs instead of blank `—` rows (DEX-only pairs use the cached/DexScreener snapshot path).
+- **Clearer money labels:** Settings now calls the AUTO value **“Trần cỡ lệnh tối đa (AUTO)”** with a hint explaining that the actual live sizing (e.g. `0.5%`) is signal/volatility-driven and usually lower; watch-only pairs outside the active rotation are tagged **“Chỉ theo dõi”** in Settings, and the Launcher explains allowlist vs. rotation execution.
+- **Error/stale honesty:** the `500` + `noData` banner no longer claims old numbers are shown; stale Overview shows a **“Số cũ”** tag next to total assets and replaces “thời gian thực” with “dữ liệu lần cập nhật gần nhất”.
+- **Polish:** remaining `Copy` buttons renamed to **Chép**, Simulator chart axis/end labels use `$` + thousands separators and consistent **“Năm 2026”** ticks, Launcher pair list shows a scroll hint and explains locked Dashboard buttons.
+- All workspace binaries, dashboard dist copies, release folder and ZIP are rebuilt from one commit; stale `target/release/ath_bot.exe` is refreshed.
 
 ### What's new in v5.1.1
 - Static dashboard responses now send `Cache-Control: no-store` for `/` and HTML (hashed `/assets/*` are immutable), so upgrades are visible immediately instead of reusing old WebView2/browser cache.
@@ -113,7 +120,7 @@ cargo run -p xtask -- package
 3. `cargo build --release -p api -p launcher`
 4. clean staging `release/ATH-Bot/`: `ath_bot.exe`, `ATH-Bot.exe`, `dashboard/dist/`, `config/`, `.env.example`, `LICENSE` (never `.env`)
 5. sync binary root copies `ATH-Bot.exe` / `ath_bot.exe` and verify their SHA-256 matches the staged binaries
-6. create `release/ATH-Bot-v5.1.1-windows-x64.zip` with every entry compressed using ZIP **Deflated** (method 8, not STORE)
+6. create `release/ATH-Bot-v5.1.2-windows-x64.zip` with every entry compressed using ZIP **Deflated** (method 8, not STORE)
 7. write `release/SHA256SUMS.txt` and `release/BUILD_INFO.txt` (version, `git rev-parse --short HEAD`, UTC build time, target, zip name)
 
 CI: `.github/workflows/ci.yml` (windows-latest, Node 22, Rust stable) runs `npm ci --prefix web`, `npm --prefix web run typecheck` (`tsc --noEmit`), `cargo check --workspace`, `cargo test --workspace`, the offline Golden V4.2 reproducer with metric assertions (`finalUsd`, `maxDdPct`, `tradesCount`, `rebalanceCount`), `npm --prefix web run build`, and a `cargo run -p xtask -- package` smoke that extracts the zip and checks binaries/absence of `.env`.

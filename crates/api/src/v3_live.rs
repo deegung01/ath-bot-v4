@@ -76,7 +76,7 @@ fn build_market_scanner(state: &AppState) -> Value {
     let now_ms = state.now_ms();
     let db_path = state.db_path();
 
-    let scan_pairs: Vec<String> = match crate::v4_worker::env_or_process(state, "ENABLED_PAIRS") {
+    let mut scan_pairs: Vec<String> = match crate::v4_worker::env_or_process(state, "ENABLED_PAIRS") {
         Some(raw) if !raw.trim().is_empty() => {
             crate::v4_worker::parse_enabled_pairs(state, &active_pair)
         }
@@ -85,6 +85,19 @@ fn build_market_scanner(state: &AppState) -> Value {
             .map(|s| (*s).to_string())
             .collect(),
     };
+    // Luôn phủ đủ các cặp thực thi của rổ xoay vòng trên mạng hiện tại (kể cả khi người dùng
+    // không tick trong ENABLED_PAIRS) để bảng giá Overview/Pro không trống `—` các mã đang trade.
+    let allowed_pairs = crate::app::allowed_pairs_for_network(&net_str);
+    for signal in crate::v4_worker::rotation_universe_signals(state) {
+        if let Ok(pair) = engine::v4_symbol_map::resolve_exec_pair(&signal, &net_str, allowed_pairs) {
+            if !scan_pairs.iter().any(|p| p.eq_ignore_ascii_case(pair)) {
+                scan_pairs.push(pair.to_string());
+            }
+        }
+    }
+    if !scan_pairs.iter().any(|p| p.eq_ignore_ascii_case(&active_pair)) {
+        scan_pairs.insert(0, active_pair.clone());
+    }
 
     let pairs: Vec<Value> = scan_pairs
         .iter()
@@ -747,6 +760,63 @@ mod tests {
         assert_eq!(pairs[1]["pair"], "BTC-USDT");
         assert_eq!(pairs[1]["active"], json!(false));
         assert_eq!(pairs[2]["pair"], "SOL-USDT");
+
+        stop_mock_server(&base_url, handle);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn market_scanner_covers_rotation_execution_pairs() {
+        let candles: Vec<(i64, f64, f64, f64, f64)> = (0..26i64)
+            .map(|i| {
+                let c = 2_000.0 + i as f64 * 10.0;
+                (1_760_000_000_000 + i * 3_600_000, c - 5.0, c + 8.0, c - 8.0, c)
+            })
+            .collect();
+        let (base_url, handle) = spawn_mock_candle_server(candles);
+        let dir = std::env::temp_dir().join(format!("ath-scanner-rot-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+
+        let mut state = test_state();
+        let mut env = (*state.env).clone();
+        env.insert("NETWORK".to_string(), "Solana".to_string());
+        env.insert("V3_TRADING_PAIR".to_string(), "SOL-USDT".to_string());
+        env.insert("ENABLED_PAIRS".to_string(), "SOL-USDT".to_string());
+        env.insert("OKX_API_BASE".to_string(), base_url.clone());
+        env.insert("KRAKEN_API_BASE".to_string(), base_url.clone());
+        env.insert("DATA_DIR".to_string(), dir.join("data").display().to_string());
+        state.feeds = Arc::new(crate::feeds::Feeds::from_env_map(&env).unwrap());
+        state.env = Arc::new(env);
+        *state.runtime_v3.write().await = crate::app::V3RuntimeOverrides::from_env_map(&state.env);
+
+        let app = router(state.clone());
+        let bearer = format!("Bearer {}", state.token);
+        let (ok_st, body) = call_route(app, "/api/market/scanner", Some(&bearer)).await;
+        assert_eq!(ok_st, StatusCode::OK);
+        let pairs: Vec<String> = body["pairs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["pair"].as_str().map(str::to_string))
+            .collect();
+        // 9 cặp thực thi rotation trên Solana (BTC→CBBTC; ETH/AMD bị bỏ do allowlist không có
+        // cặp tương ứng); SOL-USDT vừa là enabled vừa active — không trùng lặp.
+        for expected in [
+            "SOL-USDT",
+            "CBBTC-USDT",
+            "NVDAX-USDT",
+            "GOOGLX-USDT",
+            "AAPLX-USDT",
+            "MSFTX-USDT",
+            "METAX-USDT",
+            "AMZNX-USDT",
+            "TSLAX-USDT",
+        ] {
+            assert!(pairs.iter().any(|p| p == expected), "thiếu {expected}: {pairs:?}");
+        }
+        assert_eq!(pairs.iter().filter(|p| *p == "SOL-USDT").count(), 1);
+        assert_eq!(pairs.len(), 9, "không quét cặp ngoài rổ/không trùng: {pairs:?}");
 
         stop_mock_server(&base_url, handle);
         let _ = std::fs::remove_dir_all(&dir);

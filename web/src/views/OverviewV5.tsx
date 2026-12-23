@@ -199,6 +199,7 @@ export function OverviewV5({
     ...(configSummary === undefined ? [] : [{ label: 'cấu hình bot', poll: configSummary }])
   ].filter((item) => item.poll.error !== null);
   const failingLabels = failingPolls.map((item) => item.label);
+  const isStale = failingPolls.length > 0 && !noData;
   const firstFailure = failingPolls[0]?.poll.error ?? null;
   const lastUpdatedMs = Math.max(
     status.atMs ?? 0,
@@ -221,7 +222,7 @@ export function OverviewV5({
             <p className="ov-error-text">
               Nguồn lỗi: {failingLabels.join(', ')}.
               {firstFailure !== null ? ` Chi tiết: ${friendlyApiError(firstFailure)}.` : ''}{' '}
-              {lastUpdatedText !== null
+              {lastUpdatedText !== null && !noData
                 ? `Số đang hiển thị là lần cập nhật cuối lúc ${lastUpdatedText}.`
                 : 'Chưa có dữ liệu mới — hãy kiểm tra kết nối rồi bấm Thử lại.'}
             </p>
@@ -246,7 +247,17 @@ export function OverviewV5({
       <section className="card ov-assets" aria-label="Tổng tài sản">
         <div className="ov-assets-grid">
           <div className="ov-asset-main">
-            <div className="ov-label">Tổng tài sản</div>
+            <div className="ov-label">
+              Tổng tài sản
+              {isStale ? (
+                <span
+                  className="ov-stale-tag"
+                  title="Dữ liệu mới nhất không tải được — các số bên dưới là lần cập nhật gần nhất"
+                >
+                  Số cũ{lastUpdatedText !== null ? ` · ${lastUpdatedText}` : ''}
+                </span>
+              ) : null}
+            </div>
             <div className="ov-equity tabular-nums">{fmtUsd(totalEquity)}</div>
           </div>
 
@@ -326,6 +337,7 @@ export function OverviewV5({
               <strong>{rotationSummary}</strong>
             </p>
             <p className="ov-desc">{rotationHint}</p>
+            <p className="ov-desc ov-pair-scroll-hint">Danh sách cặp có thể cuộn để xem đủ; hàng “Chỉ theo dõi” không thuộc rổ thực thi hiện tại.</p>
           </div>
           {pairMsg !== null ? (
             <span
@@ -399,7 +411,14 @@ export function OverviewV5({
                   </div>
                 </div>
 
-                <div className={`ov-pair-price tabular-nums${price === null && scanner.data === null ? ' is-muted' : ''}`}>
+                <div
+                  className={`ov-pair-price tabular-nums${price === null && scanner.data === null ? ' is-muted' : ''}`}
+                  title={
+                    price === null && scanner.data !== null
+                      ? 'Chưa có giá 24h cho cặp này — nguồn dữ liệu chưa trả về, hãy bấm Thử lại sau ít phút'
+                      : undefined
+                  }
+                >
                   {price === null && scanner.data === null ? 'Đang tải…' : fmtPrice(price)}
                 </div>
 
@@ -447,7 +466,7 @@ export function OverviewV5({
                 {chartPair.replace('-', ' / ')} <span className="ov-tf-label">· {tf}</span>
               </h2>
               <p className="ov-desc">
-                {`Biểu đồ nến thời gian thực${strategyVersion !== null && strategyVersion !== '' ? ` · Chiến lược ${strategyVersion}` : ''}`}
+                {`${isStale ? 'Biểu đồ nến · dữ liệu lần cập nhật gần nhất (đang mất kết nối)' : 'Biểu đồ nến thời gian thực'}${strategyVersion !== null && strategyVersion !== '' ? ` · Chiến lược ${strategyVersion}` : ''}`}
               </p>
               <p className="ov-note">
                 Giá trong danh sách là giá thị trường 24h; biểu đồ dùng giá đóng cửa khung {tf} nên có thể chênh lệch đôi chút.

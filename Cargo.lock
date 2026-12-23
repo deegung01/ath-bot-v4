@@ -654,7 +654,7 @@ dependencies = [
 
 [[package]]
 name = "api"
-version = "5.1.1"
+version = "5.1.2"
 dependencies = [
  "alloy",
  "axum",
@@ -2049,7 +2049,7 @@ dependencies = [
 
 [[package]]
 name = "engine"
-version = "5.1.1"
+version = "5.1.2"
 dependencies = [
  "alloy",
  "base64 0.23.1",
@@ -3374,7 +3374,7 @@ dependencies = [
 
 [[package]]
 name = "launcher"
-version = "5.1.1"
+version = "5.1.2"
 dependencies = [
  "bs58",
  "ed25519-dalek",
@@ -6667,7 +6667,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "5.1.1"
+version = "5.1.2"
 dependencies = [
  "sha2",
 ]

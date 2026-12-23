@@ -8,7 +8,7 @@
 //! 3. Dọn sạch `release/ATH-Bot/` và copy đúng 1 nguồn: `ath_bot.exe`, `ATH-Bot.exe`,
 //!    `dashboard/dist/`, `config/`, `.env.example`, `LICENSE` (KHÔNG copy `.env`).
 //!    Bản binary ở workspace root được copy lại và **verify SHA-256 khớp** bản staging.
-//! 4. Đóng gói `release/ATH-Bot-v5.1.1-windows-x64.zip` (ZIP hợp lệ, root `ATH-Bot/`,
+//! 4. Đóng gói `release/ATH-Bot-v5.1.2-windows-x64.zip` (ZIP hợp lệ, root `ATH-Bot/`,
 //!    mọi entry nén **Deflated** — method 8, không dùng STORE).
 //! 5. Ghi `release/SHA256SUMS.txt` (mọi file staging + zip) và `release/BUILD_INFO.txt`
 //!    (version + `git rev-parse --short HEAD` + thời điểm UTC).

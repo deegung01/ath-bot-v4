@@ -2303,6 +2303,10 @@ td.n {
   overflow: visible;
 }
 
+.ov-pair-scroll-hint {
+  display: none;
+}
+
 .ov-empty {
   display: flex;
   flex-direction: column;
@@ -2390,6 +2394,35 @@ td.n {
   font-weight: 600;
   color: var(--text-muted);
   white-space: nowrap;
+}
+
+.ov-stale-tag {
+  margin-left: 8px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--semantic-warning, var(--border-default));
+  background: var(--bg-canvas);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--semantic-warning, var(--text-secondary));
+  white-space: nowrap;
+}
+
+.pair-watch-only {
+  align-self: flex-start;
+  margin-top: 2px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-canvas);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.pair-option.is-watch-only .pair-option-body > span:not(.pair-watch-only) {
+  color: var(--text-muted);
 }
 
 .ov-held {
@@ -3168,6 +3201,17 @@ td.n {
 }
 
 @media (max-width: 760px) {
+  .ov-pair-list {
+    max-height: 320px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding-right: 4px;
+  }
+  .ov-pair-scroll-hint {
+    display: block;
+    font-size: 12px;
+    color: var(--text-muted);
+  }
   .ov-pair-row {
     grid-template-columns: minmax(0, 1fr) auto;
     grid-template-areas:
