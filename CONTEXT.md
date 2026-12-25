@@ -39,3 +39,14 @@
   1. Treat the launcher as the product face: status/CTA first, logs collapsed, settings limited to 3 plain steps (Mạng → Chế độ → Cặp hiển thị chính); move watch-pair checkboxes and technical fields into collapsed advanced folds.
   2. Never put 17 checkboxes or a persistent log pane on the default path.
   3. Before reporting a UX improvement, capture the **real launcher** via WebView2/CDP (overview stopped/running, settings top/bottom, advanced) and get an independent visual review (Helium) — do not call microcopy edits a redesign and do not self-score.
+
+## Root Cause — “AI slop” feedback after v5.2.0 (2026-12-24/25)
+- **Symptom:** even after v5.2.0’s clean sidebar/3-step rewrite and Helium’s 7.5 UX / 7.0 customer score, the user still called the interface “AI slop” and said Claude-with-skills also redid it poorly. Customer had rated the earlier launcher 3/10.
+- **Root cause:** “clean SaaS” itself is the slop: white rounded cards, sidebar + icon tabs, default green accent, repeated status/mode labels, rainbow per-pair dots, and a layout that could belong to any admin dashboard. Micro-polish inside that template cannot make it feel like ATH Bot. Training/loading the design + unslop skills was not enough until we chose a product-specific visual world.
+- **Rule for ATH Bot UI (launcher is the product face):**
+  1. Design world = **Sổ lệnh / Dispatch Board**: warm technical paper (`#E8E6E1`) + graphite instrument panel (`#16181D`) + one cobalt action accent (`#163F9E`), Bahnschrift headings, Segoe body, Cascadia/Consolas tabular figures, radius 2-3px, 1px rules, no shadows/glows/gradients.
+  2. One signature moment per screen: dark “Hồ sơ hiện tại” instrument with square pilot LED + real allowed-pair ribbon; square status LEDs; red striped LIVE rail; numbered 01/02/03 dispatch steps.
+  3. Never default to generic SaaS green/sidebar/rounded cards; never spread rainbow colours on every pair (use two sector tones); no repeated status in 3 places.
+  4. Launcher layout at 980x740 and 780x600: Overview = status/CTA left + instrument panel right; Settings = 01+02 side by side, 03 full-width 6-col pair grid, pinned save bar. Verify no overlap at 780x600 (`ov-grid flex:none` when stacked) and no horizontal overflow.
+  5. UX acceptance requires real WebView2/CDP screenshots of stopped/running/starting + settings top/bottom/LIVE/advanced and an independent visual review by Gemini/Helium — never self-score and never treat 7.5 as “done” when the user rejects the direction.
+- **v5.3.0 independent review (Helium, screenshot-only):** UX 7.8/10, customer 7.4/10; launcher explicitly “khác biệt thật, hết AI slop”; dashboard still judged half-way (only tokens changed). Remaining quick fixes applied: shorter flow-rail 01 copy + active highlight, disabled Start shrinks while running, circular radios, clearer save hint, sector legend for pair colours. Dashboard layout still uses the old sidebar/pill skeleton — candidate for next pass.

@@ -10,32 +10,32 @@
   color-scheme: light;
 
   /* ─── 1. Elevation Surfaces (Low-Chroma Carbon-Obsidian Ladder) ─── */
-  --bg-canvas: #f7f8f7;
-  --bg-surface: #ffffff;
-  --bg-elevated: #f0f3f1;
-  --bg-hover: #e9efec;
-  --bg-input: #ffffff;
+  --bg-canvas: #e8e6e1;
+  --bg-surface: #f4f2ed;
+  --bg-elevated: #e1ded6;
+  --bg-hover: #dad6cd;
+  --bg-input: #f4f2ed;
 
   /* ─── 2. Crisp 1px Hairline Borders ─── */
-  --border-subtle: #e4e9e6;
-  --border-default: #d5ddd8;
-  --border-strong: #b9c5bf;
+  --border-subtle: #d2cdc1;
+  --border-default: #c8c4ba;
+  --border-strong: #9e998e;
 
   /* ─── 3. Typography & Hierarchy ─── */
-  --text-primary: #14201b;
-  --text-secondary: #52615a;
-  --text-muted: #5f6c66;
-  --font-sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  --text-primary: #16181d;
+  --text-secondary: #3d424b;
+  --text-muted: #656b75;
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "Cascadia Mono", "Consolas", "Courier New", monospace;
 
   /* ─── 4. Single Primary Action Accent (Cobalt Signal Blue) ─── */
-  --accent: #0b6b55;
-  --accent-hover: #095544;
-  --accent-solid: #0b6b55;
-  --accent-solid-hover: #095544;
+  --accent: #163f9e;
+  --accent-hover: #102f7a;
+  --accent-solid: #163f9e;
+  --accent-solid-hover: #102f7a;
   --accent-fg: #ffffff;
-  --accent-subtle: #e8f2ee;
-  --accent-border: #b9d8ce;
+  --accent-subtle: #e0e7f7;
+  --accent-border: #b7c5e6;
 
   /* ─── 5. Disciplined Semantic State Tokens ─── */
   --semantic-success: #0f7352;
@@ -51,23 +51,23 @@
   --warning-subtle: #fcf3e6;
   --warning-border: #efd7b5;
 
-  --semantic-info: #0b6b55;
-  --info-subtle: #e8f2ee;
-  --info-border: #b9d8ce;
+  --semantic-info: #163f9e;
+  --info-subtle: #e0e7f7;
+  --info-border: #b7c5e6;
 
   /* ─── 6. Component & Chart Surface Tokens ─── */
-  --surface-table-row-hover: #f4f7f5;
-  --surface-subtle-well: #eef2f0;
-  --surface-subtle-well-hover: #e4eae7;
-  --surface-skeleton: #edf1ef;
-  --scrollbar-thumb: #c9d3ce;
-  --scrollbar-thumb-hover: #aebbb5;
-  --selection-bg: #cfe5dd;
+  --surface-table-row-hover: #eae7df;
+  --surface-subtle-well: #e1ded6;
+  --surface-subtle-well-hover: #d8d4ca;
+  --surface-skeleton: #ddd9d2;
+  --scrollbar-thumb: #c5c0b2;
+  --scrollbar-thumb-hover: #a9a394;
+  --selection-bg: #cdd7ee;
 
-  --chart-bg: #ffffff;
+  --chart-bg: #f4f2ed;
   --chart-text: var(--text-primary);
   --chart-muted: var(--text-secondary);
-  --chart-line: #e8edea;
+  --chart-line: #ddd9d2;
   --chart-up: var(--semantic-success);
   --chart-down: #be3a34;
   --chart-ema168: var(--accent);
@@ -134,10 +134,10 @@
   --space-2xl: 24px;
   --space-3xl: 32px;
 
-  --radius-card: 12px;
-  --radius-control: 8px;
-  --radius-chip: 6px;
-  --radius-pill: 6px;
+  --radius-card: 4px;
+  --radius-control: 3px;
+  --radius-chip: 2px;
+  --radius-pill: 2px;
   --motion-ms: 150ms;
 }
 
@@ -4165,4 +4165,18 @@ td.n .dt-cell {
 
 .svc-sec-details > p {
   margin: 6px 0 0;
+}
+
+/* ── v5.3 “Sổ lệnh” theme bridge: Bahnschrift headings, sharper chrome ── */
+h1, h2, .page-title, .appendix-title, .ov-title, .sim-h4, .sim-title {
+  font-family: "Bahnschrift", "Segoe UI Variable Display", "Segoe UI", sans-serif;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+.v5-sidebar, .v5-shell { background: var(--bg-surface); }
+
+
+/* brand mark consistency with launcher v5.3 */
+.v5-sidebar .brand-mark, .v5-sidebar .sidebar-logo, .brand-mark {
+  border-radius: 2px !important;
 }
